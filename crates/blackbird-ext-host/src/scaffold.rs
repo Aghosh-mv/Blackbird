@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
-// Licensed under the Apache License, Version 2.0 (LICENSE.txt); retain this notice
+// Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
 // and the NOTICE attribution in modified copies.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -301,7 +301,7 @@ fn declarative_pack(req: &ScaffoldRequest, capability_id: &str) -> String {
 fn rune_module(req: &ScaffoldRequest, capability_id: &str) -> String {
     format!(
         r#"// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
-// Licensed under the Apache License, Version 2.0 (LICENSE.txt); retain this notice
+// Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
 // and the NOTICE attribution in modified copies.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -400,7 +400,7 @@ fn native_source(req: &ScaffoldRequest, capability_id: &str) -> String {
     };
     format!(
         r#"// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
-// Licensed under the Apache License, Version 2.0 (LICENSE.txt); retain this notice
+// Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
 // and the NOTICE attribution in modified copies.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -469,7 +469,7 @@ fn build_script(req: &ScaffoldRequest) -> String {
     };
     let text = format!(
         r#"# Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
-# Licensed under the Apache License, Version 2.0 (LICENSE.txt); retain this notice
+# Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
 # and the NOTICE attribution in modified copies.
 # SPDX-License-Identifier: Apache-2.0
 
@@ -495,7 +495,7 @@ fn process_child(req: &ScaffoldRequest, capability_id: &str) -> String {
     format!(
         r#"#!/usr/bin/env python3
 # Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
-# Licensed under the Apache License, Version 2.0 (LICENSE.txt); retain this notice
+# Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
 # and the NOTICE attribution in modified copies.
 # SPDX-License-Identifier: Apache-2.0
 
