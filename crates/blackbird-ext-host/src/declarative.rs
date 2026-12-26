@@ -106,6 +106,16 @@ impl KernelRecord {
 pub struct DeclarativePackFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// SPDX licence expression for the pack's content, e.g. `Apache-2.0`.
+    /// The scaffold stamps this (and `attribution`) into every generated
+    /// `pack.json`; both are first-class fields here so a scaffolded pack
+    /// loads instead of failing `deny_unknown_fields`, and so the notice
+    /// travels with the content it covers. Absent in older packs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// Attribution notice to retain in modified copies of this pack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<String>,
     /// `decl id -> UiSpec`. Kind must be `ui_panel`.
     #[serde(default)]
     pub ui: BTreeMap<String, UiSpec>,
@@ -194,6 +204,18 @@ impl DeclarativePack {
 
     /// Refuses a pack whose declarations and content disagree.
     fn validate(&mut self) -> Result<(), ExtHostError> {
+        // A stated licence/attribution must say something: an empty notice
+        // reads as "no terms" while claiming to carry them.
+        for (field, value) in [
+            ("license", &self.file.license),
+            ("attribution", &self.file.attribution),
+        ] {
+            if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                return Err(self.bad(format!(
+                    "`{field}` is present but empty: state the pack's {field}, or drop the field"
+                )));
+            }
+        }
         for (id, spec) in &self.file.ui {
             spec.validate()
                 .map_err(|e| self.bad(format!("ui[{id}]: {e}")))?;
@@ -803,6 +825,50 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+
+    /// Gate: the scaffold stamps `license`/`attribution` into `pack.json`
+    /// (Apache-2.0, attribution retained); those fields must load, round-trip,
+    /// and an empty notice must refuse by name. Regression: the fields were
+    /// added to the scaffold before the schema knew them, so every
+    /// scaffolded declarative pack failed `deny_unknown_fields` at load.
+    #[test]
+    fn a_pack_carrying_license_and_attribution_loads_and_empty_notices_refuse() {
+        let dir = std::env::temp_dir().join(format!("bb-pack-lic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pack.json");
+        std::fs::write(
+            &path,
+            r#"{"license": "Apache-2.0",
+                "attribution": "Kalpajit Bepary — Project Blackbird (Vayu Dynamics)",
+                "data": {"user.pack.table": {"k": 1}}}"#,
+        )
+        .unwrap();
+        let manifest = manifest_with(&[("user.pack.table", CapabilityKind::AssetPack)]);
+        let pack = DeclarativePack::load(&manifest, &path)
+            .expect("a scaffold-stamped pack must load");
+        assert_eq!(pack.file.license.as_deref(), Some("Apache-2.0"));
+        assert!(pack
+            .file
+            .attribution
+            .as_deref()
+            .is_some_and(|a| a.contains("Kalpajit Bepary")));
+        // Round-trip keeps the notice; a pack without one stays byte-clean.
+        let text = serde_json::to_string(&pack.file).unwrap();
+        assert!(text.contains("\"license\":\"Apache-2.0\""), "{text}");
+        assert!(text.contains("attribution"), "{text}");
+        let bare: DeclarativePackFile =
+            serde_json::from_str(r#"{"data": {"user.pack.table": {"k": 1}}}"#).unwrap();
+        assert!(!serde_json::to_string(&bare).unwrap().contains("license"));
+
+        std::fs::write(
+            &path,
+            r#"{"license": "  ", "data": {"user.pack.table": {"k": 1}}}"#,
+        )
+        .unwrap();
+        let err = DeclarativePack::load(&manifest, &path).unwrap_err().to_string();
+        assert!(err.contains("`license` is present but empty"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// A kernel given as a `file` loads, and the refusal names the extension.
     ///
