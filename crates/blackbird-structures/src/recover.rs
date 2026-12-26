@@ -427,9 +427,17 @@ pub fn run_struct_scene(
     }
 
     let peak_stress = max_von_mises_pa.max(max_abs_axial_stress_pa);
-    let min_safety_factor_yield = mat.strength.as_ref().and_then(|s| {
+    // §9.2: a present strength block must be valid before its yield is
+    // divided into a factor of safety (a non-positive yield used to yield
+    // a negative FoS). Absent strength stays absent: FoS is None.
+    let yield_pa = if mat.strength.is_some() {
+        Some(mat.require_strength()?.yield_pa)
+    } else {
+        None
+    };
+    let min_safety_factor_yield = yield_pa.and_then(|yield_pa| {
         if peak_stress > 0.0 {
-            Some(s.yield_pa / peak_stress)
+            Some(yield_pa / peak_stress)
         } else {
             None
         }
@@ -597,5 +605,50 @@ mod tests {
             "tip load moment about y must be positive: {:?}",
             out.results.applied_load_moment_sum_nm
         );
+    }
+
+    /// The direct scene entry point must apply the §9.5 meaningful-loading
+    /// gate, not only the CAD workflow: a load moved onto the fixed root
+    /// node is refused by preflight code, and cancelling tip loads are
+    /// refused too, instead of completing with a zero field.
+    #[test]
+    fn direct_scene_run_refuses_load_on_fixed_and_cancelling_loads() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let raw = std::fs::read_to_string(root.join("cases/structures_cantilever/scene.json"))
+            .expect("checked-in cantilever case");
+        let materials = root.join("materials");
+
+        let mut scene = StructScene::from_json_str(&raw).unwrap();
+        assert_eq!(scene.point_loads.len(), 1);
+        scene.point_loads[0].node = 0; // the fixed root node
+        let err = run_struct_scene(&scene, Some(&materials)).unwrap_err();
+        match err {
+            RecoverError::Preflight { code, message } => {
+                assert_eq!(code, "load_on_constrained_dofs", "{message}");
+            }
+            other => panic!("expected preflight refusal, got {other:?}"),
+        }
+
+        // Partial overlap: fixed-root load plus the original tip load acts.
+        let mut scene = StructScene::from_json_str(&raw).unwrap();
+        let mut root_load = scene.point_loads[0].clone();
+        root_load.node = 0;
+        scene.point_loads.push(root_load);
+        let out = run_struct_scene(&scene, Some(&materials))
+            .expect("partial load/fixed overlap must solve");
+        assert!(out.results.max_displacement_m > 0.0);
+
+        // Cancelling tip loads refuse by name.
+        let mut scene = StructScene::from_json_str(&raw).unwrap();
+        let mut opposed = scene.point_loads[0].clone();
+        opposed.force = [0.0, 0.0, 1000.0];
+        scene.point_loads.push(opposed);
+        let err = run_struct_scene(&scene, Some(&materials)).unwrap_err();
+        match err {
+            RecoverError::Preflight { code, message } => {
+                assert_eq!(code, "loads_cancel_at_every_node", "{message}");
+            }
+            other => panic!("expected preflight refusal, got {other:?}"),
+        }
     }
 }

@@ -5,9 +5,14 @@
 
 //! Structures preflight checker: stops invalid meshes, unknown materials,
 //! missing sections, unsupported elements, contradictory boundary conditions,
-//! or unconstrained rigid-body modes before any solve runs.
+//! unconstrained rigid-body modes, and loading that cannot act (cancelling
+//! at every node, or applied entirely to constrained DOFs) before any solve
+//! runs. This is the gate every direct scene entry point funnels through
+//! (`run_struct_scene`, and through it the CLI and the solvers bridge), so
+//! the §9.5 meaningful-loading checks apply there exactly as in the CAD
+//! workflow, not only in `run_structural_workflow`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use blackbird_core::{PreflightIssue, PreflightReport};
@@ -135,6 +140,18 @@ pub fn preflight_struct_scene(
                     code: "missing_material_property".to_string(),
                     message: format!("{err}; provide an isotropic elastic material"),
                 });
+            }
+            // §9.2: results always carry a yield factor of safety when a
+            // strength block is present, so a present-but-invalid block is
+            // a blocker here, not a negative FoS after the solve. Absent
+            // strength stays absent (FoS reported as None).
+            if mat.strength.is_some() {
+                if let Err(err) = mat.require_strength() {
+                    blockers.push(PreflightIssue {
+                        code: "invalid_material_property".to_string(),
+                        message: format!("{err}; fix the material strength block"),
+                    });
+                }
             }
         }
         Err(err) => {
@@ -480,6 +497,174 @@ pub fn preflight_struct_scene(
         });
     }
 
+    // §9.5 meaningful loading, direct-scene form: a non-zero load that
+    // cannot act on any free DOF produces a trivial zero field with
+    // balanced reactions. That happens when point loads cancel at every
+    // DOF (+100 N and -100 N on one node) or when every load component
+    // lands on a constrained DOF (load face == fixed face). Partial
+    // overlap is legitimate: any aggregated load component on a free DOF
+    // can act, and a non-zero prescribed displacement drives a real field
+    // even when the loads themselves sit on constrained DOFs.
+    // Distributed loads (beam/face/aero/centrifugal) are judged
+    // conservatively: they can act if any target node has a relevant free
+    // DOF, so this gate only refuses what it can prove cannot act.
+    if has_effective_load && all_bcs.iter().all(|b| b.value == 0.0) {
+        const CANCELLATION_REL_TOL: f64 = 1.0e-9;
+        let constrained: HashSet<(usize, usize)> = all_bcs
+            .iter()
+            .filter(|bc| bc.node < scene.mesh.nodes.len() && bc.dof < dof_per_node)
+            .map(|bc| (bc.node, bc.dof))
+            .collect();
+        let is_free = |node: usize, dof: usize| {
+            node < scene.mesh.nodes.len()
+                && dof < dof_per_node
+                && !constrained.contains(&(node, dof))
+        };
+
+        // Point loads aggregated per DOF, so exact cancellation is seen.
+        let mut aggregated: HashMap<(usize, usize), f64> = HashMap::new();
+        let mut point_raw = 0.0_f64;
+        let mut point_can_act = false;
+        for load in &scene.point_loads {
+            if load.node >= scene.mesh.nodes.len() {
+                // Already blocked above; do not pile on a second refusal.
+                if load
+                    .force
+                    .iter()
+                    .chain(load.moment.iter())
+                    .any(|v| *v != 0.0)
+                {
+                    point_can_act = true;
+                }
+                continue;
+            }
+            for d in 0..3 {
+                point_raw += load.force[d].abs();
+                *aggregated.entry((load.node, d)).or_insert(0.0) += load.force[d];
+                if dof_per_node == 6 {
+                    point_raw += load.moment[d].abs();
+                    *aggregated.entry((load.node, 3 + d)).or_insert(0.0) += load.moment[d];
+                }
+            }
+        }
+        let point_aggregated_total: f64 = aggregated.values().map(|v| v.abs()).sum();
+        let point_aggregated_free: f64 = aggregated
+            .iter()
+            .filter(|((node, dof), _)| is_free(*node, *dof))
+            .map(|(_, v)| v.abs())
+            .sum();
+        if point_raw > 0.0 && point_aggregated_free > CANCELLATION_REL_TOL * point_raw {
+            point_can_act = true;
+        }
+
+        let mut other_raw = false;
+        let mut other_can_act = false;
+        for bl in &scene.beam_loads {
+            if bl.force_per_m.iter().all(|v| *v == 0.0) {
+                continue;
+            }
+            other_raw = true;
+            match element_by_id(&scene.mesh, bl.element_id) {
+                Ok(elem) if elem.kind == ElementKind::Beam2 => {
+                    if elem.nodes.iter().any(|&node| {
+                        (0..3).any(|d| bl.force_per_m[d] != 0.0 && is_free(node, d))
+                            || (dof_per_node == 6 && (3..6).any(|d| is_free(node, d)))
+                    }) {
+                        other_can_act = true;
+                    }
+                }
+                // Unknown/wrong element already blocked above.
+                _ => other_can_act = true,
+            }
+        }
+        for fp in &scene.face_pressures {
+            if fp.pressure_pa == 0.0 {
+                continue;
+            }
+            other_raw = true;
+            match element_by_id(&scene.mesh, fp.element_id) {
+                Ok(elem) if elem.kind == ElementKind::Tri3 => {
+                    if elem
+                        .nodes
+                        .iter()
+                        .any(|&node| (0..3).any(|d| is_free(node, d)))
+                    {
+                        other_can_act = true;
+                    }
+                }
+                _ => other_can_act = true,
+            }
+        }
+        if let Some(aero) = &scene.aero_field {
+            if aero.points.iter().any(|pt| pt.pressure_pa != 0.0) {
+                other_raw = true;
+                let shells: Vec<&crate::mesh::ElementRecord> = scene
+                    .mesh
+                    .elements
+                    .iter()
+                    .filter(|e| e.kind == ElementKind::Tri3)
+                    .collect();
+                if shells.is_empty()
+                    || shells.iter().any(|elem| {
+                        elem.nodes
+                            .iter()
+                            .any(|&node| (0..3).any(|d| is_free(node, d)))
+                    })
+                {
+                    other_can_act = true;
+                }
+            }
+        }
+        if let Some(g) = scene.gravity_mps2 {
+            if g.iter().any(|v| *v != 0.0) {
+                other_raw = true;
+                if (0..scene.mesh.nodes.len())
+                    .any(|node| (0..3).any(|d| g[d] != 0.0 && is_free(node, d)))
+                {
+                    other_can_act = true;
+                }
+            }
+        }
+        if let Some(cent) = &scene.centrifugal {
+            if cent.omega_rad_s.iter().any(|v| *v != 0.0) {
+                other_raw = true;
+                if (0..scene.mesh.nodes.len()).any(|node| (0..3).any(|d| is_free(node, d))) {
+                    other_can_act = true;
+                }
+            }
+        }
+
+        if !point_can_act && !other_can_act {
+            if !other_raw
+                && point_raw > 0.0
+                && point_aggregated_total <= CANCELLATION_REL_TOL * point_raw
+            {
+                blockers.push(PreflightIssue {
+                    code: "loads_cancel_at_every_node".to_string(),
+                    message: format!(
+                        "point loads cancel at every DOF: aggregated load \
+                         {point_aggregated_total:.6e} is within {CANCELLATION_REL_TOL:.0e} of \
+                         the summed load magnitudes {point_raw:.6e}, so the solve would be a \
+                         trivial zero field; remove the cancelling load or move it to \
+                         another node"
+                    ),
+                });
+            } else {
+                blockers.push(PreflightIssue {
+                    code: "load_on_constrained_dofs".to_string(),
+                    message: format!(
+                        "no load can act on a free DOF: aggregated free-DOF point load \
+                         {point_aggregated_free:.6e} of {point_raw:.6e} summed magnitudes, and \
+                         no distributed load reaches a free DOF, so the loading is absorbed \
+                         by the supports and the displacement/stress field would be zero; \
+                         move the load off the constrained nodes/DOFs or release a support \
+                         (partial overlap is fine: part of the load on free DOFs can act)"
+                    ),
+                });
+            }
+        }
+    }
+
     let sec = scene.effective_sections();
     if scene
         .mesh
@@ -714,7 +899,10 @@ mod tests {
                 value: 0.0,
             },
         ];
-        let scene = scene_with(nodes, elements, bcs, Vec::new(), SectionConfig::default());
+        let mut scene = scene_with(nodes, elements, bcs, Vec::new(), SectionConfig::default());
+        // Axial load on the free x DOF of node 1 (the default transverse
+        // load would sit on a constrained DOF and cannot act).
+        scene.point_loads[0].force = [1.0, 0.0, 0.0];
         let report = preflight_struct_scene(&scene, Some(&materials_dir()));
         assert!(report.ok, "free bar blocked: {:?}", codes(&report));
     }
@@ -992,6 +1180,111 @@ mod tests {
             "{:?}",
             codes(&report)
         );
+    }
+
+    #[test]
+    fn load_entirely_on_constrained_dofs_is_blocked_partial_overlap_passes() {
+        // Default fixture load sits on node 1 (free); node 0 is fully fixed.
+        let mut scene = fixed_cantilever();
+        scene.point_loads[0].node = 0;
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"load_on_constrained_dofs"),
+            "{:?}",
+            codes(&report)
+        );
+
+        // Partial overlap: the same fixed-node load plus a free-node load
+        // can act and must pass.
+        scene.point_loads.push(crate::assemble::PointLoad {
+            node: 2,
+            force: [0.0, -1.0, 0.0],
+            moment: [0.0; 3],
+        });
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(report.ok, "partial overlap blocked: {:?}", codes(&report));
+
+        // Component-wise: only uy of node 1 constrained, load along uy
+        // cannot act; load along uz (free) can.
+        let mut scene = fixed_cantilever();
+        scene.dirichlet_bcs.push(DirichletBc {
+            node: 1,
+            dof: 1,
+            value: 0.0,
+        });
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"load_on_constrained_dofs"),
+            "{:?}",
+            codes(&report)
+        );
+        scene.point_loads[0].force = [0.0, 0.0, -1.0];
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            !codes(&report).contains(&"load_on_constrained_dofs"),
+            "{:?}",
+            codes(&report)
+        );
+
+        // A non-zero prescribed displacement drives a real field even when
+        // the load itself sits on the fixed node.
+        let mut scene = fixed_cantilever();
+        scene.point_loads[0].node = 0;
+        scene.dirichlet_bcs.push(DirichletBc {
+            node: 2,
+            dof: 1,
+            value: 0.001,
+        });
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            !codes(&report).contains(&"load_on_constrained_dofs"),
+            "{:?}",
+            codes(&report)
+        );
+
+        // Gravity with every node fixed cannot act either.
+        let mut scene = fixed_cantilever();
+        scene.point_loads.clear();
+        scene.gravity_mps2 = Some([0.0, -9.81, 0.0]);
+        scene.constraint_presets = vec![ConstraintPreset::Fixed {
+            nodes: vec![0, 1, 2],
+        }];
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"load_on_constrained_dofs"),
+            "{:?}",
+            codes(&report)
+        );
+    }
+
+    #[test]
+    fn cancelling_point_loads_are_blocked_but_a_couple_passes() {
+        // +100 N and -100 N on the same free node: zero field.
+        let mut scene = fixed_cantilever();
+        scene.point_loads = vec![
+            crate::assemble::PointLoad {
+                node: 2,
+                force: [0.0, -100.0, 0.0],
+                moment: [0.0; 3],
+            },
+            crate::assemble::PointLoad {
+                node: 2,
+                force: [0.0, 100.0, 0.0],
+                moment: [0.0; 3],
+            },
+        ];
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"loads_cancel_at_every_node"),
+            "{:?}",
+            codes(&report)
+        );
+
+        // A pure couple (opposed forces on different free nodes) is real
+        // loading and passes.
+        scene.point_loads[1].node = 1;
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(report.ok, "pure couple blocked: {:?}", codes(&report));
     }
 
     #[test]

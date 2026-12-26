@@ -772,9 +772,16 @@ pub fn run_bar_thermal_stress(
         }
     }
 
-    let min_safety_factor_yield = mat.strength.as_ref().and_then(|s| {
+    // §9.2: validate a present strength block before dividing its yield
+    // into a factor of safety; absent strength stays None.
+    let yield_pa = if mat.strength.is_some() {
+        Some(mat.require_strength()?.yield_pa)
+    } else {
+        None
+    };
+    let min_safety_factor_yield = yield_pa.and_then(|yield_pa| {
         if max_stress > 0.0 {
-            Some(s.yield_pa / max_stress)
+            Some(yield_pa / max_stress)
         } else {
             None
         }

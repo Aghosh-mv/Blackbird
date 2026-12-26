@@ -216,11 +216,20 @@ impl MaterialRecord {
         }
         if !rec.rho_kg_m3.is_finite() || rec.rho_kg_m3 <= 0.0 {
             return Err(MaterialError::InvalidProperty {
-                name: rec.name,
+                name: rec.name.clone(),
                 property: "rho_kg_m3",
-                reason: "must be finite and positive".to_string(),
+                reason: format!("must be finite and positive, got {}", rec.rho_kg_m3),
             });
         }
+        // §9.2: every property block the record *carries* is validated at
+        // load, not only when a solver later asks for it. A record with
+        // E <= 0, nu outside (-1, 0.5), or a non-positive yield used to load
+        // cleanly and surface only as a singular solve, a negative factor of
+        // safety, or invalid provenance. Absent blocks stay absent (a CFRP
+        // record legitimately has no isotropic elastic block); requiring a
+        // specific block remains the caller's `require_*` decision, and no
+        // default is substituted for a missing one.
+        rec.validate_present_properties()?;
         if let Some(appearance) = rec.appearance {
             for channel in appearance.base_color_rgb {
                 if !channel.is_finite() || !(0.0..=1.0).contains(&channel) {
@@ -271,21 +280,85 @@ impl MaterialRecord {
         Self::from_json_str(&raw, &path.display().to_string())
     }
 
+    /// Validates every property block present on the record (§9.2), plus
+    /// the reference temperature when stated. Absent blocks are not an
+    /// error here: which blocks a given analysis needs is decided by the
+    /// `require_*` call at that analysis, never by substituting defaults.
+    /// Called by [`Self::from_json_str`], so a record that loads is a
+    /// record whose stated numbers are all physically usable.
+    pub fn validate_present_properties(&self) -> Result<(), MaterialError> {
+        if !self.rho_kg_m3.is_finite() || self.rho_kg_m3 <= 0.0 {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "rho_kg_m3",
+                reason: format!(
+                    "density must be finite and positive, got {} kg/m3",
+                    self.rho_kg_m3
+                ),
+            });
+        }
+        if self.elastic.is_some() {
+            self.require_isotropic_elastic()?;
+        }
+        if self.orthotropic_elastic.is_some() {
+            self.require_orthotropic_elastic()?;
+        }
+        if self.strength.is_some() {
+            self.require_strength()?;
+        }
+        if self.orthotropic_strength.is_some() {
+            self.require_orthotropic_strength()?;
+        }
+        if self.thermal.is_some() {
+            self.require_thermal()?;
+        }
+        if self.sn_curve.is_some() {
+            self.require_sn_curve()?;
+        }
+        if let Some(reference_k) = self.references_k {
+            if !reference_k.is_finite() || reference_k <= 0.0 {
+                return Err(MaterialError::InvalidProperty {
+                    name: self.name.clone(),
+                    property: "references_k",
+                    reason: format!(
+                        "reference temperature must be finite and positive, got {reference_k} K"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn require_isotropic_elastic(&self) -> Result<IsotropicElastic, MaterialError> {
         let el = self.elastic.ok_or_else(|| MaterialError::MissingProperty {
             name: self.name.clone(),
             property: "elastic",
         })?;
-        if !el.e_pa.is_finite()
-            || el.e_pa <= 0.0
-            || !el.nu.is_finite()
-            || el.nu <= -1.0
-            || el.nu >= 0.5
-        {
+        if !el.e_pa.is_finite() || el.e_pa <= 0.0 {
             return Err(MaterialError::InvalidProperty {
                 name: self.name.clone(),
-                property: "elastic",
-                reason: format!("invalid E={} or nu={}", el.e_pa, el.nu),
+                property: "elastic.e_pa",
+                reason: format!(
+                    "Young's modulus must be finite and positive, got {} Pa",
+                    el.e_pa
+                ),
+            });
+        }
+        // Physically supported range for the isotropic constitutive law
+        // used here: -1 < nu < 0.5, both boundaries excluded. nu = 0.5 is
+        // the incompressible limit (bulk modulus E/(3(1-2nu)) singular) and
+        // nu = -1 makes the shear modulus E/(2(1+nu)) singular; outside the
+        // interval the strain energy is not positive definite. Auxetic
+        // values in (-1, 0) are physical and pass.
+        if !el.nu.is_finite() || el.nu <= -1.0 || el.nu >= 0.5 {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "elastic.nu",
+                reason: format!(
+                    "Poisson's ratio must be finite and in (-1, 0.5) exclusive \
+                     (nu = 0.5 and nu = -1 are singular for this constitutive law), got {}",
+                    el.nu
+                ),
             });
         }
         Ok(el)
@@ -304,7 +377,33 @@ impl MaterialRecord {
                 return Err(MaterialError::InvalidProperty {
                     name: self.name.clone(),
                     property: "strength",
-                    reason: format!("{field} must be finite and positive, got {v}"),
+                    reason: format!("{field} must be finite and positive, got {v} Pa"),
+                });
+            }
+        }
+        // Ultimate below yield is inconsistent catalogue data (the material
+        // cannot reach a peak stress under the stress at which it yields);
+        // equal values are left to the constitutive fit, which needs a
+        // strict gap for its own construction.
+        if st.ultimate_pa < st.yield_pa {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "strength.ultimate_pa",
+                reason: format!(
+                    "ultimate strength {} Pa is below yield strength {} Pa",
+                    st.ultimate_pa, st.yield_pa
+                ),
+            });
+        }
+        if let Some(elongation) = st.elongation {
+            if !elongation.is_finite() || elongation <= 0.0 {
+                return Err(MaterialError::InvalidProperty {
+                    name: self.name.clone(),
+                    property: "strength.elongation",
+                    reason: format!(
+                        "elongation must be finite and positive as a strain fraction \
+                         (0.11 = 11%), got {elongation}"
+                    ),
                 });
             }
         }
@@ -803,44 +902,41 @@ mod tests {
     /// small: the consumers divide by these numbers.
     #[test]
     fn rejects_non_physical_property_blocks() {
-        let rec =
-            inline(r#""orthotropic_elastic":{"e1_pa":0.0,"e2_pa":1e10,"g12_pa":1e9,"nu12":0.3}"#);
-        assert!(
-            rec.require_orthotropic_elastic().is_err(),
-            "E1 = 0 must be refused"
+        // §9.2: an invalid block is refused at load (from_json_str), naming
+        // the property, instead of loading cleanly and failing later inside
+        // a solver. `inline` panics on a refused record, so these go through
+        // the raw parser directly.
+        let refused_at_load = |extra: &str| -> String {
+            let raw = format!(
+                r#"{{"schema_version":"0.1.0","name":"X","category":"metal","source":"test","rho_kg_m3":1000.0,{extra}}}"#
+            );
+            MaterialRecord::from_json_str(&raw, "inline")
+                .expect_err("invalid property block must be refused at load")
+                .to_string()
+        };
+        let msg = refused_at_load(
+            r#""orthotropic_elastic":{"e1_pa":0.0,"e2_pa":1e10,"g12_pa":1e9,"nu12":0.3}"#,
         );
-
-        let rec =
-            inline(r#""orthotropic_elastic":{"e1_pa":1e10,"e2_pa":1e10,"g12_pa":1e9,"nu12":1.0}"#);
-        let err = rec.require_orthotropic_elastic().unwrap_err();
-        assert!(err.to_string().contains("nu12"), "unexpected: {err}");
-
-        let rec = inline(
+        assert!(msg.contains("e1_pa"), "E1 = 0 must be named: {msg}");
+        let msg = refused_at_load(
+            r#""orthotropic_elastic":{"e1_pa":1e10,"e2_pa":1e10,"g12_pa":1e9,"nu12":1.0}"#,
+        );
+        assert!(msg.contains("nu12"), "unexpected: {msg}");
+        refused_at_load(
             r#""orthotropic_strength":{"xt_pa":1e9,"xc_pa":1e9,"yt_pa":0.0,"yc_pa":1e8,"s12_pa":1e8}"#,
         );
-        assert!(rec.require_orthotropic_strength().is_err());
-
-        let rec = inline(r#""thermal":{"alpha_per_k":1e-5,"k_w_mk":0.0,"cp_j_kgk":900.0}"#);
-        assert!(rec.require_thermal().is_err());
-
-        let rec = inline(r#""strength":{"yield_pa":0.0,"ultimate_pa":1e9}"#);
-        assert!(rec.require_strength().is_err());
-
-        let rec = inline(
+        refused_at_load(r#""thermal":{"alpha_per_k":1e-5,"k_w_mk":0.0,"cp_j_kgk":900.0}"#);
+        let msg = refused_at_load(r#""strength":{"yield_pa":0.0,"ultimate_pa":1e9}"#);
+        assert!(msg.contains("yield_pa"), "unexpected: {msg}");
+        let msg = refused_at_load(
             r#""sn_curve":[{"cycles":1e5,"stress_amplitude_pa":1.0e8},{"cycles":1e4,"stress_amplitude_pa":1.5e8}]"#,
         );
-        let err = rec.require_sn_curve().unwrap_err();
-        assert!(err.to_string().contains("cycles"), "unexpected: {err}");
-
+        assert!(msg.contains("cycles"), "unexpected: {msg}");
         // Cycles rise but stress rises too: no bracket would match.
-        let rec = inline(
+        let msg = refused_at_load(
             r#""sn_curve":[{"cycles":1e4,"stress_amplitude_pa":1.0e8},{"cycles":1e5,"stress_amplitude_pa":1.5e8}]"#,
         );
-        let err = rec.require_sn_curve().unwrap_err();
-        assert!(
-            err.to_string().contains("stress_amplitude_pa"),
-            "unexpected: {err}"
-        );
+        assert!(msg.contains("stress_amplitude_pa"), "unexpected: {msg}");
 
         // A flat endurance plateau is physical and must still pass.
         let rec = inline(
@@ -848,6 +944,112 @@ mod tests {
         );
         rec.require_sn_curve()
             .expect("a flat runout plateau is valid");
+    }
+
+    /// §9.2 isotropic validation: E finite and positive, nu in (-1, 0.5)
+    /// exclusive (both boundaries singular), density finite and positive,
+    /// yield/ultimate consistent, elongation a positive fraction. Each
+    /// invalid case is refused by name at load; the valid case (including
+    /// an auxetic nu) loads unchanged, and a record with no elastic block
+    /// still loads — absence is not silently defaulted, `require_*` refuses.
+    #[test]
+    fn isotropic_material_validation_names_each_invalid_field() {
+        let refused = |extra: &str| -> String {
+            let raw = format!(
+                r#"{{"schema_version":"0.1.0","name":"X","category":"metal","source":"test","rho_kg_m3":1000.0,{extra}}}"#
+            );
+            MaterialRecord::from_json_str(&raw, "inline")
+                .expect_err("invalid material must be refused at load")
+                .to_string()
+        };
+        for (extra, needle) in [
+            (r#""elastic":{"e_pa":0.0,"nu":0.3}"#, "elastic.e_pa"),
+            (r#""elastic":{"e_pa":-2e11,"nu":0.3}"#, "elastic.e_pa"),
+            (r#""elastic":{"e_pa":2e11,"nu":0.5}"#, "elastic.nu"),
+            (r#""elastic":{"e_pa":2e11,"nu":-1.0}"#, "elastic.nu"),
+            (r#""elastic":{"e_pa":2e11,"nu":0.9}"#, "elastic.nu"),
+            (r#""elastic":{"e_pa":2e11,"nu":-1.5}"#, "elastic.nu"),
+            (
+                r#""strength":{"yield_pa":-1e8,"ultimate_pa":1e9}"#,
+                "yield_pa",
+            ),
+            (
+                r#""strength":{"yield_pa":1e9,"ultimate_pa":0.0}"#,
+                "ultimate_pa",
+            ),
+            (
+                r#""strength":{"yield_pa":1e9,"ultimate_pa":9e8}"#,
+                "ultimate_pa",
+            ),
+            (
+                r#""strength":{"yield_pa":1e8,"ultimate_pa":2e8,"elongation":0.0}"#,
+                "elongation",
+            ),
+            (
+                r#""strength":{"yield_pa":1e8,"ultimate_pa":2e8,"elongation":-0.1}"#,
+                "elongation",
+            ),
+            (r#""references_k":0.0"#, "references_k"),
+            (r#""references_k":-293.15"#, "references_k"),
+        ] {
+            let msg = refused(extra);
+            assert!(msg.contains(needle), "{extra}: {msg} must name {needle}");
+        }
+        // Density is validated with its value named.
+        let err = MaterialRecord::from_json_str(
+            r#"{"schema_version":"0.1.0","name":"X","category":"metal","source":"test","rho_kg_m3":0.0}"#,
+            "inline",
+        )
+        .expect_err("zero density must be refused");
+        assert!(err.to_string().contains("rho_kg_m3"), "{err}");
+
+        // Valid cases load unchanged, including auxetic nu in (-1, 0).
+        let rec = inline(
+            r#""elastic":{"e_pa":2e11,"nu":-0.5},"strength":{"yield_pa":1e8,"ultimate_pa":2e8,"elongation":0.11},"references_k":293.15"#,
+        );
+        assert_eq!(rec.require_isotropic_elastic().unwrap().nu, -0.5);
+        assert_eq!(rec.require_strength().unwrap().yield_pa, 1e8);
+
+        // No elastic/strength block: loads (absence is explicit), but the
+        // require_* gates refuse by name instead of substituting a default.
+        let rec = inline(r#""weakness":"none recorded""#);
+        assert!(matches!(
+            rec.require_isotropic_elastic().unwrap_err(),
+            MaterialError::MissingProperty {
+                property: "elastic",
+                ..
+            }
+        ));
+        assert!(matches!(
+            rec.require_strength().unwrap_err(),
+            MaterialError::MissingProperty {
+                property: "strength",
+                ..
+            }
+        ));
+
+        // Programmatic records (not from JSON) are held to the same rules by
+        // validate_present_properties / require_*, including NaN and inf,
+        // which JSON cannot spell.
+        let mut rec = inline(r#""elastic":{"e_pa":2e11,"nu":0.3}"#);
+        rec.elastic.as_mut().unwrap().e_pa = f64::NAN;
+        assert!(rec
+            .validate_present_properties()
+            .unwrap_err()
+            .to_string()
+            .contains("elastic.e_pa"));
+        rec.elastic.as_mut().unwrap().e_pa = f64::INFINITY;
+        assert!(rec.require_isotropic_elastic().is_err());
+        rec.elastic.as_mut().unwrap().e_pa = 2e11;
+        rec.elastic.as_mut().unwrap().nu = f64::NAN;
+        assert!(rec
+            .require_isotropic_elastic()
+            .unwrap_err()
+            .to_string()
+            .contains("elastic.nu"));
+        rec.elastic.as_mut().unwrap().nu = 0.3;
+        rec.rho_kg_m3 = f64::NAN;
+        assert!(rec.validate_present_properties().is_err());
     }
 
     /// The shipped database must pass the same checks it is served through.

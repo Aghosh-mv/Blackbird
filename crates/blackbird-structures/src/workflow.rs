@@ -11,13 +11,15 @@
       BoundaryConditions -> Solve -> Equilibrium -> FailureAssessment -> ResultPersistence.
     - Consistent nodal forces integrate `TotalForce`, `UniformPressure`, and `Traction`
       over `Tri3`/`Quad4` boundary groups and verify both force and moment equilibrium.
-    - Pre-solve checks (PLAN_12H §9.2/§9.5): the material record is resolved in
-      `ValidateConfig` before exact recompute or meshing; a setup with no load
+    - Pre-solve checks (PLAN_12H §9.2/§9.5): the material record is resolved
+      and validated in `ValidateConfig` before exact recompute or meshing
+      (isotropic elasticity and strength required, since the solve and the
+      factor-of-safety assessment always run); a setup with no load
       statement is refused there too. After face mapping, fixed nodes must span
       at least 3 non-collinear positions (otherwise a rigid rotation mode is
-      unconstrained) and the integrated nodal loads must carry a meaningful
-      resultant force or moment (a pure couple passes; exact cancellation of
-      both does not).
+      unconstrained) and the integrated nodal loads must not cancel at every
+      node (a pure couple passes) nor act entirely on fixed support nodes
+      (partial load/fixed overlap passes on its free part).
     - Equilibrium is reported as an `EquilibriumReport` (§9.6, thresholds
       unchanged) and every result carries `AnalysisProvenance` (§9.7) with
       document/body/setup hashes and stale/current semantics; both persist
@@ -86,6 +88,8 @@ pub enum WorkflowError {
     InvalidLoad { name: String, reason: String },
     #[error("model has no meaningful loading: {reason}; add a non-zero force face or face load before solving")]
     NoMeaningfulLoading { reason: String },
+    #[error("model loading cannot act: {reason}; move the load to a face that is not fully fixed, or remove the support from the loaded face")]
+    LoadOnFixedSupport { reason: String },
     #[error("model is insufficiently constrained: {mode}")]
     InsufficientConstraint { mode: String },
     #[error("solution is not in moment equilibrium: residual {residual:?} N*m exceeds tolerance {tolerance:.3e} N*m (reactions {reaction:?} N*m, applied {applied:?} N*m)")]
@@ -318,6 +322,7 @@ impl WorkflowError {
             | WorkflowError::BadLoadDirection(_)
             | WorkflowError::InvalidLoad { .. }
             | WorkflowError::NoMeaningfulLoading { .. }
+            | WorkflowError::LoadOnFixedSupport { .. }
             | WorkflowError::InsufficientConstraint { .. } => WorkflowStage::BoundaryConditions,
             WorkflowError::Recover(_) => WorkflowStage::Solve,
             WorkflowError::NotInEquilibrium { .. }
@@ -1062,20 +1067,35 @@ fn check_load_config_present(structural: &StructuralSetup) -> Result<(), Workflo
 }
 
 /// Integrated §9.5 check on the consistent nodal loads, run before the
-/// solve: refuses an empty load set, non-finite nodal forces, and loads
-/// that cancel at every node (per-node aggregated force and moment both
-/// within [`RESULTANT_CANCELLATION_REL_TOL`] of the summed raw magnitudes).
+/// solve: refuses an empty load set, non-finite nodal forces, loads that
+/// cancel at every node (per-node aggregated force and moment both within
+/// [`RESULTANT_CANCELLATION_REL_TOL`] of the summed raw magnitudes), and
+/// loads applied entirely to fixed nodes.
+///
 /// A pure couple and any self-equilibrated set with non-zero per-node loads
 /// pass: zero resultant is not zero stress.
+///
+/// Load-on-fixed semantics: every workflow support is all-DOF fixed, so a
+/// nodal force/moment on a fixed node is absorbed entirely by the reaction
+/// and cannot deform the body. When the per-node aggregated load on *free*
+/// nodes is within [`RESULTANT_CANCELLATION_REL_TOL`] of the summed raw
+/// magnitudes (force and moment both), the solve would report a trivial
+/// zero field with balanced reactions, so it is refused as
+/// [`WorkflowError::LoadOnFixedSupport`] naming the fixed nodes involved.
+/// Partial overlap is legitimate and passes: a load face sharing an edge
+/// with a fixed face puts some nodal load on fixed nodes and the rest on
+/// free nodes, and the free part acts normally.
 fn check_meaningful_loading(
     point_loads: &[PointLoad],
     nodes: &[[f64; 3]],
+    fixed_nodes: &[usize],
 ) -> Result<(), WorkflowError> {
     if point_loads.is_empty() {
         return Err(WorkflowError::NoMeaningfulLoading {
             reason: "no nodal loads were integrated from the configured faces".into(),
         });
     }
+    let fixed: std::collections::BTreeSet<usize> = fixed_nodes.iter().copied().collect();
     let mut resultant_force = [0.0_f64; 3];
     let mut resultant_moment = [0.0_f64; 3];
     let mut force_scale = 0.0_f64;
@@ -1121,12 +1141,24 @@ fn check_meaningful_loading(
             *slot += value;
         }
     }
-    for (force, moment) in per_node.values() {
+    // Aggregated load that can act: per-node totals on free nodes only.
+    let mut free_force = 0.0_f64;
+    let mut free_moment = 0.0_f64;
+    let mut loaded_fixed_nodes: Vec<usize> = Vec::new();
+    for (node, (force, moment)) in &per_node {
         for (slot, value) in resultant_force.iter_mut().zip(force) {
             *slot += value.abs();
         }
         for (slot, value) in resultant_moment.iter_mut().zip(moment) {
             *slot += value.abs();
+        }
+        if fixed.contains(node) {
+            if vec_norm(*force) > 0.0 || vec_norm(*moment) > 0.0 {
+                loaded_fixed_nodes.push(*node);
+            }
+        } else {
+            free_force += vec_norm(*force);
+            free_moment += vec_norm(*moment);
         }
     }
     // resultant_* now hold summed per-node aggregated magnitudes (see doc).
@@ -1144,6 +1176,20 @@ fn check_meaningful_loading(
                  {resultant_force:?} N and moment {resultant_moment:?} N*m are both within \
                  {RESULTANT_CANCELLATION_REL_TOL:.0e} of the summed load magnitudes \
                  ({force_scale:.6e} N, {moment_scale:.6e} N*m)"
+            ),
+        });
+    }
+    if free_force <= RESULTANT_CANCELLATION_REL_TOL * force_scale
+        && free_moment <= RESULTANT_CANCELLATION_REL_TOL * moment_scale
+    {
+        return Err(WorkflowError::LoadOnFixedSupport {
+            reason: format!(
+                "the integrated load acts entirely on fixed support node(s) \
+                 {loaded_fixed_nodes:?}: aggregated free-node force {free_force:.6e} N and \
+                 moment {free_moment:.6e} N*m are both within \
+                 {RESULTANT_CANCELLATION_REL_TOL:.0e} of the summed load magnitudes \
+                 ({force_scale:.6e} N, {moment_scale:.6e} N*m), so the load would be \
+                 absorbed by the reactions and the displacement/stress field would be zero"
             ),
         });
     }
@@ -1333,11 +1379,19 @@ pub fn run_structural_workflow_with_ledger(
             err,
         ));
     }
-    // §9.2 fail-fast material: resolve (and thereby validate) the material
-    // record now, before exact recompute + Gmsh meshing, and pass the record
-    // through to the solve/failure stages instead of reloading it there. An
-    // unknown material fails here, not after the expensive stages.
-    let material = match load_material(&material_name, materials_dir) {
+    // §9.2 fail-fast material: resolve and validate the material record
+    // now, before exact recompute + Gmsh meshing, and pass the record
+    // through to the solve/failure stages instead of reloading it there.
+    // Loading validates every block the record carries; the workflow
+    // additionally requires the isotropic elastic block (the solve) and
+    // the strength block (factor of safety is always assessed) up front,
+    // so a material missing either fails here by name, not after the
+    // expensive stages. No default material is substituted.
+    let material = match load_material(&material_name, materials_dir).and_then(|m| {
+        m.require_isotropic_elastic()?;
+        m.require_strength()?;
+        Ok(m)
+    }) {
         Ok(m) => m,
         Err(err) => {
             return Err(WorkflowStageError::from_tracker(
@@ -1467,6 +1521,11 @@ fn run_structural_stages(
     // load-free setup in ValidateConfig, but this seam must not solve one
     // either if called with a hand-built setup.
     check_load_config_present(&structural)?;
+    // Same defensive §9.2 check for a hand-built material record: the
+    // solve needs isotropic elasticity and the failure assessment needs
+    // strength; refuse by name before face mapping rather than after.
+    material.require_isotropic_elastic()?;
+    material.require_strength()?;
 
     // 3. Map CAD faces to Gmsh surface groups.
     let tolerance = (mesh_settings.global_size_m * 0.05).max(1e-5);
@@ -1683,9 +1742,11 @@ fn run_structural_stages(
     }
 
     // §9.5 meaningful loading on the integrated nodal loads: refuse exact
-    // force+moment cancellation (and non-finite loads) before the solver
-    // reports a trivial equilibrium. A pure couple passes on its moment.
-    check_meaningful_loading(&point_loads, &volume.mesh.nodes)?;
+    // force+moment cancellation, non-finite loads, and loads applied
+    // entirely to fixed support nodes before the solver reports a trivial
+    // zero-field equilibrium. A pure couple passes on its moment; partial
+    // load/fixed overlap (shared face edge) passes on its free part.
+    check_meaningful_loading(&point_loads, &volume.mesh.nodes, &fixed_nodes)?;
 
     // 4. Linear static solve with the assigned material. The material record
     // was resolved in ValidateConfig (§9.2) and is reused for the failure
@@ -2627,7 +2688,7 @@ mod tests {
         };
 
         // No loads at all.
-        let err = check_meaningful_loading(&[], &nodes).unwrap_err();
+        let err = check_meaningful_loading(&[], &nodes, &[]).unwrap_err();
         assert!(
             matches!(err, WorkflowError::NoMeaningfulLoading { .. }),
             "{err}"
@@ -2638,6 +2699,7 @@ mod tests {
         let err = check_meaningful_loading(
             &[load(1, [0.0, -100.0, 0.0]), load(1, [0.0, 100.0, 0.0])],
             &nodes,
+            &[],
         )
         .unwrap_err();
         let msg = format!("{err}");
@@ -2648,10 +2710,11 @@ mod tests {
         assert!(msg.contains("cancel"), "{msg}");
 
         // All-zero nodal forces are not meaningful loading either.
-        assert!(check_meaningful_loading(&[load(0, [0.0; 3])], &nodes).is_err());
+        assert!(check_meaningful_loading(&[load(0, [0.0; 3])], &nodes, &[]).is_err());
 
         // Non-finite nodal force is refused by name.
-        let err = check_meaningful_loading(&[load(0, [f64::NAN, 0.0, 0.0])], &nodes).unwrap_err();
+        let err =
+            check_meaningful_loading(&[load(0, [f64::NAN, 0.0, 0.0])], &nodes, &[]).unwrap_err();
         assert!(format!("{err}").contains("non-finite"), "{err}");
 
         // A pure couple: zero resultant force, non-zero resultant moment
@@ -2659,6 +2722,7 @@ mod tests {
         check_meaningful_loading(
             &[load(0, [0.0, 100.0, 0.0]), load(1, [0.0, -100.0, 0.0])],
             &nodes,
+            &[],
         )
         .expect("pure couple is meaningful loading");
 
@@ -2668,6 +2732,7 @@ mod tests {
         check_meaningful_loading(
             &[load(0, [100.0, 0.0, 0.0]), load(1, [-100.0, 0.0, 0.0])],
             &nodes,
+            &[],
         )
         .expect("self-equilibrated loading is meaningful");
 
@@ -2676,8 +2741,63 @@ mod tests {
         check_meaningful_loading(
             &[load(1, [0.0, -100.0, 0.0]), load(1, [0.0, 99.99, 0.0])],
             &nodes,
+            &[],
         )
         .expect("small real resultant is meaningful loading");
+
+        // Load applied entirely to a fixed node: absorbed by the reaction,
+        // zero field, refused by name.
+        let err =
+            check_meaningful_loading(&[load(0, [0.0, -100.0, 0.0])], &nodes, &[0]).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            matches!(err, WorkflowError::LoadOnFixedSupport { .. }),
+            "{msg}"
+        );
+        assert!(msg.contains("fixed support node(s) [0]"), "{msg}");
+        assert_eq!(err.failing_stage(), WorkflowStage::BoundaryConditions);
+
+        // A point moment entirely on a fixed node is refused the same way.
+        let err = check_meaningful_loading(
+            &[PointLoad {
+                node: 0,
+                force: [0.0; 3],
+                moment: [0.0, 0.0, 50.0],
+            }],
+            &nodes,
+            &[0],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, WorkflowError::LoadOnFixedSupport { .. }),
+            "{err}"
+        );
+
+        // Partial overlap is legitimate: part of the load on the fixed
+        // node, part on a free node (shared face edge) passes.
+        check_meaningful_loading(
+            &[load(0, [0.0, -100.0, 0.0]), load(1, [0.0, -100.0, 0.0])],
+            &nodes,
+            &[0],
+        )
+        .expect("partial load/fixed overlap is meaningful loading");
+
+        // Cancelling loads on free nodes plus a real load only on the
+        // fixed node still cannot act.
+        let err = check_meaningful_loading(
+            &[
+                load(1, [0.0, -100.0, 0.0]),
+                load(1, [0.0, 100.0, 0.0]),
+                load(0, [0.0, -50.0, 0.0]),
+            ],
+            &nodes,
+            &[0],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, WorkflowError::LoadOnFixedSupport { .. }),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2798,6 +2918,38 @@ mod tests {
         );
         assert!(msg.contains("cancel"), "{msg}");
 
+        // Load face is the fixed face: every integrated nodal load lands
+        // on a fixed node, so the field would be trivially zero with
+        // balanced reactions. Refused by name before the solve.
+        let structural = StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: Some("FixedSupport_01".into()),
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 100.0,
+            face_loads: Vec::new(),
+        };
+        let (volume, exact) = synthetic_cube_fixture();
+        let err = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            fixture_engineering(structural.clone()),
+            "Al 7075-T6".into(),
+            fixture_material(),
+            fixture_mesh_settings(),
+            structural,
+            exact,
+            volume,
+            &out_dir,
+            Some(&materials),
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            matches!(err, WorkflowError::LoadOnFixedSupport { .. }),
+            "{msg}"
+        );
+        assert!(msg.contains("fixed support node"), "{msg}");
+
         // Fixed face reduced to a single mesh node: rigid rotations about
         // that point are unconstrained and named before the solve.
         let structural = StructuralSetup {
@@ -2899,6 +3051,34 @@ mod tests {
         assert!(err.stages[1..]
             .iter()
             .all(|r| r.state == StageState::Pending));
+
+        // A real material without the blocks this workflow needs (CFRP is
+        // orthotropic-only: no isotropic elastic, no isotropic strength)
+        // fails at ValidateConfig (§9.2), not after meshing/solving, and
+        // no default material is substituted for it.
+        let (mut doc, part_id) = ledger_doc("CFRP Unidirectional", loaded.clone());
+        let out_dir = fixture_out_dir("cfrp-material");
+        let err = run_structural_workflow_with_ledger(
+            &mut doc,
+            &part_id,
+            &kernel,
+            &out_dir,
+            Some(&materials),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.stage, WorkflowStage::ValidateConfig, "{err}");
+        assert!(
+            matches!(err.error, WorkflowError::Material(_)),
+            "{}",
+            err.error
+        );
+        assert!(
+            format!("{}", err.error).contains("elastic"),
+            "{}",
+            err.error
+        );
+        assert_eq!(err.stages[0].state, StageState::Failed);
 
         // No load configured fails at ValidateConfig (§9.5), even with a
         // valid material.
