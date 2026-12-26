@@ -18,6 +18,10 @@
       unconstrained) and the integrated nodal loads must carry a meaningful
       resultant force or moment (a pure couple passes; exact cancellation of
       both does not).
+    - Equilibrium is reported as an `EquilibriumReport` (§9.6, thresholds
+      unchanged) and every result carries `AnalysisProvenance` (§9.7) with
+      document/body/setup hashes and stale/current semantics; both persist
+      additively in `results.json` (old files load with `None`).
     - `run_structural_workflow_with_ledger` records the exact failing stage at the raise
       site; earlier stages remain `Completed` and later stages remain `Pending`.
 */
@@ -326,6 +330,252 @@ impl WorkflowError {
     }
 }
 
+/// Relative equilibrium tolerance (PLAN_12H §9.6). Unchanged from the
+/// original inline checks: reporting improved, thresholds not weakened.
+pub const EQUILIBRIUM_REL_TOL: f64 = 1.0e-6;
+
+/// Force and moment equilibrium of one solved workflow run (PLAN_12H §9.6).
+///
+/// Residuals are `reaction + applied` (reactions must cancel the applied
+/// load), for force in N and for moment about the global origin in N·m.
+/// Normalisation is scale-aware and exactly the pre-existing check:
+///
+/// - force scale `max(|applied force|, 1 N)`;
+///   `force_tolerance_n = EQUILIBRIUM_REL_TOL * force scale`;
+///   `normalised_force_residual = |force residual| / force scale`.
+/// - moment scale `max(|applied moment|, |applied force|, 1)` (the applied
+///   force magnitude enters because a force resultant acting at a metre-scale
+///   lever arm produces a moment of that order; the `1` floor keeps a pure
+///   couple or an unloaded axis on an absolute 1e-6 tolerance);
+///   `moment_tolerance_nm = EQUILIBRIUM_REL_TOL * moment scale`;
+///   `normalised_moment_residual = |moment residual| / moment scale`.
+///
+/// A quantity passes iff its residual magnitude is finite and within its
+/// tolerance (equivalently, its normalised residual is finite and
+/// `<= EQUILIBRIUM_REL_TOL`). A non-finite residual always fails.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EquilibriumReport {
+    pub applied_force_n: [f64; 3],
+    pub reaction_force_n: [f64; 3],
+    /// `reaction_force_n + applied_force_n`, N.
+    pub force_residual_n: [f64; 3],
+    /// `|force_residual_n| / max(|applied_force_n|, 1)`, dimensionless.
+    pub normalised_force_residual: f64,
+    pub force_tolerance_n: f64,
+    pub force_passed: bool,
+    pub applied_moment_nm: [f64; 3],
+    pub reaction_moment_nm: [f64; 3],
+    /// `reaction_moment_nm + applied_moment_nm`, N·m about the origin.
+    pub moment_residual_nm: [f64; 3],
+    /// `|moment_residual_nm| / max(|applied_moment_nm|, |applied_force_n|, 1)`.
+    pub normalised_moment_residual: f64,
+    pub moment_tolerance_nm: f64,
+    pub moment_passed: bool,
+    /// `force_passed && moment_passed`.
+    pub passed: bool,
+}
+
+fn vec_mag(v: [f64; 3]) -> f64 {
+    (v[0].powi(2) + v[1].powi(2) + v[2].powi(2)).sqrt()
+}
+
+impl EquilibriumReport {
+    /// Pure constructor from the four resultant vectors; no solver, mesh or
+    /// kernel is involved, so the §9.6 arithmetic is unit-testable alone.
+    pub fn new(
+        applied_force_n: [f64; 3],
+        reaction_force_n: [f64; 3],
+        applied_moment_nm: [f64; 3],
+        reaction_moment_nm: [f64; 3],
+    ) -> Self {
+        let force_residual_n = [
+            reaction_force_n[0] + applied_force_n[0],
+            reaction_force_n[1] + applied_force_n[1],
+            reaction_force_n[2] + applied_force_n[2],
+        ];
+        let force_scale = vec_mag(applied_force_n).max(1.0);
+        let force_tolerance_n = EQUILIBRIUM_REL_TOL * force_scale;
+        let force_residual_mag = vec_mag(force_residual_n);
+        let force_passed =
+            force_residual_mag.is_finite() && force_residual_mag <= force_tolerance_n;
+
+        let moment_residual_nm = [
+            reaction_moment_nm[0] + applied_moment_nm[0],
+            reaction_moment_nm[1] + applied_moment_nm[1],
+            reaction_moment_nm[2] + applied_moment_nm[2],
+        ];
+        let moment_scale = vec_mag(applied_moment_nm)
+            .max(vec_mag(applied_force_n))
+            .max(1.0);
+        let moment_tolerance_nm = EQUILIBRIUM_REL_TOL * moment_scale;
+        let moment_residual_mag = vec_mag(moment_residual_nm);
+        let moment_passed =
+            moment_residual_mag.is_finite() && moment_residual_mag <= moment_tolerance_nm;
+
+        Self {
+            applied_force_n,
+            reaction_force_n,
+            force_residual_n,
+            normalised_force_residual: force_residual_mag / force_scale,
+            force_tolerance_n,
+            force_passed,
+            applied_moment_nm,
+            reaction_moment_nm,
+            moment_residual_nm,
+            normalised_moment_residual: moment_residual_mag / moment_scale,
+            moment_tolerance_nm,
+            moment_passed,
+            passed: force_passed && moment_passed,
+        }
+    }
+
+    /// The workflow gate: `Ok` iff [`Self::passed`], otherwise the existing
+    /// named error for the first failing quantity (force before moment, as
+    /// before), naming residual, reaction, applied load and tolerance.
+    pub fn check(&self) -> Result<(), WorkflowError> {
+        if !self.force_passed {
+            return Err(WorkflowError::NotInEquilibrium {
+                residual: self.force_residual_n,
+                reaction: self.reaction_force_n,
+                applied: self.applied_force_n,
+                tolerance: self.force_tolerance_n,
+            });
+        }
+        if !self.moment_passed {
+            return Err(WorkflowError::NotInMomentEquilibrium {
+                residual: self.moment_residual_nm,
+                reaction: self.reaction_moment_nm,
+                applied: self.applied_moment_nm,
+                tolerance: self.moment_tolerance_nm,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Effective material properties actually used by one run (PLAN_12H §9.7),
+/// copied from the resolved [`MaterialRecord`]. A property the record does
+/// not carry stays `None`; nothing is invented.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MaterialProvenance {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youngs_modulus_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poisson_ratio: Option<f64>,
+    pub density_kg_m3: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_strength_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultimate_strength_pa: Option<f64>,
+}
+
+impl From<&MaterialRecord> for MaterialProvenance {
+    fn from(record: &MaterialRecord) -> Self {
+        Self {
+            name: record.name.clone(),
+            youngs_modulus_pa: record.elastic.map(|e| e.e_pa),
+            poisson_ratio: record.elastic.map(|e| e.nu),
+            density_kg_m3: record.rho_kg_m3,
+            yield_strength_pa: record.strength.as_ref().map(|s| s.yield_pa),
+            ultimate_strength_pa: record.strength.as_ref().map(|s| s.ultimate_pa),
+        }
+    }
+}
+
+/// Mesh-convergence state of one result (PLAN_12H §9.7). A single workflow
+/// run performs no refinement study, so it records `NotAssessed` rather
+/// than fabricating a convergence claim; a mesh study is the only source
+/// that may report anything stronger.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConvergenceState {
+    NotAssessed,
+}
+
+/// Provenance of one workflow result (PLAN_12H §9.7): what geometry, setup,
+/// material, mesh and solver produced it, and whether it is still current.
+///
+/// `document_hash` is [`CadDocument::document_hash`] of the document with
+/// `engineering.last_analysis` cleared (see
+/// [`AnalysisProvenance::document_hash_for`]), so writing this very result
+/// into the document does not make it stale, while any geometry, material,
+/// mesh, load or support edit does. `body_hash` is the exact kernel body
+/// hash when the kernel reported one, else `None` — never invented.
+/// `engineering_setup_hash` is SHA-256 over the deterministic serde JSON of
+/// `(material record, mesh settings, structural setup)`, so a materials-file
+/// change also moves it; `None` only if that serialisation failed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AnalysisProvenance {
+    pub document_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_hash: Option<String>,
+    pub part_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engineering_setup_hash: Option<String>,
+    pub material: MaterialProvenance,
+    pub mesh_node_count: usize,
+    pub mesh_element_count: usize,
+    pub mesh_global_size_m: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_min_size_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_max_size_m: Option<f64>,
+    pub mesh_element_family: String,
+    /// Persistent face names carrying fixed supports.
+    pub fixed_face_names: Vec<String>,
+    pub fixed_node_count: usize,
+    /// Persistent face names carrying a surface load, one entry per load
+    /// statement (a face loaded twice appears twice).
+    pub load_face_names: Vec<String>,
+    /// Integrated nodal point loads handed to the solver.
+    pub point_load_count: usize,
+    pub solver: String,
+    pub solver_version: String,
+    pub run_id: String,
+    pub results_hash: String,
+    /// Hash of the exact solver scene (mesh + boundary conditions + loads)
+    /// from the run receipt.
+    pub solver_scene_hash: String,
+    /// Unit system of every quantity in the result.
+    pub units: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub equilibrium: EquilibriumReport,
+    pub convergence_state: ConvergenceState,
+    /// Wall-clock time of the run. `None`: this crate uses no clock source,
+    /// and a timestamp is not fabricated to fill the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at_unix_seconds: Option<u64>,
+}
+
+impl AnalysisProvenance {
+    /// The document hash provenance is recorded against: the document with
+    /// `engineering.last_analysis` cleared, so persisting a result does not
+    /// itself invalidate that result. Callers checking freshness must hash
+    /// the current document through this same normalisation.
+    pub fn document_hash_for(doc: &CadDocument) -> String {
+        let mut normalised = doc.clone();
+        if let Some(engineering) = &mut normalised.engineering {
+            engineering.last_analysis = None;
+        }
+        normalised.document_hash()
+    }
+
+    /// Whether this result no longer describes the given current document /
+    /// exact body. Stale iff the (normalised) document hash differs, or the
+    /// body hash differs — including recorded-vs-current `Some`/`None`
+    /// mismatch, where sameness of geometry cannot be confirmed.
+    pub fn is_stale_for(&self, document_hash: &str, body_hash: Option<&str>) -> bool {
+        self.document_hash != document_hash || self.body_hash.as_deref() != body_hash
+    }
+
+    /// Inverse of [`Self::is_stale_for`].
+    pub fn is_current_for(&self, document_hash: &str, body_hash: Option<&str>) -> bool {
+        !self.is_stale_for(document_hash, body_hash)
+    }
+}
+
 /// Outputs of one complete workflow run.
 #[derive(Debug, Clone)]
 pub struct WorkflowReport {
@@ -336,6 +586,11 @@ pub struct WorkflowReport {
     pub resolved_faces: Vec<(String, usize)>,
     pub run: StructRunOutput,
     pub failure: FailureReport,
+    /// §9.6 equilibrium report the run was gated on (always `passed` here;
+    /// a failing report returns an error instead of a report).
+    pub equilibrium: EquilibriumReport,
+    /// §9.7 provenance of this result.
+    pub provenance: AnalysisProvenance,
     pub results_path: PathBuf,
     /// Ordered stage ledger of this run; on a successful run every stage is
     /// Completed in WorkflowStage::ORDER.
@@ -357,6 +612,13 @@ pub struct WorkflowResults {
     pub run: StructRunOutput,
     pub failure: FailureReport,
     pub face_bindings: Vec<FaceMeshBinding>,
+    /// §9.6 equilibrium report. Additive: results files written before it
+    /// existed load with `None` (unknown, not assumed passing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equilibrium: Option<EquilibriumReport>,
+    /// §9.7 analysis provenance. Additive, same `None`-for-old-files rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<AnalysisProvenance>,
 }
 
 impl WorkflowResults {
@@ -1428,6 +1690,7 @@ fn run_structural_stages(
     // 4. Linear static solve with the assigned material. The material record
     // was resolved in ValidateConfig (§9.2) and is reused for the failure
     // assessment below, so both see the same record.
+    let scene_fixed_node_count = fixed_nodes.len();
     let scene = StructScene {
         schema_version: CURRENT_SCHEMA_VERSION.to_string(),
         case_name: format!("{}-{}", doc.name, part_id),
@@ -1448,50 +1711,17 @@ fn run_structural_stages(
     };
     let run = run_struct_scene(&scene, materials_dir)?;
 
-    // 5. Equilibrium validation: reactions must balance applied loads in
-    // both force and moment about the global origin.
+    // 5. Equilibrium validation (§9.6): reactions must balance applied
+    // loads in both force and moment about the global origin. The report
+    // is kept on the result; the gate thresholds are unchanged.
     let reaction = run.results.reaction_sum_n;
-    let residual = [
-        reaction[0] + run.results.applied_load_sum_n[0],
-        reaction[1] + run.results.applied_load_sum_n[1],
-        reaction[2] + run.results.applied_load_sum_n[2],
-    ];
-    let applied_mag = (run.results.applied_load_sum_n[0].powi(2)
-        + run.results.applied_load_sum_n[1].powi(2)
-        + run.results.applied_load_sum_n[2].powi(2))
-    .sqrt();
-    let residual_mag = (residual[0].powi(2) + residual[1].powi(2) + residual[2].powi(2)).sqrt();
-    let tolerance = 1.0e-6 * applied_mag.max(1.0);
-    if !residual_mag.is_finite() || residual_mag > tolerance {
-        return Err(WorkflowError::NotInEquilibrium {
-            residual,
-            reaction,
-            applied: run.results.applied_load_sum_n,
-            tolerance,
-        });
-    }
-    let reaction_moment = run.results.reaction_moment_sum_nm;
-    let residual_moment = [
-        reaction_moment[0] + run.results.applied_load_moment_sum_nm[0],
-        reaction_moment[1] + run.results.applied_load_moment_sum_nm[1],
-        reaction_moment[2] + run.results.applied_load_moment_sum_nm[2],
-    ];
-    let applied_moment_mag = (run.results.applied_load_moment_sum_nm[0].powi(2)
-        + run.results.applied_load_moment_sum_nm[1].powi(2)
-        + run.results.applied_load_moment_sum_nm[2].powi(2))
-    .sqrt();
-    let residual_moment_mag =
-        (residual_moment[0].powi(2) + residual_moment[1].powi(2) + residual_moment[2].powi(2))
-            .sqrt();
-    let moment_tolerance = 1.0e-6 * applied_moment_mag.max(applied_mag).max(1.0);
-    if !residual_moment_mag.is_finite() || residual_moment_mag > moment_tolerance {
-        return Err(WorkflowError::NotInMomentEquilibrium {
-            residual: residual_moment,
-            reaction: reaction_moment,
-            applied: run.results.applied_load_moment_sum_nm,
-            tolerance: moment_tolerance,
-        });
-    }
+    let equilibrium = EquilibriumReport::new(
+        run.results.applied_load_sum_n,
+        reaction,
+        run.results.applied_load_moment_sum_nm,
+        run.results.reaction_moment_sum_nm,
+    );
+    equilibrium.check()?;
 
     // 6. Failure assessment and factor of safety from the assigned material.
     let demands: Vec<ElementStressDemand> = run
@@ -1506,7 +1736,49 @@ fn run_structural_stages(
     let policy = FailurePolicy::default();
     let failure = assess_failure(&material, &demands, &policy)?;
 
-    // 7. Save results beside the document.
+    // 7. Provenance (§9.7) and save results beside the document. The
+    // document hash is taken over the document carrying this run's
+    // engineering setup with `last_analysis` cleared, so recording the
+    // result below does not make it stale (see AnalysisProvenance).
+    let provenance = {
+        let mut engineering_for_hash = engineering.clone();
+        engineering_for_hash.last_analysis = None;
+        let mut doc_for_hash = doc.clone();
+        doc_for_hash.engineering = Some(engineering_for_hash);
+        AnalysisProvenance {
+            document_hash: doc_for_hash.document_hash(),
+            body_hash: exact.body_hash.clone(),
+            part_id: part_id.to_string(),
+            engineering_setup_hash: serde_json::to_vec(&(&material, &mesh_settings, &structural))
+                .ok()
+                .map(|bytes| blackbird_core::scene::sha256_hex(&bytes)),
+            material: MaterialProvenance::from(&material),
+            mesh_node_count: volume.mesh.nodes.len(),
+            mesh_element_count: volume.mesh.elements.len(),
+            mesh_global_size_m: mesh_settings.global_size_m,
+            mesh_min_size_m: mesh_settings.min_size_m,
+            mesh_max_size_m: mesh_settings.max_size_m,
+            mesh_element_family: mesh_settings.element_family.clone(),
+            fixed_face_names: structural.fixed_face_names.clone(),
+            fixed_node_count: scene_fixed_node_count,
+            load_face_names: surface_load_specs
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect(),
+            point_load_count: scene.point_loads.len(),
+            solver: run.receipt.solver.clone(),
+            solver_version: run.receipt.solver_version.clone(),
+            run_id: run.receipt.run_id.clone(),
+            results_hash: run.receipt.results_hash.clone(),
+            solver_scene_hash: run.receipt.scene_hash.clone(),
+            units: "SI (m, N, Pa, N*m)".into(),
+            warnings: Vec::new(),
+            equilibrium: equilibrium.clone(),
+            convergence_state: ConvergenceState::NotAssessed,
+            // No clock source is used in this crate; not fabricated.
+            recorded_at_unix_seconds: None,
+        }
+    };
     let results_path = out_dir.join("results.json");
     let saved = WorkflowResults {
         schema_version: WORKFLOW_RESULTS_SCHEMA.into(),
@@ -1514,6 +1786,8 @@ fn run_structural_stages(
         run: run.clone(),
         failure: failure.clone(),
         face_bindings: bindings.values().cloned().collect(),
+        equilibrium: Some(equilibrium.clone()),
+        provenance: Some(provenance.clone()),
     };
     saved.save(&results_path)?;
 
@@ -1557,6 +1831,8 @@ fn run_structural_stages(
         resolved_faces,
         run,
         failure,
+        equilibrium,
+        provenance,
         results_path,
         stages,
     })
@@ -2652,5 +2928,250 @@ mod tests {
         assert!(err.stages[1..]
             .iter()
             .all(|r| r.state == StageState::Pending));
+    }
+
+    #[test]
+    fn equilibrium_balanced_passes_with_zero_normalised_residual() {
+        let report = EquilibriumReport::new(
+            [0.0, -1150.0, 0.0],
+            [0.0, 1150.0, 0.0],
+            [575.0, 0.0, -650.0],
+            [-575.0, 0.0, 650.0],
+        );
+        assert!(report.passed && report.force_passed && report.moment_passed);
+        assert_eq!(report.force_residual_n, [0.0; 3]);
+        assert_eq!(report.moment_residual_nm, [0.0; 3]);
+        assert_eq!(report.normalised_force_residual, 0.0);
+        assert_eq!(report.normalised_moment_residual, 0.0);
+        // Tolerance is exactly the pre-existing 1e-6 * max(|applied|, 1).
+        assert_eq!(report.force_tolerance_n, 1.0e-6 * 1150.0);
+        report.check().unwrap();
+    }
+
+    #[test]
+    fn equilibrium_unbalanced_fails_naming_the_quantities() {
+        let report =
+            EquilibriumReport::new([0.0, -100.0, 0.0], [0.0, 99.0, 0.0], [0.0; 3], [0.0; 3]);
+        assert!(!report.passed && !report.force_passed && report.moment_passed);
+        assert_eq!(report.force_residual_n, [0.0, -1.0, 0.0]);
+        assert!((report.normalised_force_residual - 0.01).abs() < 1e-15);
+        let err = report.check().unwrap_err();
+        assert!(
+            matches!(err, WorkflowError::NotInEquilibrium { .. }),
+            "{err}"
+        );
+        let msg = err.to_string();
+        for needle in ["residual", "reactions", "applied", "tolerance"] {
+            assert!(msg.contains(needle), "{msg} missing {needle}");
+        }
+        // Moment-only imbalance names the moment variant instead.
+        let report = EquilibriumReport::new(
+            [0.0, -100.0, 0.0],
+            [0.0, 100.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [-9.0, 0.0, 0.0],
+        );
+        assert!(!report.passed && report.force_passed && !report.moment_passed);
+        assert!(matches!(
+            report.check().unwrap_err(),
+            WorkflowError::NotInMomentEquilibrium { .. }
+        ));
+    }
+
+    #[test]
+    fn equilibrium_pure_couple_passes_on_moment_alone() {
+        let report =
+            EquilibriumReport::new([0.0; 3], [0.0; 3], [0.0, 0.0, 50.0], [0.0, 0.0, -50.0]);
+        assert!(report.passed);
+        assert_eq!(report.normalised_moment_residual, 0.0);
+        // Moment scale = max(|applied moment|, |applied force|, 1) = 50.
+        assert_eq!(report.moment_tolerance_nm, 1.0e-6 * 50.0);
+        report.check().unwrap();
+    }
+
+    #[test]
+    fn equilibrium_non_finite_residual_fails() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let report =
+                EquilibriumReport::new([0.0, -100.0, 0.0], [0.0, bad, 0.0], [0.0; 3], [0.0; 3]);
+            assert!(!report.passed && !report.force_passed, "reaction {bad}");
+            assert!(report.check().is_err());
+            let report = EquilibriumReport::new([0.0; 3], [0.0; 3], [bad, 0.0, 0.0], [0.0; 3]);
+            assert!(!report.passed && !report.moment_passed, "moment {bad}");
+            assert!(report.check().is_err());
+        }
+    }
+
+    #[test]
+    fn equilibrium_normalisation_is_scale_aware_with_unit_floor() {
+        // Large load: 1 N residual on 2e6 N applied normalises to 5e-7,
+        // inside the 1e-6 relative tolerance (absolute tolerance 2 N).
+        let report = EquilibriumReport::new(
+            [2.0e6, 0.0, 0.0],
+            [-2.0e6 + 1.0, 0.0, 0.0],
+            [0.0; 3],
+            [0.0; 3],
+        );
+        assert!(report.passed);
+        assert_eq!(report.force_tolerance_n, 2.0);
+        assert!((report.normalised_force_residual - 5.0e-7).abs() < 1e-15);
+        // Small load: the scale floors at 1 N, so a 2e-6 N residual on a
+        // 0.5 N load normalises to 2e-6 and fails (tolerance stays 1e-6 N).
+        let report = EquilibriumReport::new(
+            [0.5, 0.0, 0.0],
+            [-0.5 + 2.0e-6, 0.0, 0.0],
+            [0.0; 3],
+            [0.0; 3],
+        );
+        assert!(!report.passed);
+        assert_eq!(report.force_tolerance_n, 1.0e-6);
+        assert!((report.normalised_force_residual - 2.0e-6).abs() < 1e-15);
+        // Moment scale also takes the applied force magnitude: no applied
+        // moment, 1e4 N applied force, 5e-3 N*m residual -> 5e-7, passes.
+        let report = EquilibriumReport::new(
+            [1.0e4, 0.0, 0.0],
+            [-1.0e4, 0.0, 0.0],
+            [0.0; 3],
+            [5.0e-3, 0.0, 0.0],
+        );
+        assert!(report.passed);
+        assert_eq!(report.moment_tolerance_nm, 1.0e-2);
+        assert!((report.normalised_moment_residual - 5.0e-7).abs() < 1e-15);
+    }
+
+    fn sample_provenance() -> AnalysisProvenance {
+        AnalysisProvenance {
+            document_hash: "doc-hash".into(),
+            body_hash: Some("body-hash".into()),
+            part_id: "part-0001".into(),
+            engineering_setup_hash: Some("setup-hash".into()),
+            material: MaterialProvenance {
+                name: "Al 7075-T6".into(),
+                youngs_modulus_pa: Some(71.7e9),
+                poisson_ratio: Some(0.33),
+                density_kg_m3: 2810.0,
+                yield_strength_pa: Some(503.0e6),
+                ultimate_strength_pa: Some(572.0e6),
+            },
+            mesh_node_count: 8,
+            mesh_element_count: 6,
+            mesh_global_size_m: 0.5,
+            mesh_min_size_m: None,
+            mesh_max_size_m: None,
+            mesh_element_family: "tet4".into(),
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            fixed_node_count: 4,
+            load_face_names: vec!["LoadFace_01".into()],
+            point_load_count: 4,
+            solver: "blackbird-structures".into(),
+            solver_version: "0.1.0".into(),
+            run_id: "run-1".into(),
+            results_hash: "results-hash".into(),
+            solver_scene_hash: "scene-hash".into(),
+            units: "SI (m, N, Pa, N*m)".into(),
+            warnings: Vec::new(),
+            equilibrium: EquilibriumReport::new(
+                [0.0, -100.0, 0.0],
+                [0.0, 100.0, 0.0],
+                [0.0; 3],
+                [0.0; 3],
+            ),
+            convergence_state: ConvergenceState::NotAssessed,
+            recorded_at_unix_seconds: None,
+        }
+    }
+
+    #[test]
+    fn provenance_staleness_tracks_document_and_body_hash() {
+        let provenance = sample_provenance();
+        assert!(provenance.is_current_for("doc-hash", Some("body-hash")));
+        assert!(!provenance.is_stale_for("doc-hash", Some("body-hash")));
+        // Any document edit (geometry/material/load/support) moves the hash.
+        assert!(provenance.is_stale_for("other-doc", Some("body-hash")));
+        // A different exact body is stale even at the same document hash.
+        assert!(provenance.is_stale_for("doc-hash", Some("other-body")));
+        // Recorded body vs no current body: sameness cannot be confirmed.
+        assert!(provenance.is_stale_for("doc-hash", None));
+        // Convergence is explicitly not assessed for a single run, and no
+        // timestamp is fabricated.
+        assert_eq!(provenance.convergence_state, ConvergenceState::NotAssessed);
+        assert_eq!(provenance.recorded_at_unix_seconds, None);
+        let json = serde_json::to_string(&provenance).unwrap();
+        assert!(json.contains("\"not_assessed\""), "{json}");
+        assert!(!json.contains("recorded_at_unix_seconds"), "{json}");
+    }
+
+    #[test]
+    fn old_workflow_results_without_equilibrium_or_provenance_still_load() {
+        let (volume, exact) = synthetic_cube_fixture();
+        let structural = StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: Some("LoadFace_01".into()),
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 120.0,
+            face_loads: Vec::new(),
+        };
+        let engineering = fixture_engineering(structural.clone());
+        let mut doc = CadDocument::new("cube-provenance");
+        let out_dir = fixture_out_dir("provenance");
+        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+        let report = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            engineering,
+            "Al 7075-T6".into(),
+            fixture_material(),
+            MeshSettings {
+                global_size_m: 0.5,
+                min_size_m: None,
+                max_size_m: None,
+                element_family: "tet4".into(),
+            },
+            structural,
+            exact,
+            volume,
+            &out_dir,
+            Some(&materials),
+        )
+        .expect("fixture stages must solve");
+
+        // §9.6/§9.7 are on the report and persisted in results.json.
+        assert!(report.equilibrium.passed);
+        assert!(report.equilibrium.normalised_force_residual <= EQUILIBRIUM_REL_TOL);
+        let provenance = &report.provenance;
+        assert_eq!(provenance.part_id, "part-0001");
+        assert_eq!(provenance.body_hash, None, "kernel reported no body hash");
+        assert!(provenance.engineering_setup_hash.is_some());
+        assert_eq!(provenance.material.name, "Al 7075-T6");
+        assert!(provenance.material.youngs_modulus_pa.is_some());
+        assert!(provenance.material.yield_strength_pa.is_some());
+        assert_eq!(provenance.mesh_node_count, 8);
+        assert_eq!(provenance.mesh_element_count, 6);
+        assert_eq!(provenance.fixed_face_names, vec!["FixedSupport_01"]);
+        assert_eq!(provenance.load_face_names, vec!["LoadFace_01"]);
+        assert_eq!(provenance.convergence_state, ConvergenceState::NotAssessed);
+        assert!(provenance.warnings.is_empty());
+        // Recording the result in the document must not make it stale.
+        let current = AnalysisProvenance::document_hash_for(&doc);
+        assert!(provenance.is_current_for(&current, None), "{provenance:?}");
+        assert!(provenance.is_stale_for("edited-doc", None));
+
+        let saved = WorkflowResults::load(&report.results_path).expect("results reload");
+        assert_eq!(saved.equilibrium.as_ref(), Some(&report.equilibrium));
+        assert_eq!(saved.provenance.as_ref(), Some(&report.provenance));
+
+        // A pre-E2 results.json (no equilibrium/provenance keys) still loads,
+        // with both explicitly None rather than assumed.
+        let text = std::fs::read_to_string(&report.results_path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let object = value.as_object_mut().unwrap();
+        assert!(object.remove("equilibrium").is_some());
+        assert!(object.remove("provenance").is_some());
+        let old_path = out_dir.join("old-results.json");
+        std::fs::write(&old_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        let old = WorkflowResults::load(&old_path).expect("old results must load");
+        assert_eq!(old.equilibrium, None);
+        assert_eq!(old.provenance, None);
+        assert_eq!(old.run.receipt.run_id, saved.run.receipt.run_id);
     }
 }
