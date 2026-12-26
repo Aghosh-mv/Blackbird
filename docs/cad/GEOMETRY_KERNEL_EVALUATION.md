@@ -111,7 +111,7 @@ as a separate process and talks to over the same JSON protocol.
 
 - **Strengths**: industry-grade robustness and support.
 - **Weaknesses**: commercial licence cost and redistribution restrictions
-  incompatible with an open-source MIT/Apache project; not available on this
+  incompatible with an open-source Apache-2.0 project; not available on this
   host; cannot be validated here.
 - **Verdict**: rejected.
 

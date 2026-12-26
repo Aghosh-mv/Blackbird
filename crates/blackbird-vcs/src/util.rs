@@ -1,7 +1,7 @@
-// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
-// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
-// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
-// Kalpajit Bepary or Vayu Dynamics governs your use.
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
+// Licensed under the Apache License, Version 2.0 (LICENSE.txt); retain this notice
+// and the NOTICE attribution in modified copies.
+// SPDX-License-Identifier: Apache-2.0
 
 //! Small pure helpers: SHA-256 hex, RFC 3339 UTC timestamps, and the one
 //! validator for project-relative paths and branch names.
