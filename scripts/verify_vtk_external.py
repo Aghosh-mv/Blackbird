@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
-# Licensed under the Apache License, Version 2.0 (LICENSE.txt); retain this notice
+# Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
 # and the NOTICE attribution in modified copies.
 # SPDX-License-Identifier: Apache-2.0
 
