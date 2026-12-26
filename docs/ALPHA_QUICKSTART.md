@@ -27,7 +27,7 @@ example scenes.
 
 The bundle contains: `blackbird(.exe)`, `blackbird-ui(.exe)` (the optional
 desktop GUI), `QUICKSTART.md` (this file), `README.md`, `VERSION.json`,
-`LICENSE.txt` (Apache-2.0), `NOTICE`, and two example scenes in
+`LICENSE` (Apache-2.0), `NOTICE`, and two example scenes in
 `examples/`. Windows also has `launch-gui.cmd`; Linux has `launch-gui.sh`,
 `blackbird.desktop` and `blackbird.svg`.
 
