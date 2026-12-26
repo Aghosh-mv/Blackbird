@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
-// Licensed under the Apache License, Version 2.0 (LICENSE.txt); retain this notice
+// Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
 // and the NOTICE attribution in modified copies.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -3274,7 +3274,7 @@ impl BlackbirdApp {
                 ui_kit::card(ui, &t, self.design.density, |ui| {
                     ui.monospace("Organization : Vayu Dynamics");
                     ui.monospace("Version      : 0.1.0");
-                    ui.monospace("License      : Apache-2.0 (LICENSE.txt)");
+                    ui.monospace("License      : Apache-2.0 (LICENSE)");
                     ui.monospace(format!(
                         "Theme / Scale: {} / {} ({})",
                         self.design.kind.label(),
