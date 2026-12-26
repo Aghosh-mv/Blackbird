@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
-# Licensed under the Apache License, Version 2.0 (LICENSE.txt); retain this notice
+# Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
 # and the NOTICE attribution in modified copies.
 # SPDX-License-Identifier: Apache-2.0
 
@@ -65,7 +65,7 @@ try {
     Copy-Item -LiteralPath "README.md" -Destination (Join-Path $stage "README.md")
     Copy-Item -LiteralPath "crates\blackbird-core\templates\first_flight_naca0012.json" -Destination (Join-Path $stage "examples\first_flight_naca0012.json")
     Copy-Item -LiteralPath "cases\wing_vlm_re1e6\scene.json" -Destination (Join-Path $stage "examples\wing_vlm_re1e6.json")
-    foreach ($f in @("LICENSE.txt", "NOTICE")) {
+    foreach ($f in @("LICENSE", "NOTICE")) {
         if (Test-Path -LiteralPath $f) { Copy-Item -LiteralPath $f -Destination (Join-Path $stage $f) }
     }
 
