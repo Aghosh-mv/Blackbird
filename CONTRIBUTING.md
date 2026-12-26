@@ -8,7 +8,7 @@ All contributors and participants are expected to follow [CODE_OF_CONDUCT.md](CO
 
 ## Licensing & Attribution
 
-- Project Blackbird is open source under the Apache License 2.0 ([LICENSE.txt](LICENSE.txt), SPDX `Apache-2.0`). All code files must carry the canonical copyright/Apache-2.0 header; retain the [NOTICE](NOTICE) attribution to Kalpajit Bepary — Project Blackbird (Vayu Dynamics) in modified copies. Run `python3 scripts/apply_license_headers.py --check` before opening a pull request.
+- Project Blackbird is open source under the Apache License 2.0 ([LICENSE](LICENSE), SPDX `Apache-2.0`). All code files must carry the canonical copyright/Apache-2.0 header; retain the [NOTICE](NOTICE) attribution to Kalpajit Bepary — Project Blackbird (Vayu Dynamics) in modified copies. Run `python3 scripts/apply_license_headers.py --check` before opening a pull request.
 - Contributions are submitted under Apache-2.0 (Apache-2.0 §5) unless explicitly stated otherwise; contributors retain ownership of their own contributions.
 - **Oracle boundary**: GPL/LGPL/AGPL tools (such as SU2, OpenFOAM, OpenLB, waLBerla, XFOIL, AVL, Gmsh, FreeCAD, OpenSW) are external validators or separate child CLI processes only. Never link, vendor, or copy their code into Blackbird crates.
 - **No non-commercial code**: Never copy code from custom non-commercial projects (such as FluidX3D). Implement algorithms strictly from open, published literature.
