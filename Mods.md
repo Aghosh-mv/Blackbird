@@ -1,7 +1,7 @@
 # Project Blackbird — Dynamic Extension ("Mod") Architecture Plan
 
 > **Status**: **built** — implemented in `blackbird-ext-abi`, `blackbird-ext-host`, and the adapters; see §6 for the measured status per area, `AGENTS.md` §18 for the contract, and `docs/KERNEL_MODS.md` for the crate classification and measured RAM. Some Phase 4 promises were resolved by amendment (§7.1–§7.4 mark each item DONE or amended); check §6/§7 before assuming a plan statement is current.
-> **Reference**: Follow `AGENTS.md` (licensing `MIT OR Apache-2.0`, GPL/LGPL oracle boundary, FluidX3D prohibition, no silent floors, `.\scripts\cargo-msvc.ps1` on Windows).
+> **Reference**: Follow `AGENTS.md` (licensing `Apache-2.0`, GPL/LGPL oracle boundary, FluidX3D prohibition, no silent floors, `.\scripts\cargo-msvc.ps1` on Windows).
 
 ## 1. Goal Description
 

@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Propose a new capability for **Project Blackbird**. Note that core crates are governed by `LICENSE.txt` (`All Rights Reserved`) without linking GPL/LGPL/AGPL or incompatible third-party code.
+        Propose a new capability for **Project Blackbird**. Note that Blackbird is Apache-2.0 (`LICENSE.txt`, attribution in `NOTICE`) and must not link GPL/LGPL/AGPL or incompatible third-party code.
   - type: dropdown
     id: area
     attributes:

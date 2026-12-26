@@ -1,6 +1,6 @@
 # Project Blackbird — Master Engineering Plan
 
-> **Mission**: Build an ANSYS-class, open-source (`MIT OR Apache-2.0`), headless, dedicated-GPU physics simulator in Rust focused on airborne objects (aerodynamics + fluid dynamics), engineered so any AI agent can access, edit, test, and verify it.
+> **Mission**: Build an ANSYS-class, open-source (`Apache-2.0`), headless, dedicated-GPU physics simulator in Rust focused on airborne objects (aerodynamics + fluid dynamics), engineered so any AI agent can access, edit, test, and verify it.
 
 ## 0. Target Hardware & Toolchain Baseline (Dell G15 5530)
 
@@ -12,7 +12,7 @@
 
 ## 1. Non-Negotiable Rules
 
-1. **Core Licence**: `MIT OR Apache-2.0` across all workspace crates.
+1. **Core Licence**: `Apache-2.0` across all workspace crates (attribution in `NOTICE`).
 2. **Oracle Boundary**: GPL/LGPL projects (`SU2`, `OpenFOAM`, `OpenLB`, `waLBerla`, `XFOIL`, `AVL`, `Gmsh`, `FreeCAD`) are external validation oracles or separate CLI processes only — **never** linked, vendored, or copied.
 3. **FluidX3D Prohibition**: Custom non-commercial licence. **Never** copy its code. Reimplement Esoteric-Pull / FP16-storage from Lehmann (2022), *Computation* 10(6):92 (open access) only.
 4. **Do-Not-Take Crates**: `pravash` (GPL-3.0), `oxiphysics` (BUSL-1.1), `lbm-rs`, `bevy-sph`, `fvx`, `deep_causality_cfd`, `nsbu-solver`, `occt-sys`, `opencascade-rs`, `fornjot`, `voxelize-rs`, `hdf5`, `ocl`, `vulkano`, `rust-gpu` (nightly/archived), `gpgpu`, `rust-cuda`/`cust` (as primary).
@@ -177,7 +177,7 @@ Starting from `main` at `d806941` (Step 3 tier detection + Step 4 Dryden/$M_{cr}
 
 ## 7. Master Roadmap Toward Full ANSYS & SolidWorks Parity (Phases P4–P9)
 
-Starting from `main` at `16f44b4` (GUI F1–F12, Phase 0–1 Aero, Structures S0–S7, Live L0–L5, CAD C1–C6, `229` workspace tests green). Every new module follows the library-first rule, deterministic seeded execution, `MIT OR Apache-2.0` licensing in core crates (external process boundary for GPL/LGPL tools unless explicitly lifted), and Dell RTX 3050 6 GB (`5,000 MB` governor) + distributed MPI/multi-GPU scaling.
+Starting from `main` at `16f44b4` (GUI F1–F12, Phase 0–1 Aero, Structures S0–S7, Live L0–L5, CAD C1–C6, `229` workspace tests green). Every new module follows the library-first rule, deterministic seeded execution, `Apache-2.0` licensing in core crates (external process boundary for GPL/LGPL tools unless explicitly lifted), and Dell RTX 3050 6 GB (`5,000 MB` governor) + distributed MPI/multi-GPU scaling.
 
 ### Phase P4 — CFD Parity (`S1–S7`, First Priority)
 1. **Unstructured FVM RANS (`S1–S3`, `blackbird-solvers`)**:
