@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
-# Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
-# (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
-# Kalpajit Bepary or Vayu Dynamics governs your use.
+# Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
+# Licensed under the Apache License, Version 2.0 (LICENSE.txt); retain this notice
+# and the NOTICE attribution in modified copies.
+# SPDX-License-Identifier: Apache-2.0
 
 """B5 external verification: open Blackbird's VTK exports with outside readers.
 

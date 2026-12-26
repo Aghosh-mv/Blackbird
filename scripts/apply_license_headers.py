@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
-# Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
-# (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
-# Kalpajit Bepary or Vayu Dynamics governs your use.
+# Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
+# Licensed under the Apache License, Version 2.0 (LICENSE.txt); retain this notice
+# and the NOTICE attribution in modified copies.
+# SPDX-License-Identifier: Apache-2.0
 
 """Apply and verify canonical copyright and license headers across Project Blackbird.
 
@@ -26,10 +26,10 @@ import sys
 from pathlib import Path
 
 HEADER_LINES = [
-    "Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.",
-    "Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt",
-    "(https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from",
-    "Kalpajit Bepary or Vayu Dynamics governs your use.",
+    "Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).",
+    "Licensed under the Apache License, Version 2.0 (LICENSE.txt); retain this notice",
+    "and the NOTICE attribution in modified copies.",
+    "SPDX-License-Identifier: Apache-2.0",
 ]
 
 SLASH_EXTS = {".rs", ".wgsl", ".rn"}
@@ -105,6 +105,9 @@ def strip_old_header(rest: str, ext: str, newline: str) -> str:
                         "SPDX-License-Identifier",
                         "Vayu-Dynamics/Blackbird",
                         "governs your use",
+                        "Licensed under the Apache License",
+                        "retain this notice",
+                        "NOTICE attribution",
                         "Kalpajit Bepary",
                         "Redistributions and derivative",
                     )

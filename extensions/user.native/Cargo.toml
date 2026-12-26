@@ -2,7 +2,7 @@
 name = "user_native"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 
 # An empty `[workspace]` detaches this crate from any workspace above it. A
 # scaffold written into `extensions/<id>` in this repository would otherwise
