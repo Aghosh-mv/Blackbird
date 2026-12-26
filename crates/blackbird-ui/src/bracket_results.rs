@@ -231,6 +231,116 @@ pub struct DisplayedReadout {
     pub run_id: String,
 }
 
+/// Probe of one mesh node (plan 12H §11.3). Mesh node indices are not CAD
+/// topology ids; the UI labels them as mesh nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeProbe {
+    pub node_index: usize,
+    pub coordinates_m: [f64; 3],
+    pub displacement_m: [f64; 3],
+    pub displacement_magnitude_m: f64,
+    pub run_id: String,
+}
+
+/// Probe of one Tet4 mesh element (plan 12H §11.3). `field_value_si` is the
+/// element value of the selected field: the solver element stress for stress
+/// fields, and for displacement the mean of the four nodal magnitudes (the
+/// same documented projection the contour uses — not a nodal value).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementProbe {
+    pub element_index: usize,
+    /// Solver/mesh element id (not a CAD topology id).
+    pub element_id: usize,
+    pub element_kind: &'static str,
+    pub node_indices: [usize; 4],
+    pub centroid_m: [f64; 3],
+    pub field: FieldKind,
+    pub field_label: &'static str,
+    pub unit: &'static str,
+    pub field_value_si: f64,
+    pub field_value_display: f64,
+    pub von_mises_pa: f64,
+    pub max_principal_pa: f64,
+    pub min_principal_pa: f64,
+    pub run_id: String,
+}
+
+/// A click probe: the picked surface element plus its screen-nearest node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResultProbe {
+    pub element: ElementProbe,
+    pub nearest_node: NodeProbe,
+}
+
+/// One projected boundary triangle for screen-space picking: owning element
+/// index, its three mesh node indices, screen points, and view depth
+/// (larger is nearer the camera, matching the painter's-algorithm sort).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProjectedTriangle {
+    pub element_index: usize,
+    pub nodes: [usize; 3],
+    pub points: [[f32; 2]; 3],
+    pub depth: f32,
+}
+
+/// Picks the front-most projected triangle containing `point`; if none
+/// contains it, the nearest triangle centroid within `fallback_radius_px`
+/// (0 disables the fallback). Non-finite input never picks. Returns the
+/// triangle index into `triangles`.
+pub fn pick_projected_triangle(
+    point: [f32; 2],
+    triangles: &[ProjectedTriangle],
+    fallback_radius_px: f32,
+) -> Option<usize> {
+    if !point.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut best: Option<(usize, f32)> = None;
+    for (i, tri) in triangles.iter().enumerate() {
+        if !tri.depth.is_finite() || tri.points.iter().flatten().any(|v| !v.is_finite()) {
+            continue;
+        }
+        if point_in_triangle(point, tri.points)
+            && best.is_none_or(|(_, depth)| tri.depth > depth)
+        {
+            best = Some((i, tri.depth));
+        }
+    }
+    if let Some((i, _)) = best {
+        return Some(i);
+    }
+    if !(fallback_radius_px.is_finite() && fallback_radius_px > 0.0) {
+        return None;
+    }
+    let mut nearest: Option<(usize, f32)> = None;
+    for (i, tri) in triangles.iter().enumerate() {
+        if tri.points.iter().flatten().any(|v| !v.is_finite()) {
+            continue;
+        }
+        let cx = (tri.points[0][0] + tri.points[1][0] + tri.points[2][0]) / 3.0;
+        let cy = (tri.points[0][1] + tri.points[1][1] + tri.points[2][1]) / 3.0;
+        let d2 = (cx - point[0]).powi(2) + (cy - point[1]).powi(2);
+        if d2 <= fallback_radius_px * fallback_radius_px
+            && nearest.is_none_or(|(_, best_d2)| d2 < best_d2)
+        {
+            nearest = Some((i, d2));
+        }
+    }
+    nearest.map(|(i, _)| i)
+}
+
+fn point_in_triangle(point: [f32; 2], tri: [[f32; 2]; 3]) -> bool {
+    let sign = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+        (a[0] - c[0]) * (b[1] - c[1]) - (b[0] - c[0]) * (a[1] - c[1])
+    };
+    let d1 = sign(point, tri[0], tri[1]);
+    let d2 = sign(point, tri[1], tri[2]);
+    let d3 = sign(point, tri[2], tri[0]);
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_neg && has_pos)
+}
+
 /// Validated display data built from a saved workflow run.
 #[derive(Debug, Clone)]
 pub struct BracketDisplayData {
@@ -282,6 +392,108 @@ impl BracketDisplayData {
             p[1] + scale * u[1],
             p[2] + scale * u[2],
         ]
+    }
+
+    /// Node probe by mesh node index; `None` out of range or non-finite.
+    pub fn node_probe(&self, node_index: usize) -> Option<NodeProbe> {
+        let coordinates_m = *self.nodes_m.get(node_index)?;
+        let displacement_m = *self.nodal_displacements_m.get(node_index)?;
+        let displacement_magnitude_m = *self.nodal_displacement_magnitudes_m.get(node_index)?;
+        if coordinates_m.iter().chain(&displacement_m).any(|v| !v.is_finite())
+            || !displacement_magnitude_m.is_finite()
+        {
+            return None;
+        }
+        Some(NodeProbe {
+            node_index,
+            coordinates_m,
+            displacement_m,
+            displacement_magnitude_m,
+            run_id: self.run_id.clone(),
+        })
+    }
+
+    /// Element probe by element index for `field`; `None` out of range,
+    /// inconsistent, or non-finite. Stress values come from the validated
+    /// element fields, never from nodal averaging.
+    pub fn element_probe(&self, element_index: usize, field: FieldKind) -> Option<ElementProbe> {
+        let node_indices = *self.elements.get(element_index)?;
+        let element_id = *self.element_ids.get(element_index)?;
+        let field_value_si = *self.field(field).element_values.get(element_index)?;
+        let von_mises_pa = *self
+            .field(FieldKind::VonMises)
+            .element_values
+            .get(element_index)?;
+        let max_principal_pa = *self
+            .field(FieldKind::MaxPrincipal)
+            .element_values
+            .get(element_index)?;
+        let min_principal_pa = *self
+            .field(FieldKind::MinPrincipal)
+            .element_values
+            .get(element_index)?;
+        let mut centroid_m = [0.0; 3];
+        for &n in &node_indices {
+            let p = self.nodes_m.get(n)?;
+            if p.iter().any(|v| !v.is_finite()) {
+                return None;
+            }
+            for k in 0..3 {
+                centroid_m[k] += p[k] / 4.0;
+            }
+        }
+        if [field_value_si, von_mises_pa, max_principal_pa, min_principal_pa]
+            .iter()
+            .any(|v| !v.is_finite())
+        {
+            return None;
+        }
+        Some(ElementProbe {
+            element_index,
+            element_id,
+            element_kind: "Tet4",
+            node_indices,
+            centroid_m,
+            field,
+            field_label: field.label(),
+            unit: field.unit(),
+            field_value_si,
+            field_value_display: field.to_display(field_value_si),
+            von_mises_pa,
+            max_principal_pa,
+            min_principal_pa,
+            run_id: self.run_id.clone(),
+        })
+    }
+
+    /// Nearest mesh node to a model-space point, within `max_distance_m`
+    /// (finite, non-negative). Returns the probe and the distance in metres.
+    pub fn nearest_node_probe(
+        &self,
+        point_m: [f64; 3],
+        max_distance_m: f64,
+    ) -> Option<(NodeProbe, f64)> {
+        if point_m.iter().any(|v| !v.is_finite())
+            || !max_distance_m.is_finite()
+            || max_distance_m < 0.0
+        {
+            return None;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        for (i, p) in self.nodes_m.iter().enumerate() {
+            if p.iter().any(|v| !v.is_finite()) {
+                continue;
+            }
+            let d = ((p[0] - point_m[0]).powi(2)
+                + (p[1] - point_m[1]).powi(2)
+                + (p[2] - point_m[2]).powi(2))
+            .sqrt();
+            if d <= max_distance_m && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((i, d));
+            }
+        }
+        let (index, distance) = best?;
+        Some((self.node_probe(index)?, distance))
     }
 
     /// Builds validated display data. Every length, id, finite check and
@@ -916,6 +1128,8 @@ pub struct BracketResultsState {
     pub exaggeration: f32,
     /// Overlay the undeformed mesh wireframe.
     pub show_undeformed: bool,
+    /// Last click probe (mesh element + nearest mesh node), if any.
+    pub probe: Option<ResultProbe>,
     pub yaw: f32,
     pub pitch: f32,
     pub zoom: f32,
@@ -944,6 +1158,7 @@ impl BracketResultsState {
             auto_deformation: true,
             exaggeration: 1.0,
             show_undeformed: false,
+            probe: None,
             yaw: 0.62,
             pitch: 0.42,
             zoom: 1.0,
@@ -1004,6 +1219,7 @@ impl BracketResultsState {
                 .unwrap_or_else(|| "not available".to_string())
         );
         self.data = Some(data);
+        self.probe = None;
         self.error = None;
     }
 
@@ -1337,6 +1553,7 @@ impl BracketResultsState {
         let mut auto_deformation = self.auto_deformation;
         let mut exaggeration = self.exaggeration;
         let mut show_undeformed = self.show_undeformed;
+        let mut probe = self.probe.clone();
         let mut yaw = self.yaw;
         let mut pitch = self.pitch;
         let mut zoom = self.zoom;
@@ -1535,7 +1752,8 @@ impl BracketResultsState {
         let deformed_proj: Vec<Pos2> = deformed.iter().map(|&p| project(p).0).collect();
 
         // Painter's algorithm: far triangles first.
-        let mut tris: Vec<(f32, [Pos2; 3], Color32)> = Vec::with_capacity(data.surface_triangles.len());
+        let mut tris: Vec<(f32, [Pos2; 3], Color32, ProjectedTriangle)> =
+            Vec::with_capacity(data.surface_triangles.len());
         let light = glam::Vec3::new(0.35, 0.75, 0.55).normalize();
         for tri in &data.surface_triangles {
             let n = tri.nodes;
@@ -1590,15 +1808,22 @@ impl BracketResultsState {
                 let p2 = project(deformed[n[2]]).1;
                 (p0 + p1 + p2) / 3.0
             };
+            let pts = [deformed_proj[n[0]], deformed_proj[n[1]], deformed_proj[n[2]]];
             tris.push((
                 d,
-                [deformed_proj[n[0]], deformed_proj[n[1]], deformed_proj[n[2]]],
+                pts,
                 fill,
+                ProjectedTriangle {
+                    element_index: tri.element_index,
+                    nodes: n,
+                    points: [[pts[0].x, pts[0].y], [pts[1].x, pts[1].y], [pts[2].x, pts[2].y]],
+                    depth: d,
+                },
             ));
         }
         tris.sort_by(|a, b| a.0.total_cmp(&b.0));
         let edge = Color32::from_rgba_unmultiplied(6, 8, 12, 120);
-        for (_, pts, fill) in &tris {
+        for (_, pts, fill, _) in &tris {
             painter.add(egui::Shape::convex_polygon(
                 pts.to_vec(),
                 *fill,
@@ -1613,6 +1838,73 @@ impl BracketResultsState {
                     painter.line_segment(
                         [undeformed_proj[i], undeformed_proj[j]],
                         Stroke::new(0.7, wire),
+                    );
+                }
+            }
+        }
+
+        // Click (not drag) probes the front-most boundary element under the
+        // pointer; mesh ids are labelled as mesh ids, not CAD topology ids.
+        if response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let projected: Vec<ProjectedTriangle> =
+                    tris.iter().map(|(_, _, _, t)| *t).collect();
+                probe = pick_projected_triangle([pos.x, pos.y], &projected, 24.0)
+                    .and_then(|i| {
+                        let picked = projected[i];
+                        let element = data.element_probe(picked.element_index, choose_field)?;
+                        let nearest = picked
+                            .nodes
+                            .iter()
+                            .min_by(|&&a, &&b| {
+                                let da = deformed_proj[a].distance_sq(pos);
+                                let db = deformed_proj[b].distance_sq(pos);
+                                da.total_cmp(&db)
+                            })
+                            .copied()?;
+                        Some(ResultProbe {
+                            element,
+                            nearest_node: data.node_probe(nearest)?,
+                        })
+                    });
+            }
+        }
+        // Refresh the field value if the user switched fields since clicking.
+        if let Some(pr) = &probe {
+            if pr.element.field != choose_field {
+                let refreshed = data
+                    .element_probe(pr.element.element_index, choose_field)
+                    .map(|element| ResultProbe {
+                        element,
+                        nearest_node: pr.nearest_node.clone(),
+                    });
+                if refreshed.is_some() {
+                    probe = refreshed;
+                }
+            }
+        }
+        if let Some(pr) = &probe {
+            let node_pos = deformed_proj[pr.nearest_node.node_index];
+            let marker = Color32::from_rgb(255, 210, 63);
+            painter.circle_stroke(node_pos, 7.0, Stroke::new(2.0, marker));
+            painter.line_segment(
+                [node_pos - Vec2::new(11.0, 0.0), node_pos + Vec2::new(11.0, 0.0)],
+                Stroke::new(1.5, marker),
+            );
+            painter.line_segment(
+                [node_pos - Vec2::new(0.0, 11.0), node_pos + Vec2::new(0.0, 11.0)],
+                Stroke::new(1.5, marker),
+            );
+            for tri in data
+                .surface_triangles
+                .iter()
+                .filter(|t| t.element_index == pr.element.element_index)
+            {
+                let n = tri.nodes;
+                for (i, j) in [(n[0], n[1]), (n[1], n[2]), (n[2], n[0])] {
+                    painter.line_segment(
+                        [deformed_proj[i], deformed_proj[j]],
+                        Stroke::new(1.8, marker),
                     );
                 }
             }
@@ -1697,18 +1989,63 @@ impl BracketResultsState {
             Pos2::new(rect.left() + 10.0, rect.bottom() - 10.0),
             egui::Align2::LEFT_BOTTOM,
             format!(
-                "{} boundary triangles - drag to orbit, wheel to zoom - min/max from computed field",
+                "{} boundary triangles - drag to orbit, wheel to zoom, click to probe mesh element/node - min/max from computed field",
                 data.surface_triangles.len()
             ),
             egui::FontId::monospace(10.0),
             tokens.text_muted,
         );
 
+        let mut clear_probe = false;
+        if let Some(pr) = &probe {
+            let e = &pr.element;
+            let n = &pr.nearest_node;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "PROBE mesh element {} ({} #{}, nodes {:?}) centroid [{:.2}, {:.2}, {:.2}] mm: {} = {} | von Mises {} | principal {} .. {} | nearest mesh node {} at [{:.2}, {:.2}, {:.2}] mm, u = [{:.4}, {:.4}, {:.4}] mm, |u| = {} | run {}",
+                        e.element_index,
+                        e.element_kind,
+                        e.element_id,
+                        e.node_indices,
+                        e.centroid_m[0] * 1.0e3,
+                        e.centroid_m[1] * 1.0e3,
+                        e.centroid_m[2] * 1.0e3,
+                        e.field_label,
+                        format_quantity(e.field, e.field_value_display),
+                        format_quantity(FieldKind::VonMises, FieldKind::VonMises.to_display(e.von_mises_pa)),
+                        format_quantity(FieldKind::MinPrincipal, FieldKind::MinPrincipal.to_display(e.min_principal_pa)),
+                        format_quantity(FieldKind::MaxPrincipal, FieldKind::MaxPrincipal.to_display(e.max_principal_pa)),
+                        n.node_index,
+                        n.coordinates_m[0] * 1.0e3,
+                        n.coordinates_m[1] * 1.0e3,
+                        n.coordinates_m[2] * 1.0e3,
+                        n.displacement_m[0] * 1.0e3,
+                        n.displacement_m[1] * 1.0e3,
+                        n.displacement_m[2] * 1.0e3,
+                        format_quantity(FieldKind::DisplacementMagnitude, FieldKind::DisplacementMagnitude.to_display(n.displacement_magnitude_m)),
+                        e.run_id,
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(tokens.text_primary),
+                );
+                if ui.button("Clear probe").clicked() {
+                    clear_probe = true;
+                }
+            });
+        }
+
+        if clear_probe {
+            probe = None;
+        }
+
         // Commit local UI state only after all reads of `data` ended.
         self.selected_field = choose_field;
         self.auto_deformation = auto_deformation;
         self.exaggeration = exaggeration;
         self.show_undeformed = show_undeformed;
+        self.probe = probe;
         self.yaw = yaw;
         self.pitch = pitch;
         self.zoom = zoom;
@@ -1884,5 +2221,114 @@ mod tests {
         assert!((p[0] - 3.0e-4).abs() < 1.0e-15);
         let r = d.readout(FieldKind::MaxPrincipal);
         assert_eq!(r.legend_max_display, 2.0);
+    }
+
+    fn probe_fixture() -> BracketDisplayData {
+        let mut d = BracketDisplayData {
+            document_name: "d".into(),
+            material: "m".into(),
+            safety_factor: Some(2.0),
+            solver: "linear_static".into(),
+            run_id: "run-7".into(),
+            results_hash: "h".into(),
+            mesh_size_m: 0.004,
+            record: AnalysisRecord {
+                run_id: "run-7".into(),
+                solver: "linear_static".into(),
+                material: "m".into(),
+                mesh_size_m: 0.004,
+                node_count: 4,
+                element_count: 1,
+                max_displacement_m: 5.0e-6,
+                max_von_mises_pa: 1.0e6,
+                min_safety_factor_yield: Some(2.0),
+                reaction_sum_n: [0.0; 3],
+                applied_load_sum_n: [0.0; 3],
+                results_hash: "h".into(),
+                results_path: None,
+            },
+            nodes_m: vec![
+                [0.0, 0.0, 0.0],
+                [0.01, 0.0, 0.0],
+                [0.0, 0.01, 0.0],
+                [0.0, 0.0, 0.01],
+            ],
+            nodal_displacements_m: vec![
+                [0.0; 3],
+                [3.0e-6, 4.0e-6, 0.0],
+                [0.0; 3],
+                [0.0; 3],
+            ],
+            nodal_displacement_magnitudes_m: vec![0.0, 5.0e-6, 0.0, 0.0],
+            elements: vec![[0, 1, 2, 3]],
+            element_ids: vec![42],
+            surface_triangles: vec![],
+            fields: [
+                BracketField { kind: FieldKind::DisplacementMagnitude, min_si: 0.0, max_si: 5.0e-6, element_values: vec![1.25e-6] },
+                BracketField { kind: FieldKind::VonMises, min_si: 0.0, max_si: 1.0e6, element_values: vec![1.0e6] },
+                BracketField { kind: FieldKind::MaxPrincipal, min_si: 0.0, max_si: 2.0e6, element_values: vec![2.0e6] },
+                BracketField { kind: FieldKind::MinPrincipal, min_si: -1.0e6, max_si: 0.0, element_values: vec![-1.0e6] },
+            ],
+            bbox_min: [0.0; 3],
+            bbox_max: [0.01; 3],
+            bbox_diagonal_m: 0.01 * 3.0_f64.sqrt(),
+            auto_deformation_scale: 100.0,
+            max_displacement_m: 5.0e-6,
+            max_von_mises_pa: 1.0e6,
+            max_principal_pa: 2.0e6,
+            min_principal_pa: -1.0e6,
+        };
+        d.surface_triangles.push(SurfaceTriangle { element_index: 0, nodes: [0, 1, 2] });
+        d
+    }
+
+    #[test]
+    fn probes_report_mesh_ids_values_and_run() {
+        let d = probe_fixture();
+        let node = d.node_probe(1).unwrap();
+        assert_eq!(node.node_index, 1);
+        assert_eq!(node.displacement_magnitude_m, 5.0e-6);
+        assert_eq!(node.run_id, "run-7");
+        assert!(d.node_probe(4).is_none());
+
+        let el = d.element_probe(0, FieldKind::VonMises).unwrap();
+        assert_eq!(el.element_id, 42);
+        assert_eq!(el.element_kind, "Tet4");
+        assert_eq!(el.node_indices, [0, 1, 2, 3]);
+        assert_eq!(el.field_value_display, 1.0); // MPa
+        assert_eq!(el.unit, "MPa");
+        assert!((el.centroid_m[0] - 0.0025).abs() < 1.0e-15);
+        assert!(d.element_probe(1, FieldKind::VonMises).is_none());
+
+        let (near, dist) = d.nearest_node_probe([0.009, 0.0, 0.0], 0.01).unwrap();
+        assert_eq!(near.node_index, 1);
+        assert!((dist - 0.001).abs() < 1.0e-15);
+        assert!(d.nearest_node_probe([0.009, 0.0, 0.0], 0.0005).is_none());
+        assert!(d.nearest_node_probe([f64::NAN, 0.0, 0.0], 1.0).is_none());
+        assert!(d.nearest_node_probe([0.0; 3], -1.0).is_none());
+    }
+
+    #[test]
+    fn pick_prefers_front_most_containing_triangle() {
+        let back = ProjectedTriangle {
+            element_index: 0,
+            nodes: [0, 1, 2],
+            points: [[0.0, 0.0], [100.0, 0.0], [0.0, 100.0]],
+            depth: -1.0,
+        };
+        let front = ProjectedTriangle {
+            element_index: 1,
+            nodes: [3, 4, 5],
+            points: [[0.0, 0.0], [100.0, 0.0], [0.0, 100.0]],
+            depth: 2.0,
+        };
+        let tris = [back, front];
+        assert_eq!(pick_projected_triangle([10.0, 10.0], &tris, 24.0), Some(1));
+        // Outside both, within fallback of centroid (~33,33): nearest wins.
+        assert_eq!(pick_projected_triangle([60.0, 60.0], &tris, 60.0), Some(0));
+        assert_eq!(pick_projected_triangle([60.0, 60.0], &tris, 0.0), None);
+        assert_eq!(pick_projected_triangle([500.0, 500.0], &tris, 24.0), None);
+        assert_eq!(pick_projected_triangle([f32::NAN, 0.0], &tris, 24.0), None);
+        assert_eq!(pick_projected_triangle([10.0, 10.0], &[], 24.0), None);
     }
 }
