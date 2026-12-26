@@ -6,13 +6,13 @@ This product includes software developed by Kalpajit Bepary —
 Project Blackbird (Vayu Dynamics).
 
 Project Blackbird is open source, licensed under the Apache License,
-Version 2.0 (LICENSE.txt; SPDX-License-Identifier: Apache-2.0).
+Version 2.0 (LICENSE; SPDX-License-Identifier: Apache-2.0).
 Everyone may use, copy, modify, and redistribute it, including
 commercially and in edited versions, under that licence.
 
 Attribution (Apache-2.0 section 4): copies and modified versions must
 retain this NOTICE file, the copyright notices and file headers, and
-LICENSE.txt, credit Kalpajit Bepary — Project Blackbird
+LICENSE, credit Kalpajit Bepary — Project Blackbird
 (Vayu Dynamics) with the repository URL above, and mark modified
 files as changed.
 
