@@ -18,11 +18,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use blackbird_cad::document_kernel::MESH_GROWTH_RATE_MAX;
 use blackbird_cad::KernelFace;
 use blackbird_core::cancel::CancelToken;
 use serde::{Deserialize, Serialize};
 
-use crate::mesh::{parse_gmsh_msh2, ElementKind, ElementRecord, MeshError, StructMesh};
+use crate::mesh::{
+    parse_gmsh_msh2, ElementKind, ElementRecord, MeshError, MeshResourceLimits, StructMesh,
+};
 
 pub const MESH_PROTOCOL: &str = "bb-mesh/1";
 
@@ -513,6 +516,165 @@ fn discover_gmsh_python() -> Option<String> {
         .find(|candidate| python_with_gmsh(candidate))
 }
 
+/// One local refinement already resolved to a Gmsh physical surface
+/// group name (`face_<tag>`, as the worker names them). The persisted
+/// CAD-face-name form lives in `blackbird_cad::document_kernel::
+/// LocalMeshRefinement`; resolving a CAD face name to a group needs a
+/// finished mesh's association, so this layer takes group names only and
+/// the worker refuses an unknown group by name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalGroupRefinement {
+    pub group_name: String,
+    pub target_size_m: f64,
+}
+
+/// §10.3 mesh controls plus §10.6 resource limits for one Gmsh run.
+///
+/// Growth-rate semantics, honestly: Gmsh has no single global
+/// growth-rate option. `growth_rate` is validated here and passed to the
+/// worker, where it shapes the Distance+Threshold size fields built for
+/// `local_refinements` (how fast the target size grades from the local
+/// target back to the global size). With no local refinements it is
+/// recorded in the request but does not change the mesh; it is never
+/// faked into an unrelated Gmsh option.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshControls {
+    pub global_size_m: f64,
+    pub min_size_m: Option<f64>,
+    pub max_size_m: Option<f64>,
+    /// Finite, `1.0 < growth_rate <= MESH_GROWTH_RATE_MAX` when set.
+    pub growth_rate: Option<f64>,
+    /// Gmsh `Mesh.MeshSizeFromCurvature` when true.
+    pub curvature_refinement: bool,
+    pub local_refinements: Vec<LocalGroupRefinement>,
+    pub limits: MeshResourceLimits,
+}
+
+impl MeshControls {
+    /// Controls with only a global size: no min/max pinning beyond the
+    /// worker's back-compatible defaults, no refinement controls, and
+    /// the default §10.6 resource limits.
+    pub fn new(global_size_m: f64) -> Self {
+        Self {
+            global_size_m,
+            min_size_m: None,
+            max_size_m: None,
+            growth_rate: None,
+            curvature_refinement: false,
+            local_refinements: Vec::new(),
+            limits: MeshResourceLimits::default(),
+        }
+    }
+
+    /// Refuses every invalid control by field name. This runs in Rust
+    /// before any worker process is spawned, so a bad size ordering or
+    /// growth rate never starts Gmsh.
+    pub fn validate(&self) -> Result<(), MeshError> {
+        let bad = |field: &str, reason: String| {
+            MeshError::InvalidMesh(format!("mesh control field '{field}': {reason}"))
+        };
+        if !self.global_size_m.is_finite() || self.global_size_m <= 0.0 {
+            return Err(bad(
+                "global_size_m",
+                format!("must be finite and positive, got {}", self.global_size_m),
+            ));
+        }
+        for (name, value) in [
+            ("min_size_m", self.min_size_m),
+            ("max_size_m", self.max_size_m),
+        ] {
+            if let Some(v) = value {
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(bad(name, format!("must be finite and positive, got {v}")));
+                }
+            }
+        }
+        if let (Some(min), Some(max)) = (self.min_size_m, self.max_size_m) {
+            if min > max {
+                return Err(bad(
+                    "min_size_m",
+                    format!("min_size_m {min} is larger than max_size_m {max}"),
+                ));
+            }
+        }
+        if let Some(min) = self.min_size_m {
+            if self.global_size_m < min {
+                return Err(bad(
+                    "global_size_m",
+                    format!(
+                        "global_size_m {} is below min_size_m {min}",
+                        self.global_size_m
+                    ),
+                ));
+            }
+        }
+        if let Some(max) = self.max_size_m {
+            if self.global_size_m > max {
+                return Err(bad(
+                    "global_size_m",
+                    format!(
+                        "global_size_m {} is above max_size_m {max}",
+                        self.global_size_m
+                    ),
+                ));
+            }
+        }
+        if let Some(growth) = self.growth_rate {
+            if !growth.is_finite() || growth <= 1.0 || growth > MESH_GROWTH_RATE_MAX {
+                return Err(bad(
+                    "growth_rate",
+                    format!("must be finite and in (1.0, {MESH_GROWTH_RATE_MAX}], got {growth}"),
+                ));
+            }
+        }
+        for (index, refinement) in self.local_refinements.iter().enumerate() {
+            let field = format!("local_refinements[{index}]");
+            if refinement.group_name.trim().is_empty() {
+                return Err(bad(
+                    &format!("{field}.group_name"),
+                    "surface group name must not be empty".into(),
+                ));
+            }
+            if self.local_refinements[..index]
+                .iter()
+                .any(|earlier| earlier.group_name == refinement.group_name)
+            {
+                return Err(bad(
+                    &format!("{field}.group_name"),
+                    format!(
+                        "duplicate local refinement for surface group '{}'; keep one target size per group",
+                        refinement.group_name
+                    ),
+                ));
+            }
+            let target = refinement.target_size_m;
+            if !target.is_finite() || target <= 0.0 {
+                return Err(bad(
+                    &format!("{field}.target_size_m"),
+                    format!("must be finite and positive, got {target}"),
+                ));
+            }
+            if let Some(min) = self.min_size_m {
+                if target < min {
+                    return Err(bad(
+                        &format!("{field}.target_size_m"),
+                        format!("target_size_m {target} is below min_size_m {min}"),
+                    ));
+                }
+            }
+            if let Some(max) = self.max_size_m {
+                if target > max {
+                    return Err(bad(
+                        &format!("{field}.target_size_m"),
+                        format!("target_size_m {target} is above max_size_m {max}"),
+                    ));
+                }
+            }
+        }
+        self.limits.validate()
+    }
+}
+
 /// Runs the external Gmsh worker on a STEP file and returns a volume-only
 /// Tet4 mesh plus the Gmsh surface groups. Uses the default 10-minute
 /// timeout and an uncancelled token; callers that need cancellation or a
@@ -538,7 +700,9 @@ pub fn generate_volume_mesh_from_step(
 /// Runs the external Gmsh worker with cooperative cancellation and an
 /// optional wall-clock timeout. The worker is a separate process; on cancel
 /// or timeout it is killed and reaped and the result is a named
-/// [`MeshError::GmshCancelled`] / [`MeshError::GmshTimeout`].
+/// [`MeshError::GmshCancelled`] / [`MeshError::GmshTimeout`]. The default
+/// §10.6 resource limits apply; callers with persisted caps or §10.3
+/// refinement controls use [`generate_volume_mesh_from_step_with_controls`].
 #[allow(clippy::too_many_arguments)]
 pub fn generate_volume_mesh_from_step_cancellable(
     input_step: &Path,
@@ -549,11 +713,30 @@ pub fn generate_volume_mesh_from_step_cancellable(
     cancel: &CancelToken,
     timeout: Option<Duration>,
 ) -> Result<StepVolumeMesh, MeshError> {
-    if !global_size_m.is_finite() || global_size_m <= 0.0 {
-        return Err(MeshError::InvalidMesh(format!(
-            "global_size_m must be finite and positive, got {global_size_m}"
-        )));
-    }
+    let controls = MeshControls {
+        global_size_m,
+        min_size_m,
+        max_size_m,
+        ..MeshControls::new(global_size_m)
+    };
+    generate_volume_mesh_from_step_with_controls(input_step, out_msh, &controls, cancel, timeout)
+}
+
+/// Runs the external Gmsh worker under explicit §10.3 controls and §10.6
+/// resource limits. Controls are validated in Rust before any process is
+/// spawned; the produced mesh's node/element counts are checked against
+/// `controls.limits` immediately after parsing, before mesh validation.
+pub fn generate_volume_mesh_from_step_with_controls(
+    input_step: &Path,
+    out_msh: &Path,
+    controls: &MeshControls,
+    cancel: &CancelToken,
+    timeout: Option<Duration>,
+) -> Result<StepVolumeMesh, MeshError> {
+    controls.validate()?;
+    let global_size_m = controls.global_size_m;
+    let min_size_m = controls.min_size_m;
+    let max_size_m = controls.max_size_m;
     if !input_step.is_file() {
         return Err(MeshError::Io {
             path: input_step.display().to_string(),
@@ -580,6 +763,10 @@ pub fn generate_volume_mesh_from_step_cancellable(
     }
     let request_path = out_msh.with_extension("mesh-request.json");
     let response_path = out_msh.with_extension("mesh-response.json");
+    // Additive bb-mesh/1 fields: an older worker ignores them, the
+    // current worker validates and applies them. Local refinements are
+    // keyed by Gmsh surface group name (`face_<tag>`); the worker
+    // refuses an unknown group by name.
     let request = serde_json::json!({
         "protocol": MESH_PROTOCOL,
         "input_step": input_step.to_string_lossy().replace('\\', "/"),
@@ -587,6 +774,12 @@ pub fn generate_volume_mesh_from_step_cancellable(
         "global_size_m": global_size_m,
         "min_size_m": min_size_m,
         "max_size_m": max_size_m,
+        "growth_rate": controls.growth_rate,
+        "curvature_refinement": controls.curvature_refinement,
+        "local_refinements": controls.local_refinements.iter().map(|r| serde_json::json!({
+            "group_name": r.group_name,
+            "target_size_m": r.target_size_m,
+        })).collect::<Vec<_>>(),
     });
     std::fs::write(
         &request_path,
@@ -710,6 +903,12 @@ pub fn generate_volume_mesh_from_step_cancellable(
             "Gmsh produced no Tet4 volume elements for the STEP solid".into(),
         ));
     }
+    // §10.6: enforce the resource caps on the actual counts (all nodes,
+    // Tet4 volume elements) before mesh validation spends work on an
+    // oversized mesh.
+    controls
+        .limits
+        .check(parsed.nodes.len(), volume_elements.len())?;
     for nodes in surface_nodes.values_mut() {
         nodes.sort_unstable();
     }
@@ -962,6 +1161,105 @@ mod tests {
             0.01,
             None,
             None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, MeshError::Io { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn invalid_mesh_controls_are_refused_by_field_before_any_process() {
+        // Every case uses a nonexistent STEP input: a controls refusal
+        // (InvalidMesh naming the field) instead of the missing-file Io
+        // error proves validation runs before the worker is spawned.
+        let cases: Vec<(MeshControls, &str)> = vec![
+            (
+                MeshControls {
+                    min_size_m: Some(0.02),
+                    max_size_m: Some(0.01),
+                    ..MeshControls::new(0.015)
+                },
+                "min_size_m",
+            ),
+            (
+                MeshControls {
+                    min_size_m: Some(0.02),
+                    ..MeshControls::new(0.01)
+                },
+                "global_size_m",
+            ),
+            (
+                MeshControls {
+                    max_size_m: Some(0.005),
+                    ..MeshControls::new(0.01)
+                },
+                "global_size_m",
+            ),
+            (
+                MeshControls {
+                    growth_rate: Some(1.0),
+                    ..MeshControls::new(0.01)
+                },
+                "growth_rate",
+            ),
+            (
+                MeshControls {
+                    growth_rate: Some(3.5),
+                    ..MeshControls::new(0.01)
+                },
+                "growth_rate",
+            ),
+            (
+                MeshControls {
+                    local_refinements: vec![LocalGroupRefinement {
+                        group_name: " ".into(),
+                        target_size_m: 0.002,
+                    }],
+                    ..MeshControls::new(0.01)
+                },
+                "group_name",
+            ),
+            (
+                MeshControls {
+                    min_size_m: Some(0.004),
+                    local_refinements: vec![LocalGroupRefinement {
+                        group_name: "face_1".into(),
+                        target_size_m: 0.002,
+                    }],
+                    ..MeshControls::new(0.01)
+                },
+                "target_size_m",
+            ),
+            (
+                MeshControls {
+                    limits: MeshResourceLimits::with_overrides(Some(0), None),
+                    ..MeshControls::new(0.01)
+                },
+                "max_elements",
+            ),
+        ];
+        for (controls, field) in cases {
+            let err = generate_volume_mesh_from_step_with_controls(
+                Path::new("no-such-input.step"),
+                Path::new("out.msh"),
+                &controls,
+                &CancelToken::never(),
+                Some(DEFAULT_MESH_TIMEOUT),
+            )
+            .unwrap_err();
+            match &err {
+                MeshError::InvalidMesh(message) => {
+                    assert!(message.contains(field), "{message} should name {field}");
+                }
+                other => panic!("expected InvalidMesh naming {field}, got {other:?}"),
+            }
+        }
+        // Valid controls reach the input check (Io), proving the order.
+        let err = generate_volume_mesh_from_step_with_controls(
+            Path::new("no-such-input.step"),
+            Path::new("out.msh"),
+            &MeshControls::new(0.01),
+            &CancelToken::never(),
+            Some(DEFAULT_MESH_TIMEOUT),
         )
         .unwrap_err();
         assert!(matches!(err, MeshError::Io { .. }), "{err:?}");

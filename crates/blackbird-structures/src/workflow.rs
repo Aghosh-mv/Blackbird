@@ -54,14 +54,14 @@ use crate::failure::{
     assess_failure, ElementStressDemand, FailureError, FailurePolicy, FailureReport,
 };
 use crate::material::{load_material, MaterialError, MaterialRecord};
-use crate::mesh::MeshError;
+use crate::mesh::{MeshError, MeshResourceLimits};
 use crate::recover::{
     run_struct_scene, RecoverError, StructAnalysisKind, StructRunOutput, StructScene,
 };
 use crate::step_mesh::{
-    generate_volume_mesh_from_step_cancellable, integrate_surface_load,
-    map_cad_faces_to_surface_groups, surface_area, FaceMeshBinding, StepVolumeMesh, SurfaceLoad,
-    DEFAULT_MESH_TIMEOUT,
+    generate_volume_mesh_from_step_with_controls, integrate_surface_load,
+    map_cad_faces_to_surface_groups, surface_area, FaceMeshBinding, MeshControls, StepVolumeMesh,
+    SurfaceLoad, DEFAULT_MESH_TIMEOUT,
 };
 
 #[derive(Debug, Error)]
@@ -823,6 +823,11 @@ pub fn build_l_bracket_document_preview(
             min_size_m: Some(params.mesh_size_m * 0.5),
             max_size_m: Some(params.mesh_size_m * 1.5),
             element_family: "tet4".into(),
+            growth_rate: None,
+            curvature_refinement: false,
+            local_refinements: Vec::new(),
+            max_elements: None,
+            max_nodes: None,
         }),
         structural: Some(StructuralSetup {
             fixed_face_names: vec!["FixedSupport_01".into()],
@@ -961,6 +966,11 @@ pub fn build_bracket_document(
             min_size_m: Some(0.002),
             max_size_m: Some(0.006),
             element_family: "tet4".into(),
+            growth_rate: None,
+            curvature_refinement: false,
+            local_refinements: Vec::new(),
+            max_elements: None,
+            max_nodes: None,
         }),
         structural: Some(StructuralSetup {
             fixed_face_names: vec!["fixed_end".into()],
@@ -1283,6 +1293,48 @@ fn check_rigid_body_constraint(positions: &[[f64; 3]]) -> Result<(), WorkflowErr
     Ok(())
 }
 
+/// Builds the §10.3/§10.6 mesh controls for one workflow run from the
+/// persisted mesh settings.
+///
+/// Local face refinements are refused by name here: they are keyed by
+/// persistent CAD face name, the Gmsh worker only knows its physical
+/// surface groups (`face_<tag>`), and the CAD-face-to-group association
+/// (`map_cad_faces_to_surface_groups`) is computed from a finished mesh
+/// in the FaceAssociation stage — after meshing. Resolving them needs a
+/// two-pass mesh (probe, associate, re-mesh), which this single-pass
+/// workflow does not do; silently dropping the refinement would solve a
+/// different mesh than the user configured. The step-mesh/worker layer
+/// accepts already-resolved group names for callers that have them.
+fn mesh_controls_for_workflow(mesh_settings: &MeshSettings) -> Result<MeshControls, WorkflowError> {
+    if !mesh_settings.local_refinements.is_empty() {
+        let names: Vec<&str> = mesh_settings
+            .local_refinements
+            .iter()
+            .map(|r| r.face_name.as_str())
+            .collect();
+        return Err(WorkflowError::Mesh(MeshError::InvalidMesh(format!(
+            "mesh.local_refinements for CAD face(s) {names:?} cannot be resolved to Gmsh \
+             surface groups before meshing in this single-pass workflow (face association \
+             runs on the finished mesh); remove the local refinements or mesh through \
+             generate_volume_mesh_from_step_with_controls with resolved group names"
+        ))));
+    }
+    let controls = MeshControls {
+        global_size_m: mesh_settings.global_size_m,
+        min_size_m: mesh_settings.min_size_m,
+        max_size_m: mesh_settings.max_size_m,
+        growth_rate: mesh_settings.growth_rate,
+        curvature_refinement: mesh_settings.curvature_refinement,
+        local_refinements: Vec::new(),
+        limits: MeshResourceLimits::with_overrides(
+            mesh_settings.max_elements,
+            mesh_settings.max_nodes,
+        ),
+    };
+    controls.validate()?;
+    Ok(controls)
+}
+
 /// Runs the complete bracket-style workflow on one document part.
 ///
 /// The document must carry an [`EngineeringModel`] with a material name, mesh
@@ -1350,6 +1402,19 @@ pub fn run_structural_workflow_with_ledger(
                 tracker,
                 WorkflowStage::ValidateConfig,
                 WorkflowError::MissingConfig("mesh settings"),
+            ));
+        }
+    };
+    // §10.3/§10.6 fail-fast: build (and validate) the mesh controls now,
+    // so an unresolvable local refinement or invalid control is refused
+    // before the exact recompute and Gmsh spend any work on it.
+    let mesh_controls = match mesh_controls_for_workflow(&mesh_settings) {
+        Ok(c) => c,
+        Err(err) => {
+            return Err(WorkflowStageError::from_tracker(
+                tracker,
+                WorkflowStage::ValidateConfig,
+                err,
             ));
         }
     };
@@ -1448,12 +1513,10 @@ pub fn run_structural_workflow_with_ledger(
     // 2. Real Gmsh volume mesh from the STEP solid.
     tracker.start(WorkflowStage::VolumeMesh);
     let msh_path = out_dir.join("mesh.msh");
-    let volume = match generate_volume_mesh_from_step_cancellable(
+    let volume = match generate_volume_mesh_from_step_with_controls(
         &step_path,
         &msh_path,
-        mesh_settings.global_size_m,
-        mesh_settings.min_size_m,
-        mesh_settings.max_size_m,
+        &mesh_controls,
         cancel,
         Some(DEFAULT_MESH_TIMEOUT),
     ) {
@@ -2126,6 +2189,11 @@ mod tests {
                 min_size_m: None,
                 max_size_m: None,
                 element_family: "tet4".into(),
+                growth_rate: None,
+                curvature_refinement: false,
+                local_refinements: Vec::new(),
+                max_elements: None,
+                max_nodes: None,
             }),
             structural: Some(structural),
             last_analysis: None,
@@ -2179,6 +2247,11 @@ mod tests {
                 min_size_m: None,
                 max_size_m: None,
                 element_family: "tet4".into(),
+                growth_rate: None,
+                curvature_refinement: false,
+                local_refinements: Vec::new(),
+                max_elements: None,
+                max_nodes: None,
             },
             structural.clone(),
             exact,
@@ -2258,6 +2331,11 @@ mod tests {
             min_size_m: None,
             max_size_m: None,
             element_family: "tet4".into(),
+            growth_rate: None,
+            curvature_refinement: false,
+            local_refinements: Vec::new(),
+            max_elements: None,
+            max_nodes: None,
         };
 
         // Missing value for a declared kind (hand-built spec bypassing validate).
@@ -2361,6 +2439,11 @@ mod tests {
             min_size_m: None,
             max_size_m: None,
             element_family: "tet4".into(),
+            growth_rate: None,
+            curvature_refinement: false,
+            local_refinements: Vec::new(),
+            max_elements: None,
+            max_nodes: None,
         };
         let load_setup = StructuralSetup {
             fixed_face_names: vec!["FixedSupport_01".into()],
@@ -2575,6 +2658,11 @@ mod tests {
             min_size_m: None,
             max_size_m: None,
             element_family: "tet4".into(),
+            growth_rate: None,
+            curvature_refinement: false,
+            local_refinements: Vec::new(),
+            max_elements: None,
+            max_nodes: None,
         };
         let setup = StructuralSetup {
             fixed_face_names: vec!["FixedSupport_01".into()],
@@ -2634,6 +2722,11 @@ mod tests {
                 min_size_m: None,
                 max_size_m: None,
                 element_family: "tet4".into(),
+                growth_rate: None,
+                curvature_refinement: false,
+                local_refinements: Vec::new(),
+                max_elements: None,
+                max_nodes: None,
             }),
             structural: Some(StructuralSetup {
                 fixed_face_names: vec!["FixedSupport_01".into()],
@@ -2675,7 +2768,43 @@ mod tests {
             min_size_m: None,
             max_size_m: None,
             element_family: "tet4".into(),
+            growth_rate: None,
+            curvature_refinement: false,
+            local_refinements: Vec::new(),
+            max_elements: None,
+            max_nodes: None,
         }
+    }
+
+    #[test]
+    fn workflow_mesh_controls_pass_through_and_refuse_local_refinements() {
+        use blackbird_cad::document_kernel::LocalMeshRefinement;
+
+        let mut settings = fixture_mesh_settings();
+        settings.growth_rate = Some(1.3);
+        settings.curvature_refinement = true;
+        settings.max_elements = Some(90_000);
+        let controls = mesh_controls_for_workflow(&settings).unwrap();
+        assert_eq!(controls.growth_rate, Some(1.3));
+        assert!(controls.curvature_refinement);
+        assert_eq!(controls.limits.max_elements, 90_000);
+        // Unset node cap keeps the documented §10.6 default.
+        assert_eq!(
+            controls.limits.max_nodes,
+            crate::mesh::DEFAULT_MAX_MESH_NODES
+        );
+
+        // A CAD-face local refinement cannot be resolved to a Gmsh group
+        // before meshing in this single-pass workflow: refused by name,
+        // never silently dropped.
+        settings.local_refinements = vec![LocalMeshRefinement {
+            face_name: "fixed_end".into(),
+            target_size_m: 0.1,
+        }];
+        let err = mesh_controls_for_workflow(&settings).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("local_refinements"), "{message}");
+        assert!(message.contains("fixed_end"), "{message}");
     }
 
     #[test]
@@ -3004,6 +3133,11 @@ mod tests {
                 min_size_m: None,
                 max_size_m: None,
                 element_family: "tet4".into(),
+                growth_rate: None,
+                curvature_refinement: false,
+                local_refinements: Vec::new(),
+                max_elements: None,
+                max_nodes: None,
             }),
             structural: Some(structural),
             last_analysis: None,
@@ -3306,6 +3440,11 @@ mod tests {
                 min_size_m: None,
                 max_size_m: None,
                 element_family: "tet4".into(),
+                growth_rate: None,
+                curvature_refinement: false,
+                local_refinements: Vec::new(),
+                max_elements: None,
+                max_nodes: None,
             },
             structural,
             exact,

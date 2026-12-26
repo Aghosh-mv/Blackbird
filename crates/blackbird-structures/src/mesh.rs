@@ -36,6 +36,96 @@ pub enum MeshError {
     MshParse(String),
     #[error("mesh validation failed: {0}")]
     InvalidMesh(String),
+    /// §10.6 resource cap: the produced mesh is larger than the caller's
+    /// element/node budget. Refused by name with the actual count and the
+    /// limit, never truncated or silently accepted.
+    #[error("mesh resource limit exceeded: {actual} {kind} > max_{kind} {limit}; coarsen the mesh size or raise the cap explicitly")]
+    ResourceLimitExceeded {
+        /// `"elements"` or `"nodes"`.
+        kind: &'static str,
+        actual: usize,
+        limit: usize,
+    },
+}
+
+/// Default §10.6 element budget for one produced volume mesh. Matches the
+/// mesh-study per-level default (`MeshStudyConfig::max_elements`).
+pub const DEFAULT_MAX_MESH_ELEMENTS: usize = 250_000;
+/// Default §10.6 node budget for one produced volume mesh. A Tet4 mesh
+/// carries roughly one node per five to six elements in the interior, so
+/// 150_000 nodes sits well above the node count a 250_000-element mesh
+/// normally produces while still bounding a surface-heavy or otherwise
+/// pathological mesh before it reaches the solver.
+pub const DEFAULT_MAX_MESH_NODES: usize = 150_000;
+
+/// Hard resource caps (§10.6) on one produced mesh. Checked against the
+/// actual node/element counts as soon as a mesh exists, before heavier
+/// validation or solving spends work on an oversized mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshResourceLimits {
+    pub max_elements: usize,
+    pub max_nodes: usize,
+}
+
+impl Default for MeshResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_elements: DEFAULT_MAX_MESH_ELEMENTS,
+            max_nodes: DEFAULT_MAX_MESH_NODES,
+        }
+    }
+}
+
+impl MeshResourceLimits {
+    /// Default limits with per-field overrides (e.g. the persisted
+    /// `MeshSettings::max_elements` / `max_nodes` caps); `None` keeps the
+    /// documented default for that field.
+    pub fn with_overrides(max_elements: Option<usize>, max_nodes: Option<usize>) -> Self {
+        let defaults = Self::default();
+        Self {
+            max_elements: max_elements.unwrap_or(defaults.max_elements),
+            max_nodes: max_nodes.unwrap_or(defaults.max_nodes),
+        }
+    }
+
+    /// Refuses a zero cap by field name: a zero budget can never be met
+    /// and almost always means a mis-set configuration, not intent.
+    pub fn validate(&self) -> Result<(), MeshError> {
+        if self.max_elements == 0 {
+            return Err(MeshError::InvalidMesh(
+                "mesh resource limit field 'max_elements' must be > 0".into(),
+            ));
+        }
+        if self.max_nodes == 0 {
+            return Err(MeshError::InvalidMesh(
+                "mesh resource limit field 'max_nodes' must be > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks actual counts against the caps. Elements are reported
+    /// first when both caps are exceeded (the element budget is the
+    /// primary mesh-study limit); either refusal is the typed
+    /// [`MeshError::ResourceLimitExceeded`].
+    pub fn check(&self, node_count: usize, element_count: usize) -> Result<(), MeshError> {
+        self.validate()?;
+        if element_count > self.max_elements {
+            return Err(MeshError::ResourceLimitExceeded {
+                kind: "elements",
+                actual: element_count,
+                limit: self.max_elements,
+            });
+        }
+        if node_count > self.max_nodes {
+            return Err(MeshError::ResourceLimitExceeded {
+                kind: "nodes",
+                actual: node_count,
+                limit: self.max_nodes,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1199,6 +1289,52 @@ mod tests {
     use super::*;
 
     use blackbird_core::scene::MeshSizeField;
+
+    #[test]
+    fn mesh_resource_limits_refuse_oversized_meshes_by_kind() {
+        let limits = MeshResourceLimits::default();
+        assert_eq!(limits.max_elements, 250_000);
+        assert_eq!(limits.max_nodes, 150_000);
+        limits.check(150_000, 250_000).unwrap();
+
+        let err = limits.check(10, 250_001).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MeshError::ResourceLimitExceeded {
+                    kind: "elements",
+                    actual: 250_001,
+                    limit: 250_000
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("max_elements"), "{err}");
+
+        let err = limits.check(150_001, 10).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MeshError::ResourceLimitExceeded {
+                    kind: "nodes",
+                    actual: 150_001,
+                    limit: 150_000
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("max_nodes"), "{err}");
+
+        // Overrides replace only the named cap; zero caps are refused.
+        let custom = MeshResourceLimits::with_overrides(Some(1_000), None);
+        assert_eq!(custom.max_elements, 1_000);
+        assert_eq!(custom.max_nodes, DEFAULT_MAX_MESH_NODES);
+        let zero = MeshResourceLimits::with_overrides(Some(0), None);
+        assert!(matches!(
+            zero.check(0, 0).unwrap_err(),
+            MeshError::InvalidMesh(_)
+        ));
+    }
 
     #[test]
     fn duplicate_element_ids_are_invalid() {

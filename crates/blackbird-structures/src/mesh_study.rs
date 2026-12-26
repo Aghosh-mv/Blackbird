@@ -39,10 +39,16 @@ use thiserror::Error;
 use crate::convergence::{
     assess_convergence, ConvergenceError, ConvergenceReport, ConvergenceSample, ConvergenceStatus,
 };
-use crate::mesh::MeshQualityReport;
+use crate::mesh::{MeshQualityReport, DEFAULT_MAX_MESH_ELEMENTS, DEFAULT_MAX_MESH_NODES};
 use crate::workflow::{run_structural_workflow, WorkflowError};
 
 pub const MESH_STUDY_SCHEMA: &str = "bb-mesh-study/1";
+
+/// §10.6 cap on refinement levels in one study. Each level is a full
+/// Gmsh mesh plus solve; eight levels at the default 1.5 refinement
+/// factor already span a 17x size range, and an unbounded level count
+/// could keep a study (and its finest mesh) growing without limit.
+pub const MAX_MESH_STUDY_LEVELS: usize = 8;
 
 #[derive(Debug, Error)]
 pub enum MeshStudyError {
@@ -56,6 +62,12 @@ pub enum MeshStudyError {
     Cancelled { level: usize },
     #[error("mesh study level {level} exceeded max_elements ({actual} > {limit})")]
     ElementBudgetExceeded {
+        level: usize,
+        actual: usize,
+        limit: usize,
+    },
+    #[error("mesh study level {level} exceeded max_nodes ({actual} > {limit})")]
+    NodeBudgetExceeded {
         level: usize,
         actual: usize,
         limit: usize,
@@ -76,7 +88,8 @@ pub struct MeshStudyConfig {
     pub initial_size_m: f64,
     /// Size divisor per refinement step (e.g. `1.5` or `2.0`). Must be `> 1.0`.
     pub refinement_factor: f64,
-    /// Number of refinement levels. Must be `>= 3` for observed order / GCI.
+    /// Number of refinement levels. Must be `>= 3` for observed order /
+    /// GCI and `<= MAX_MESH_STUDY_LEVELS` (§10.6 resource cap).
     pub levels: usize,
     pub min_size_m: f64,
     pub max_size_m: f64,
@@ -84,8 +97,25 @@ pub struct MeshStudyConfig {
     pub element_family: String,
     /// Hard safety ceiling on element count per level.
     pub max_elements: usize,
+    /// Hard safety ceiling on node count per level (§10.6). Additive:
+    /// configs/reports written before Phase F2 load with the default
+    /// node budget, and the default value is not serialized, so a
+    /// default config stays byte-clean against the old form.
+    #[serde(
+        default = "default_max_nodes",
+        skip_serializing_if = "is_default_max_nodes"
+    )]
+    pub max_nodes: usize,
     pub displacement_tol_percent: f64,
     pub stress_tol_percent: f64,
+}
+
+fn default_max_nodes() -> usize {
+    DEFAULT_MAX_MESH_NODES
+}
+
+fn is_default_max_nodes(value: &usize) -> bool {
+    *value == DEFAULT_MAX_MESH_NODES
 }
 
 impl Default for MeshStudyConfig {
@@ -97,7 +127,8 @@ impl Default for MeshStudyConfig {
             min_size_m: 0.001,
             max_size_m: 0.02,
             element_family: "tet4".into(),
-            max_elements: 250_000,
+            max_elements: DEFAULT_MAX_MESH_ELEMENTS,
+            max_nodes: DEFAULT_MAX_MESH_NODES,
             displacement_tol_percent: 2.0,
             stress_tol_percent: 5.0,
         }
@@ -122,6 +153,15 @@ impl MeshStudyConfig {
             return Err(MeshStudyError::InvalidConfig {
                 field: "levels",
                 reason: format!("must be >= 3, got {}", self.levels),
+            });
+        }
+        if self.levels > MAX_MESH_STUDY_LEVELS {
+            return Err(MeshStudyError::InvalidConfig {
+                field: "levels",
+                reason: format!(
+                    "must be <= {MAX_MESH_STUDY_LEVELS} (max refinement levels), got {}",
+                    self.levels
+                ),
             });
         }
         if !self.min_size_m.is_finite() || self.min_size_m <= 0.0 {
@@ -157,6 +197,12 @@ impl MeshStudyConfig {
         if self.max_elements == 0 {
             return Err(MeshStudyError::InvalidConfig {
                 field: "max_elements",
+                reason: "must be > 0".into(),
+            });
+        }
+        if self.max_nodes == 0 {
+            return Err(MeshStudyError::InvalidConfig {
+                field: "max_nodes",
                 reason: "must be > 0".into(),
             });
         }
@@ -560,6 +606,17 @@ pub fn run_mesh_study(
                 m.global_size_m = h;
                 m.min_size_m = Some((h * 0.5).max(config.min_size_m));
                 m.max_size_m = Some((h * 1.5).min(config.max_size_m));
+                // §10.6: the study budget is the operative per-level cap
+                // at mesh time, but a stricter cap persisted in the mesh
+                // settings still wins; neither is silently loosened.
+                m.max_elements = Some(
+                    m.max_elements
+                        .map_or(config.max_elements, |cap| cap.min(config.max_elements)),
+                );
+                m.max_nodes = Some(
+                    m.max_nodes
+                        .map_or(config.max_nodes, |cap| cap.min(config.max_nodes)),
+                );
             }
             doc.set_engineering_model(eng)
                 .map_err(WorkflowError::Document)?;
@@ -572,6 +629,14 @@ pub fn run_mesh_study(
                     level: idx,
                     actual: elem_count,
                     limit: config.max_elements,
+                });
+            }
+            let node_count = rep.mesh.mesh.nodes.len();
+            if node_count > config.max_nodes {
+                return Err(MeshStudyError::NodeBudgetExceeded {
+                    level: idx,
+                    actual: node_count,
+                    limit: config.max_nodes,
                 });
             }
             let force_res = (0..3)
@@ -683,6 +748,58 @@ mod tests {
                 ..
             }
         ));
+        // §10.6: refinement levels are capped above as well as below.
+        cfg = MeshStudyConfig {
+            levels: MAX_MESH_STUDY_LEVELS + 1,
+            min_size_m: 0.000_01,
+            ..Default::default()
+        };
+        assert!(matches!(
+            cfg.validate().unwrap_err(),
+            MeshStudyError::InvalidConfig {
+                field: "levels",
+                ..
+            }
+        ));
+        cfg.levels = MAX_MESH_STUDY_LEVELS;
+        cfg.validate().unwrap();
+        // §10.6: the node budget must be positive.
+        cfg = MeshStudyConfig {
+            max_nodes: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            cfg.validate().unwrap_err(),
+            MeshStudyError::InvalidConfig {
+                field: "max_nodes",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn mesh_study_config_old_json_loads_with_default_node_budget() {
+        // Pre-Phase-F2 config form: no max_nodes key.
+        let old = r#"{"initial_size_m":0.006,"refinement_factor":1.5,"levels":3,
+            "min_size_m":0.001,"max_size_m":0.02,"element_family":"tet4",
+            "max_elements":250000,"displacement_tol_percent":2.0,
+            "stress_tol_percent":5.0}"#;
+        let parsed: MeshStudyConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.max_nodes, DEFAULT_MAX_MESH_NODES);
+        assert_eq!(parsed, MeshStudyConfig::default());
+        parsed.validate().unwrap();
+        // The default node budget is not serialized, so a default config
+        // stays byte-clean against the old form; a custom budget is.
+        let json = serde_json::to_string(&parsed).unwrap();
+        assert!(!json.contains("max_nodes"), "{json}");
+        let custom = MeshStudyConfig {
+            max_nodes: 40_000,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&custom).unwrap();
+        assert!(json.contains("\"max_nodes\":40000"), "{json}");
+        let back: MeshStudyConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, custom);
     }
 
     #[test]
@@ -805,6 +922,11 @@ mod tests {
                 min_size_m: Some(0.004),
                 max_size_m: Some(0.02),
                 element_family: "tet4".into(),
+                growth_rate: None,
+                curvature_refinement: false,
+                local_refinements: Vec::new(),
+                max_elements: None,
+                max_nodes: None,
             }),
             structural: Some(StructuralSetup {
                 fixed_face_names: vec!["FixedSupport_01".into()],

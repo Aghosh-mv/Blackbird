@@ -61,14 +61,15 @@ pub use material::{
 pub use mesh::{
     generate_box_geo, generate_hex8_box, generate_mesh, gmsh_version, load_gmsh_msh2,
     parse_gmsh_msh2, physical_groups_of, run_gmsh_external, verify_physical_groups, ElementKind,
-    ElementRecord, MeshError, MeshQualityReport, MeshReceipt, MeshValidationReport, StructMesh,
+    ElementRecord, MeshError, MeshQualityReport, MeshReceipt, MeshResourceLimits,
+    MeshValidationReport, StructMesh, DEFAULT_MAX_MESH_ELEMENTS, DEFAULT_MAX_MESH_NODES,
     GMSH_PINNED_VERSION, MESH_QUALITY_ASPECT_RATIO_WARN, MESH_QUALITY_DEGENERATE_MEASURE_EPS,
     MESH_QUALITY_TET_MEAN_RATIO_WARN,
 };
 pub use mesh_study::{
     compute_richardson, compute_richardson_from_h, evaluate_mesh_study_samples, run_mesh_study,
     MeshStudyConfig, MeshStudyError, MeshStudyLevelResult, MeshStudyReport, RichardsonEstimate,
-    MESH_STUDY_SCHEMA,
+    MAX_MESH_STUDY_LEVELS, MESH_STUDY_SCHEMA,
 };
 pub use postprocess::{
     apply_deformation_scale, build_postprocess_view, display_band_for, probe_element, probe_node,
@@ -81,10 +82,11 @@ pub use recover::{
     StructRunOutput, StructScene,
 };
 pub use step_mesh::{
-    generate_volume_mesh_from_step, integrate_surface_load, map_cad_faces_to_surface_groups,
+    generate_volume_mesh_from_step, generate_volume_mesh_from_step_with_controls,
+    integrate_surface_load, map_cad_faces_to_surface_groups,
     map_cad_faces_to_surface_groups_with_policy, surface_area, surface_tributary_areas,
-    FaceAssociationTolerance, FaceMeshBinding, StepVolumeMesh, SurfaceLoad,
-    DEFAULT_FACE_AMBIGUITY_SCORE_GAP, DEFAULT_FACE_AREA_REL_TOL,
+    FaceAssociationTolerance, FaceMeshBinding, LocalGroupRefinement, MeshControls, StepVolumeMesh,
+    SurfaceLoad, DEFAULT_FACE_AMBIGUITY_SCORE_GAP, DEFAULT_FACE_AREA_REL_TOL,
 };
 pub use verify::{run_structures_verification, StructGateResult, StructVerificationReport};
 pub use volmesh::{generate_volume_mesh, generate_volume_mesh_from_file};

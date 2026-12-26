@@ -198,6 +198,11 @@ fn exact_bracket_workflow_end_to_end() {
             min_size_m: Some(0.002),
             max_size_m: Some(0.006),
             element_family: "tet4".into(),
+            growth_rate: None,
+            curvature_refinement: false,
+            local_refinements: Vec::new(),
+            max_elements: None,
+            max_nodes: None,
         }),
         structural: Some(StructuralSetup {
             fixed_face_names: vec!["fixed_end".into()],
@@ -606,6 +611,11 @@ fn plate_engineering_model(global_size_m: f64) -> EngineeringModel {
             min_size_m: Some(0.002),
             max_size_m: Some(0.006),
             element_family: "tet4".into(),
+            growth_rate: None,
+            curvature_refinement: false,
+            local_refinements: Vec::new(),
+            max_elements: None,
+            max_nodes: None,
         }),
         structural: Some(StructuralSetup {
             fixed_face_names: vec!["fixed_end".into()],
@@ -662,6 +672,7 @@ fn exact_plate_four_level_mesh_study() {
         max_size_m: 0.02,
         element_family: "tet4".into(),
         max_elements: 250_000,
+        max_nodes: 150_000,
         displacement_tol_percent: 2.0,
         stress_tol_percent: 5.0,
     };

@@ -33,6 +33,33 @@ use crate::picking::PickableTessellation;
 
 pub const ENGINEERING_SCHEMA_VERSION: &str = "bb-engineering/1";
 
+/// Largest accepted mesh size-field growth rate (§10.3). A growth rate is
+/// the factor by which the target element size may increase per element
+/// layer away from a refined region; values above 3 produce size jumps no
+/// Tet4 mesher can grade smoothly, so they are refused by name instead of
+/// silently producing a poor mesh.
+pub const MESH_GROWTH_RATE_MAX: f64 = 3.0;
+
+/// One local face refinement (§10.3): elements on the named persistent CAD
+/// face target `target_size_m` instead of the global size.
+///
+/// Honest scope: the persisted name is a CAD face name. The Gmsh worker
+/// only knows its own physical surface groups (`face_<tag>`), and the
+/// CAD-face-to-group association is computed from a finished mesh, so a
+/// single-pass workflow cannot resolve this name before meshing. The
+/// structures workflow therefore refuses a non-empty list by name (see
+/// `run_structural_workflow`) rather than silently ignoring it; the
+/// step-mesh/worker plumbing accepts already-resolved group names for
+/// callers that have them (e.g. a re-mesh after a first pass).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LocalMeshRefinement {
+    /// Persistent CAD face name (must resolve to a kernel face).
+    pub face_name: String,
+    /// Target element size on that face, in metres.
+    pub target_size_m: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MeshSettings {
@@ -43,6 +70,32 @@ pub struct MeshSettings {
     pub max_size_m: Option<f64>,
     #[serde(default = "default_element_family")]
     pub element_family: String,
+    /// Size-field growth rate (§10.3): finite, `1.0 < growth_rate <= 3.0`.
+    /// Additive: absent in documents written before Phase F2, and absent
+    /// again on save when unset, so old documents stay byte-clean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub growth_rate: Option<f64>,
+    /// Refine from surface curvature (Gmsh `Mesh.MeshSizeFromCurvature`).
+    /// Additive like `growth_rate`; `false` is not serialized.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub curvature_refinement: bool,
+    /// Local per-face target sizes (§10.3). Additive; empty is not
+    /// serialized. See [`LocalMeshRefinement`] for the resolution scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_refinements: Vec<LocalMeshRefinement>,
+    /// Hard cap on produced volume elements (§10.6). `None` means the
+    /// structures default budget applies at mesh time; a set value must
+    /// be `> 0`. Additive; absent when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_elements: Option<usize>,
+    /// Hard cap on produced nodes (§10.6), same contract as
+    /// `max_elements`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_nodes: Option<usize>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_element_family() -> String {
@@ -75,6 +128,91 @@ impl MeshSettings {
                 return Err(engineering_err(
                     "mesh.min_size_m",
                     format!("min_size_m {min} is larger than max_size_m {max}"),
+                ));
+            }
+        }
+        if let Some(min) = self.min_size_m {
+            if self.global_size_m < min {
+                return Err(engineering_err(
+                    "mesh.global_size_m",
+                    format!(
+                        "global_size_m {} is below min_size_m {min}",
+                        self.global_size_m
+                    ),
+                ));
+            }
+        }
+        if let Some(max) = self.max_size_m {
+            if self.global_size_m > max {
+                return Err(engineering_err(
+                    "mesh.global_size_m",
+                    format!(
+                        "global_size_m {} is above max_size_m {max}",
+                        self.global_size_m
+                    ),
+                ));
+            }
+        }
+        if let Some(growth) = self.growth_rate {
+            if !growth.is_finite() || growth <= 1.0 || growth > MESH_GROWTH_RATE_MAX {
+                return Err(engineering_err(
+                    "mesh.growth_rate",
+                    format!("must be finite and in (1.0, {MESH_GROWTH_RATE_MAX}], got {growth}"),
+                ));
+            }
+        }
+        for (index, refinement) in self.local_refinements.iter().enumerate() {
+            let field = format!("mesh.local_refinements[{index}]");
+            if refinement.face_name.trim().is_empty() {
+                return Err(engineering_err(
+                    &format!("{field}.face_name"),
+                    "face name must not be empty".into(),
+                ));
+            }
+            if self.local_refinements[..index]
+                .iter()
+                .any(|earlier| earlier.face_name == refinement.face_name)
+            {
+                return Err(engineering_err(
+                    &format!("{field}.face_name"),
+                    format!(
+                        "duplicate local refinement for face '{}'; keep one target size per face",
+                        refinement.face_name
+                    ),
+                ));
+            }
+            let target = refinement.target_size_m;
+            if !target.is_finite() || target <= 0.0 {
+                return Err(engineering_err(
+                    &format!("{field}.target_size_m"),
+                    format!("must be finite and positive, got {target}"),
+                ));
+            }
+            if let Some(min) = self.min_size_m {
+                if target < min {
+                    return Err(engineering_err(
+                        &format!("{field}.target_size_m"),
+                        format!("target_size_m {target} is below min_size_m {min}"),
+                    ));
+                }
+            }
+            if let Some(max) = self.max_size_m {
+                if target > max {
+                    return Err(engineering_err(
+                        &format!("{field}.target_size_m"),
+                        format!("target_size_m {target} is above max_size_m {max}"),
+                    ));
+                }
+            }
+        }
+        for (name, cap) in [
+            ("max_elements", self.max_elements),
+            ("max_nodes", self.max_nodes),
+        ] {
+            if cap == Some(0) {
+                return Err(engineering_err(
+                    &format!("mesh.{name}"),
+                    "resource cap must be > 0 when set".into(),
                 ));
             }
         }
@@ -1386,5 +1524,126 @@ mod tests {
             "face_loads": [{"face_name":"F","kind":"uniform_pressure","pressure_pa":1.0,"bogus":2}]
         }"#;
         assert!(serde_json::from_str::<StructuralSetup>(unknown).is_err());
+    }
+
+    fn base_mesh_settings() -> MeshSettings {
+        MeshSettings {
+            global_size_m: 0.005,
+            min_size_m: Some(0.002),
+            max_size_m: Some(0.01),
+            element_family: "tet4".into(),
+            growth_rate: None,
+            curvature_refinement: false,
+            local_refinements: Vec::new(),
+            max_elements: None,
+            max_nodes: None,
+        }
+    }
+
+    fn mesh_error_field(settings: &MeshSettings) -> String {
+        match settings.validate().unwrap_err() {
+            DocumentError::InvalidParameter { name, .. } => name,
+            other => panic!("expected InvalidParameter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mesh_settings_old_json_loads_and_reserializes_byte_clean() {
+        // Pre-Phase-F2 serialized form: no growth/curvature/local/cap keys.
+        let old = r#"{"global_size_m":0.005,"min_size_m":0.002,"max_size_m":0.01,"element_family":"tet4"}"#;
+        let parsed: MeshSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed, base_mesh_settings());
+        parsed.validate().unwrap();
+        // Absent/default new fields are not serialized, so the old
+        // document (and any hash over it) does not move.
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), old);
+
+        // Set fields do serialize and round-trip.
+        let mut full = base_mesh_settings();
+        full.growth_rate = Some(1.3);
+        full.curvature_refinement = true;
+        full.local_refinements = vec![LocalMeshRefinement {
+            face_name: "fixed_end".into(),
+            target_size_m: 0.0025,
+        }];
+        full.max_elements = Some(100_000);
+        full.max_nodes = Some(60_000);
+        full.validate().unwrap();
+        let json = serde_json::to_string(&full).unwrap();
+        for key in [
+            "growth_rate",
+            "curvature_refinement",
+            "local_refinements",
+            "max_elements",
+            "max_nodes",
+        ] {
+            assert!(json.contains(key), "{key} missing from {json}");
+        }
+        let back: MeshSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, full);
+
+        // Unknown fields inside a local refinement are refused.
+        let unknown = r#"{"global_size_m":0.005,"element_family":"tet4",
+            "local_refinements":[{"face_name":"F","target_size_m":0.002,"bogus":1}]}"#;
+        assert!(serde_json::from_str::<MeshSettings>(unknown).is_err());
+    }
+
+    #[test]
+    fn mesh_settings_validate_refuses_out_of_range_controls_by_field() {
+        let mut s = base_mesh_settings();
+        s.global_size_m = 0.001; // below min_size_m
+        assert_eq!(mesh_error_field(&s), "mesh.global_size_m");
+        s.global_size_m = 0.02; // above max_size_m
+        assert_eq!(mesh_error_field(&s), "mesh.global_size_m");
+        s = base_mesh_settings();
+        s.global_size_m = 0.002; // exactly min: allowed
+        s.validate().unwrap();
+        s.global_size_m = 0.01; // exactly max: allowed
+        s.validate().unwrap();
+
+        for bad_growth in [1.0, 0.5, 3.01, f64::NAN, f64::INFINITY] {
+            let mut s = base_mesh_settings();
+            s.growth_rate = Some(bad_growth);
+            assert_eq!(mesh_error_field(&s), "mesh.growth_rate", "{bad_growth}");
+        }
+        let mut s = base_mesh_settings();
+        s.growth_rate = Some(MESH_GROWTH_RATE_MAX);
+        s.validate().unwrap();
+
+        let mut s = base_mesh_settings();
+        s.local_refinements = vec![LocalMeshRefinement {
+            face_name: "  ".into(),
+            target_size_m: 0.003,
+        }];
+        assert_eq!(mesh_error_field(&s), "mesh.local_refinements[0].face_name");
+        s.local_refinements[0].face_name = "fixed_end".into();
+        s.local_refinements[0].target_size_m = 0.0;
+        assert_eq!(
+            mesh_error_field(&s),
+            "mesh.local_refinements[0].target_size_m"
+        );
+        s.local_refinements[0].target_size_m = 0.001; // below min_size_m
+        assert_eq!(
+            mesh_error_field(&s),
+            "mesh.local_refinements[0].target_size_m"
+        );
+        s.local_refinements[0].target_size_m = 0.02; // above max_size_m
+        assert_eq!(
+            mesh_error_field(&s),
+            "mesh.local_refinements[0].target_size_m"
+        );
+        s.local_refinements[0].target_size_m = 0.003;
+        s.local_refinements.push(LocalMeshRefinement {
+            face_name: "fixed_end".into(),
+            target_size_m: 0.004,
+        });
+        assert_eq!(mesh_error_field(&s), "mesh.local_refinements[1].face_name");
+
+        let mut s = base_mesh_settings();
+        s.max_elements = Some(0);
+        assert_eq!(mesh_error_field(&s), "mesh.max_elements");
+        s.max_elements = None;
+        s.max_nodes = Some(0);
+        assert_eq!(mesh_error_field(&s), "mesh.max_nodes");
     }
 }
