@@ -11,6 +11,13 @@
       BoundaryConditions -> Solve -> Equilibrium -> FailureAssessment -> ResultPersistence.
     - Consistent nodal forces integrate `TotalForce`, `UniformPressure`, and `Traction`
       over `Tri3`/`Quad4` boundary groups and verify both force and moment equilibrium.
+    - Pre-solve checks (PLAN_12H §9.2/§9.5): the material record is resolved in
+      `ValidateConfig` before exact recompute or meshing; a setup with no load
+      statement is refused there too. After face mapping, fixed nodes must span
+      at least 3 non-collinear positions (otherwise a rigid rotation mode is
+      unconstrained) and the integrated nodal loads must carry a meaningful
+      resultant force or moment (a pure couple passes; exact cancellation of
+      both does not).
     - `run_structural_workflow_with_ledger` records the exact failing stage at the raise
       site; earlier stages remain `Completed` and later stages remain `Pending`.
 */
@@ -40,7 +47,7 @@ use crate::assemble::{ConstraintPreset, PointLoad};
 use crate::failure::{
     assess_failure, ElementStressDemand, FailureError, FailurePolicy, FailureReport,
 };
-use crate::material::{load_material, MaterialError};
+use crate::material::{load_material, MaterialError, MaterialRecord};
 use crate::mesh::MeshError;
 use crate::recover::{
     run_struct_scene, RecoverError, StructAnalysisKind, StructRunOutput, StructScene,
@@ -73,6 +80,10 @@ pub enum WorkflowError {
     BadLoadDirection([f64; 3]),
     #[error("surface load on face '{name}' is invalid: {reason}")]
     InvalidLoad { name: String, reason: String },
+    #[error("model has no meaningful loading: {reason}; add a non-zero force face or face load before solving")]
+    NoMeaningfulLoading { reason: String },
+    #[error("model is insufficiently constrained: {mode}")]
+    InsufficientConstraint { mode: String },
     #[error("solution is not in moment equilibrium: residual {residual:?} N*m exceeds tolerance {tolerance:.3e} N*m (reactions {reaction:?} N*m, applied {applied:?} N*m)")]
     NotInMomentEquilibrium {
         residual: [f64; 3],
@@ -290,11 +301,20 @@ impl WorkflowError {
         match self {
             WorkflowError::MissingConfig(_) => WorkflowStage::ValidateConfig,
             WorkflowError::Mesh(_) => WorkflowStage::FaceAssociation,
-            WorkflowError::Material(_) => WorkflowStage::Material,
+            // The material record is resolved in ValidateConfig (§9.2
+            // fail-fast), before exact recompute or meshing; the Material
+            // ledger stage is retained for stage-order compatibility.
+            WorkflowError::Material(_) => WorkflowStage::ValidateConfig,
+            // A load-free setup is refused in ValidateConfig (recorded there
+            // explicitly); integrated-load cancellation and rigid-body
+            // constraint failures need mapped mesh entities, so they belong
+            // to BoundaryConditions.
             WorkflowError::UnresolvedFace { .. }
             | WorkflowError::EmptyFaceNodes { .. }
             | WorkflowError::BadLoadDirection(_)
-            | WorkflowError::InvalidLoad { .. } => WorkflowStage::BoundaryConditions,
+            | WorkflowError::InvalidLoad { .. }
+            | WorkflowError::NoMeaningfulLoading { .. }
+            | WorkflowError::InsufficientConstraint { .. } => WorkflowStage::BoundaryConditions,
             WorkflowError::Recover(_) => WorkflowStage::Solve,
             WorkflowError::NotInEquilibrium { .. }
             | WorkflowError::NotInMomentEquilibrium { .. } => WorkflowStage::Equilibrium,
@@ -731,6 +751,230 @@ fn name_to_kernel_face(exact: &ExactRecomputeReport, name: &str) -> Result<usize
     })
 }
 
+/// Relative tolerance for the meaningful-loading check, applied AFTER
+/// aggregating nodal loads per node: the summed per-node force AND moment
+/// magnitudes must both fall to at most this fraction of the summed raw
+/// magnitudes before loading is refused as cancelling at every node.
+/// Aggregation matters: a self-equilibrated load set (internal pressure on a
+/// closed vessel, opposed end forces) has zero resultant force and moment
+/// yet real stress, so resultant cancellation alone is NOT refused; only
+/// loads that cancel node-by-node (e.g. +100 N and -100 N on the same face)
+/// produce a trivial zero field. 1e-9 only catches (near-)exact cancellation
+/// from load-integration arithmetic.
+const RESULTANT_CANCELLATION_REL_TOL: f64 = 1.0e-9;
+
+/// Relative tolerance for the rigid-body constraint check: fixed nodes count
+/// as collinear when the largest perpendicular distance from the line through
+/// the two most separated fixed positions is at most this fraction of that
+/// separation. 1e-6 of the spread is far below any real face width (a
+/// 100 mm x 0.05 mm fixed strip has ratio 5e-4 and passes) while still
+/// refusing node sets whose off-line lever arm is numerically negligible.
+const COLLINEAR_REL_TOL: f64 = 1.0e-6;
+
+fn vec_norm(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Config-level §9.5 check, run in `ValidateConfig` before any kernel or
+/// mesher work: a structural setup must state at least one load. Individual
+/// load magnitudes are validated by `StructuralSetup::validate`; the
+/// integrated resultant is re-checked after face mapping by
+/// [`check_meaningful_loading`].
+fn check_load_config_present(structural: &StructuralSetup) -> Result<(), WorkflowError> {
+    if structural.force_face_name.is_none() && structural.face_loads.is_empty() {
+        return Err(WorkflowError::NoMeaningfulLoading {
+            reason: "no force face and no face loads are configured, so the solve \
+                     would be a trivial zero-displacement equilibrium"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
+/// Integrated §9.5 check on the consistent nodal loads, run before the
+/// solve: refuses an empty load set, non-finite nodal forces, and loads
+/// that cancel at every node (per-node aggregated force and moment both
+/// within [`RESULTANT_CANCELLATION_REL_TOL`] of the summed raw magnitudes).
+/// A pure couple and any self-equilibrated set with non-zero per-node loads
+/// pass: zero resultant is not zero stress.
+fn check_meaningful_loading(
+    point_loads: &[PointLoad],
+    nodes: &[[f64; 3]],
+) -> Result<(), WorkflowError> {
+    if point_loads.is_empty() {
+        return Err(WorkflowError::NoMeaningfulLoading {
+            reason: "no nodal loads were integrated from the configured faces".into(),
+        });
+    }
+    let mut resultant_force = [0.0_f64; 3];
+    let mut resultant_moment = [0.0_f64; 3];
+    let mut force_scale = 0.0_f64;
+    let mut moment_scale = 0.0_f64;
+    let mut per_node: std::collections::BTreeMap<usize, ([f64; 3], [f64; 3])> =
+        std::collections::BTreeMap::new();
+    for load in point_loads {
+        let position =
+            nodes
+                .get(load.node)
+                .copied()
+                .ok_or_else(|| WorkflowError::NoMeaningfulLoading {
+                    reason: format!(
+                        "nodal load references node {} outside the mesh ({} nodes)",
+                        load.node,
+                        nodes.len()
+                    ),
+                })?;
+        if position.iter().any(|v| !v.is_finite())
+            || load.force.iter().any(|v| !v.is_finite())
+            || load.moment.iter().any(|v| !v.is_finite())
+        {
+            return Err(WorkflowError::NoMeaningfulLoading {
+                reason: format!(
+                    "nodal load at node {} is non-finite (force {:?} N, moment {:?} N*m)",
+                    load.node, load.force, load.moment
+                ),
+            });
+        }
+        let moment = cross(position, load.force);
+        let moment = [
+            moment[0] + load.moment[0],
+            moment[1] + load.moment[1],
+            moment[2] + load.moment[2],
+        ];
+        force_scale += vec_norm(load.force);
+        moment_scale += vec_norm(moment);
+        let entry = per_node.entry(load.node).or_insert(([0.0; 3], [0.0; 3]));
+        for (slot, value) in entry.0.iter_mut().zip(load.force) {
+            *slot += value;
+        }
+        for (slot, value) in entry.1.iter_mut().zip(moment) {
+            *slot += value;
+        }
+    }
+    for (force, moment) in per_node.values() {
+        for (slot, value) in resultant_force.iter_mut().zip(force) {
+            *slot += value.abs();
+        }
+        for (slot, value) in resultant_moment.iter_mut().zip(moment) {
+            *slot += value.abs();
+        }
+    }
+    // resultant_* now hold summed per-node aggregated magnitudes (see doc).
+    if !force_scale.is_finite() || !moment_scale.is_finite() {
+        return Err(WorkflowError::NoMeaningfulLoading {
+            reason: "integrated nodal loads overflow to a non-finite resultant".into(),
+        });
+    }
+    if vec_norm(resultant_force) <= RESULTANT_CANCELLATION_REL_TOL * force_scale
+        && vec_norm(resultant_moment) <= RESULTANT_CANCELLATION_REL_TOL * moment_scale
+    {
+        return Err(WorkflowError::NoMeaningfulLoading {
+            reason: format!(
+                "integrated loads cancel at every node: per-node aggregated force \
+                 {resultant_force:?} N and moment {resultant_moment:?} N*m are both within \
+                 {RESULTANT_CANCELLATION_REL_TOL:.0e} of the summed load magnitudes \
+                 ({force_scale:.6e} N, {moment_scale:.6e} N*m)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// §9.5 rigid-body constraint check on the fixed (all-DOF) node positions.
+/// Fewer than 3 non-collinear distinct positions leave rigid rotation modes
+/// unconstrained even though every fixed node is fully restrained: one
+/// position leaves all three rotations about that point, and two positions
+/// (or any collinear set) leave rotation about the line through them. A
+/// planar fixed face with at least 3 non-collinear nodes passes. Duplicate
+/// positions are deduplicated before the geometric test.
+fn check_rigid_body_constraint(positions: &[[f64; 3]]) -> Result<(), WorkflowError> {
+    let mut distinct: Vec<[f64; 3]> = Vec::new();
+    for &position in positions {
+        if position.iter().any(|v| !v.is_finite()) {
+            return Err(WorkflowError::InsufficientConstraint {
+                mode: format!(
+                    "a fixed node has non-finite position {position:?} m; \
+                     the mesh must be repaired before solving"
+                ),
+            });
+        }
+        if !distinct.contains(&position) {
+            distinct.push(position);
+        }
+    }
+    let Some(&first) = distinct.first() else {
+        return Err(WorkflowError::InsufficientConstraint {
+            mode: "no fixed nodes: all three rigid translations and all three rigid \
+                   rotations are unconstrained; fix at least one face"
+                .into(),
+        });
+    };
+    // Diameter approximation: the fixed position farthest from the first.
+    let mut farthest = first;
+    let mut separation = 0.0_f64;
+    for &position in &distinct {
+        let delta = [
+            position[0] - first[0],
+            position[1] - first[1],
+            position[2] - first[2],
+        ];
+        let distance = vec_norm(delta);
+        if distance > separation {
+            separation = distance;
+            farthest = position;
+        }
+    }
+    if separation == 0.0 {
+        return Err(WorkflowError::InsufficientConstraint {
+            mode: format!(
+                "all {} fixed node(s) sit at the single position {first:?} m, so rigid \
+                 rotations about all three axes through that point are unconstrained; \
+                 fix a face (or faces) spanning at least 3 non-collinear nodes",
+                positions.len()
+            ),
+        });
+    }
+    let axis = [
+        (farthest[0] - first[0]) / separation,
+        (farthest[1] - first[1]) / separation,
+        (farthest[2] - first[2]) / separation,
+    ];
+    // Largest perpendicular distance from the line through the diameter pair.
+    let mut max_off_line = 0.0_f64;
+    for &position in &distinct {
+        let delta = [
+            position[0] - first[0],
+            position[1] - first[1],
+            position[2] - first[2],
+        ];
+        let off_line = vec_norm(cross(axis, delta));
+        if off_line > max_off_line {
+            max_off_line = off_line;
+        }
+    }
+    if max_off_line <= COLLINEAR_REL_TOL * separation {
+        return Err(WorkflowError::InsufficientConstraint {
+            mode: format!(
+                "the {} distinct fixed position(s) are collinear (largest off-line \
+                 distance {max_off_line:.3e} m over a {separation:.3e} m spread), so \
+                 rigid rotation about the axis through {first:?} m with direction \
+                 {axis:?} is unconstrained; fix at least one additional node off \
+                 that line (3 non-collinear fixed nodes in total)",
+                distinct.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Runs the complete bracket-style workflow on one document part.
 ///
 /// The document must carry an [`EngineeringModel`] with a material name, mesh
@@ -818,6 +1062,29 @@ pub fn run_structural_workflow_with_ledger(
             WorkflowError::MissingConfig("at least one fixed-support face"),
         ));
     }
+    // §9.5 meaningful loading, config level: refuse a load-free setup before
+    // the exact recompute and meshing spend any work on it.
+    if let Err(err) = check_load_config_present(&structural) {
+        return Err(WorkflowStageError::from_tracker(
+            tracker,
+            WorkflowStage::ValidateConfig,
+            err,
+        ));
+    }
+    // §9.2 fail-fast material: resolve (and thereby validate) the material
+    // record now, before exact recompute + Gmsh meshing, and pass the record
+    // through to the solve/failure stages instead of reloading it there. An
+    // unknown material fails here, not after the expensive stages.
+    let material = match load_material(&material_name, materials_dir) {
+        Ok(m) => m,
+        Err(err) => {
+            return Err(WorkflowStageError::from_tracker(
+                tracker,
+                WorkflowStage::ValidateConfig,
+                WorkflowError::Material(err),
+            ));
+        }
+    };
     if let Err(source) = std::fs::create_dir_all(out_dir) {
         return Err(WorkflowStageError::from_tracker(
             tracker,
@@ -890,6 +1157,7 @@ pub fn run_structural_workflow_with_ledger(
         part_id,
         engineering,
         material_name,
+        material,
         mesh_settings,
         structural,
         exact,
@@ -917,6 +1185,7 @@ fn run_structural_stages(
     part_id: &str,
     engineering: EngineeringModel,
     material_name: String,
+    material: MaterialRecord,
     mesh_settings: MeshSettings,
     structural: StructuralSetup,
     exact: ExactRecomputeReport,
@@ -932,6 +1201,10 @@ fn run_structural_stages(
         .topology
         .as_ref()
         .ok_or(WorkflowError::MissingConfig("kernel topology"))?;
+    // Defensive §9.5 re-check: the public entry point already refused a
+    // load-free setup in ValidateConfig, but this seam must not solve one
+    // either if called with a hand-built setup.
+    check_load_config_present(&structural)?;
 
     // 3. Map CAD faces to Gmsh surface groups.
     let tolerance = (mesh_settings.global_size_m * 0.05).max(1e-5);
@@ -968,6 +1241,27 @@ fn run_structural_stages(
             face: structural.fixed_face_names.join(", "),
         });
     }
+    // §9.5 rigid-body modes: all-DOF-fixed nodes still leave rotation modes
+    // free unless their positions span 3 non-collinear points. Refuse by
+    // name here instead of surfacing an opaque singular-matrix failure.
+    let fixed_positions: Vec<[f64; 3]> = fixed_nodes
+        .iter()
+        .map(|&node| {
+            volume
+                .mesh
+                .nodes
+                .get(node)
+                .copied()
+                .ok_or_else(|| WorkflowError::UnresolvedFace {
+                    name: structural.fixed_face_names.join(", "),
+                    reason: format!(
+                        "fixed node {node} is outside the mesh ({} nodes)",
+                        volume.mesh.nodes.len()
+                    ),
+                })
+        })
+        .collect::<Result<_, _>>()?;
+    check_rigid_body_constraint(&fixed_positions)?;
 
     // Explicit surface loads. Each load statement names its physical unit:
     // the legacy force_face_name contributes a TotalForce, and every typed
@@ -1126,7 +1420,14 @@ fn run_structural_stages(
         }
     }
 
-    // 4. Linear static solve with the assigned material.
+    // §9.5 meaningful loading on the integrated nodal loads: refuse exact
+    // force+moment cancellation (and non-finite loads) before the solver
+    // reports a trivial equilibrium. A pure couple passes on its moment.
+    check_meaningful_loading(&point_loads, &volume.mesh.nodes)?;
+
+    // 4. Linear static solve with the assigned material. The material record
+    // was resolved in ValidateConfig (§9.2) and is reused for the failure
+    // assessment below, so both see the same record.
     let scene = StructScene {
         schema_version: CURRENT_SCHEMA_VERSION.to_string(),
         case_name: format!("{}-{}", doc.name, part_id),
@@ -1145,7 +1446,6 @@ fn run_structural_stages(
         gravity_mps2: None,
         centrifugal: None,
     };
-    let material = load_material(&material_name, materials_dir)?;
     let run = run_struct_scene(&scene, materials_dir)?;
 
     // 5. Equilibrium validation: reactions must balance applied loads in
@@ -1342,7 +1642,14 @@ mod tests {
                 physical_tag: None,
             })
             .collect();
-        type FaceFixture<'a> = (usize, &'a str, Vec<usize>, Vec<[usize; 3]>, [f64; 3], [f64; 3]);
+        type FaceFixture<'a> = (
+            usize,
+            &'a str,
+            Vec<usize>,
+            Vec<[usize; 3]>,
+            [f64; 3],
+            [f64; 3],
+        );
         let faces: [FaceFixture<'_>; 6] = [
             (
                 1,
@@ -1488,6 +1795,12 @@ mod tests {
         }
     }
 
+    /// The material record as `ValidateConfig` resolves it, for the stages seam.
+    fn fixture_material() -> MaterialRecord {
+        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+        load_material("Al 7075-T6", Some(&materials)).expect("fixture material must load")
+    }
+
     fn fixture_out_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "blackbird_workflow_fixture_{tag}_{}",
@@ -1523,6 +1836,7 @@ mod tests {
             "part-0001",
             engineering,
             "Al 7075-T6".into(),
+            fixture_material(),
             MeshSettings {
                 global_size_m: 0.5,
                 min_size_m: None,
@@ -1631,6 +1945,7 @@ mod tests {
             "part-0001",
             fixture_engineering(structural.clone()),
             "Al 7075-T6".into(),
+            fixture_material(),
             base_mesh.clone(),
             structural.clone(),
             exact,
@@ -1657,6 +1972,7 @@ mod tests {
             "part-0001",
             fixture_engineering(structural.clone()),
             "Al 7075-T6".into(),
+            fixture_material(),
             base_mesh.clone(),
             structural.clone(),
             exact,
@@ -1684,6 +2000,7 @@ mod tests {
             "part-0001",
             fixture_engineering(structural.clone()),
             "Al 7075-T6".into(),
+            fixture_material(),
             base_mesh,
             structural.clone(),
             exact,
@@ -1736,6 +2053,7 @@ mod tests {
             "part-0001",
             fixture_engineering(load_setup.clone()),
             "Al 7075-T6".into(),
+            fixture_material(),
             base_mesh.clone(),
             load_setup.clone(),
             exact,
@@ -1766,6 +2084,7 @@ mod tests {
             "part-0001",
             fixture_engineering(load_setup.clone()),
             "Al 7075-T6".into(),
+            fixture_material(),
             base_mesh.clone(),
             load_setup.clone(),
             exact,
@@ -1799,6 +2118,7 @@ mod tests {
             "part-0001",
             fixture_engineering(structural.clone()),
             "Al 7075-T6".into(),
+            fixture_material(),
             base_mesh,
             structural,
             exact,
@@ -1879,6 +2199,25 @@ mod tests {
                 WorkflowStage::Equilibrium,
             ),
             (
+                WorkflowError::Material(MaterialError::NotFound {
+                    name: "Nope".into(),
+                    dir: "materials".into(),
+                }),
+                WorkflowStage::ValidateConfig,
+            ),
+            (
+                WorkflowError::NoMeaningfulLoading {
+                    reason: "cancelling".into(),
+                },
+                WorkflowStage::BoundaryConditions,
+            ),
+            (
+                WorkflowError::InsufficientConstraint {
+                    mode: "collinear".into(),
+                },
+                WorkflowStage::BoundaryConditions,
+            ),
+            (
                 WorkflowError::Io {
                     path: "results.json".into(),
                     source: std::io::Error::other("disk full"),
@@ -1915,6 +2254,7 @@ mod tests {
             "part-0001",
             fixture_engineering(setup.clone()),
             "Al 7075-T6".into(),
+            fixture_material(),
             mesh,
             setup,
             exact,
@@ -1971,12 +2311,15 @@ mod tests {
 
         let kernel = MockKernel::unsupported("make_box");
         let out_dir = std::env::temp_dir().join("bb_ledger_fail_test");
+        // Real materials dir: the material now resolves in ValidateConfig
+        // (§9.2 fail-fast), so the run must reach RecomputeExact to fail there.
+        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
         let err = run_structural_workflow_with_ledger(
             &mut doc,
             &part_id,
             &kernel,
             &out_dir,
-            None,
+            Some(&materials),
             &CancelToken::new(),
         )
         .unwrap_err();
@@ -1987,5 +2330,327 @@ mod tests {
         assert_eq!(err.stages[1].state, StageState::Failed);
         assert_eq!(err.stages[2].stage, WorkflowStage::VolumeMesh);
         assert_eq!(err.stages[2].state, StageState::Pending);
+    }
+
+    fn fixture_mesh_settings() -> MeshSettings {
+        MeshSettings {
+            global_size_m: 0.5,
+            min_size_m: None,
+            max_size_m: None,
+            element_family: "tet4".into(),
+        }
+    }
+
+    #[test]
+    fn meaningful_loading_refuses_empty_cancelling_and_nonfinite_but_not_a_couple() {
+        let nodes = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        let load = |node: usize, force: [f64; 3]| PointLoad {
+            node,
+            force,
+            moment: [0.0; 3],
+        };
+
+        // No loads at all.
+        let err = check_meaningful_loading(&[], &nodes).unwrap_err();
+        assert!(
+            matches!(err, WorkflowError::NoMeaningfulLoading { .. }),
+            "{err}"
+        );
+
+        // Exactly cancelling loads at the same position: force and moment
+        // resultants are both zero.
+        let err = check_meaningful_loading(
+            &[load(1, [0.0, -100.0, 0.0]), load(1, [0.0, 100.0, 0.0])],
+            &nodes,
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            matches!(err, WorkflowError::NoMeaningfulLoading { .. }),
+            "{msg}"
+        );
+        assert!(msg.contains("cancel"), "{msg}");
+
+        // All-zero nodal forces are not meaningful loading either.
+        assert!(check_meaningful_loading(&[load(0, [0.0; 3])], &nodes).is_err());
+
+        // Non-finite nodal force is refused by name.
+        let err = check_meaningful_loading(&[load(0, [f64::NAN, 0.0, 0.0])], &nodes).unwrap_err();
+        assert!(format!("{err}").contains("non-finite"), "{err}");
+
+        // A pure couple: zero resultant force, non-zero resultant moment
+        // (100 N at x=1 m opposed by 100 N at the origin) must pass.
+        check_meaningful_loading(
+            &[load(0, [0.0, 100.0, 0.0]), load(1, [0.0, -100.0, 0.0])],
+            &nodes,
+        )
+        .expect("pure couple is meaningful loading");
+
+        // Self-equilibrated opposed end forces: resultant force AND moment
+        // both zero, but per-node loads are real (closed-vessel pressure
+        // analogue) and must pass.
+        check_meaningful_loading(
+            &[load(0, [100.0, 0.0, 0.0]), load(1, [-100.0, 0.0, 0.0])],
+            &nodes,
+        )
+        .expect("self-equilibrated loading is meaningful");
+
+        // A small but real resultant (1e-4 of the summed magnitudes, far
+        // above the 1e-9 cancellation tolerance) must pass.
+        check_meaningful_loading(
+            &[load(1, [0.0, -100.0, 0.0]), load(1, [0.0, 99.99, 0.0])],
+            &nodes,
+        )
+        .expect("small real resultant is meaningful loading");
+    }
+
+    #[test]
+    fn rigid_body_constraint_names_unconstrained_rotation_modes() {
+        // One distinct position (duplicates deduplicated): all 3 rotations.
+        let err = check_rigid_body_constraint(&[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            matches!(err, WorkflowError::InsufficientConstraint { .. }),
+            "{msg}"
+        );
+        assert!(msg.contains("all three axes"), "{msg}");
+
+        // Two positions: rotation about the line through them.
+        let err = check_rigid_body_constraint(&[[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]]).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("collinear"), "{msg}");
+        assert!(msg.contains("rotation about the axis"), "{msg}");
+        assert!(msg.contains("3 non-collinear"), "{msg}");
+
+        // Three collinear positions, and a near-collinear set whose off-line
+        // distance is within 1e-6 of the spread, are refused the same way.
+        assert!(check_rigid_body_constraint(
+            &[[0.0, 0.0, 0.0], [0.05, 0.0, 0.0], [0.1, 0.0, 0.0],]
+        )
+        .is_err());
+        assert!(check_rigid_body_constraint(&[
+            [0.0, 0.0, 0.0],
+            [0.1, 0.0, 0.0],
+            [0.05, 1.0e-8, 0.0],
+        ])
+        .is_err());
+
+        // A planar fixed face (>= 3 non-collinear nodes) passes, as does a
+        // thin but real strip (off-line ratio 5e-4, above the tolerance).
+        check_rigid_body_constraint(&[
+            [0.0, 0.0, 0.0],
+            [0.0, 0.04, 0.0],
+            [0.0, 0.04, 0.01],
+            [0.0, 0.0, 0.01],
+        ])
+        .expect("planar fixed face constrains all rigid modes");
+        check_rigid_body_constraint(&[[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.05, 5.0e-5, 0.0]])
+            .expect("thin fixed strip still constrains rotation");
+
+        // Non-finite fixed position is refused by name.
+        let err = check_rigid_body_constraint(&[[f64::INFINITY, 0.0, 0.0]]).unwrap_err();
+        assert!(format!("{err}").contains("non-finite"), "{err}");
+    }
+
+    #[test]
+    fn in_process_stages_refuse_no_load_cancelling_loads_and_single_node_fix() {
+        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+        let out_dir = fixture_out_dir("presolve");
+        let mut doc = CadDocument::new("cube-presolve");
+
+        // No force face and no face loads: refused before any solve.
+        let structural = StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: None,
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 0.0,
+            face_loads: Vec::new(),
+        };
+        let (volume, exact) = synthetic_cube_fixture();
+        let err = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            fixture_engineering(structural.clone()),
+            "Al 7075-T6".into(),
+            fixture_material(),
+            fixture_mesh_settings(),
+            structural,
+            exact,
+            volume,
+            &out_dir,
+            Some(&materials),
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            matches!(err, WorkflowError::NoMeaningfulLoading { .. }),
+            "{msg}"
+        );
+        assert!(msg.contains("no force face"), "{msg}");
+
+        // Two equal and opposite total forces on the same face integrate to
+        // cancelling nodal loads (force and moment resultants both zero).
+        let structural = StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: None,
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 0.0,
+            face_loads: vec![
+                FaceLoadSpec::total_force("LoadFace_01", [0.0, -100.0, 0.0]),
+                FaceLoadSpec::total_force("LoadFace_01", [0.0, 100.0, 0.0]),
+            ],
+        };
+        let (volume, exact) = synthetic_cube_fixture();
+        let err = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            fixture_engineering(structural.clone()),
+            "Al 7075-T6".into(),
+            fixture_material(),
+            fixture_mesh_settings(),
+            structural,
+            exact,
+            volume,
+            &out_dir,
+            Some(&materials),
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            matches!(err, WorkflowError::NoMeaningfulLoading { .. }),
+            "{msg}"
+        );
+        assert!(msg.contains("cancel"), "{msg}");
+
+        // Fixed face reduced to a single mesh node: rigid rotations about
+        // that point are unconstrained and named before the solve.
+        let structural = StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: Some("LoadFace_01".into()),
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 100.0,
+            face_loads: Vec::new(),
+        };
+        let (mut volume, exact) = synthetic_cube_fixture();
+        volume.mesh.node_sets.insert("face_fixed".into(), vec![0]);
+        let err = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            fixture_engineering(structural.clone()),
+            "Al 7075-T6".into(),
+            fixture_material(),
+            fixture_mesh_settings(),
+            structural,
+            exact,
+            volume,
+            &out_dir,
+            Some(&materials),
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            matches!(err, WorkflowError::InsufficientConstraint { .. }),
+            "{msg}"
+        );
+        assert!(msg.contains("all three axes"), "{msg}");
+    }
+
+    fn ledger_doc(material: &str, structural: StructuralSetup) -> (CadDocument, String) {
+        let mut doc = CadDocument::new("ledger-presolve");
+        let part_id = doc.add_part("Part");
+        let _ = doc.add_feature(
+            &part_id,
+            "Box",
+            CadOperation::Box {
+                width_m: 0.05,
+                height_m: 0.02,
+                depth_m: 0.02,
+            },
+            vec![],
+        );
+        doc.set_engineering_model(EngineeringModel {
+            schema_version: ENGINEERING_SCHEMA_VERSION.into(),
+            material: Some(material.into()),
+            mesh: Some(MeshSettings {
+                global_size_m: 0.01,
+                min_size_m: None,
+                max_size_m: None,
+                element_family: "tet4".into(),
+            }),
+            structural: Some(structural),
+            last_analysis: None,
+        })
+        .unwrap();
+        (doc, part_id)
+    }
+
+    #[test]
+    fn ledger_refuses_unknown_material_and_no_load_at_validate_config() {
+        use blackbird_cad::kernel::MockKernel;
+
+        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+        // The mock kernel would fail RecomputeExact; failing at
+        // ValidateConfig proves the checks run before kernel/mesher work.
+        let kernel = MockKernel::unsupported("make_box");
+        let loaded = StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: Some("LoadFace_01".into()),
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 50.0,
+            face_loads: Vec::new(),
+        };
+
+        // Unknown material fails fast at ValidateConfig (§9.2).
+        let (mut doc, part_id) = ledger_doc("No Such Material XYZ", loaded.clone());
+        let out_dir = fixture_out_dir("bad-material");
+        let err = run_structural_workflow_with_ledger(
+            &mut doc,
+            &part_id,
+            &kernel,
+            &out_dir,
+            Some(&materials),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.stage, WorkflowStage::ValidateConfig, "{err}");
+        assert!(
+            matches!(err.error, WorkflowError::Material(_)),
+            "{}",
+            err.error
+        );
+        assert!(format!("{}", err.error).contains("No Such Material XYZ"));
+        assert_eq!(err.stages[0].state, StageState::Failed);
+        assert!(err.stages[1..]
+            .iter()
+            .all(|r| r.state == StageState::Pending));
+
+        // No load configured fails at ValidateConfig (§9.5), even with a
+        // valid material.
+        let unloaded = StructuralSetup {
+            force_face_name: None,
+            force_magnitude_n: 0.0,
+            ..loaded
+        };
+        let (mut doc, part_id) = ledger_doc("Al 7075-T6", unloaded);
+        let out_dir = fixture_out_dir("no-load");
+        let err = run_structural_workflow_with_ledger(
+            &mut doc,
+            &part_id,
+            &kernel,
+            &out_dir,
+            Some(&materials),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.stage, WorkflowStage::ValidateConfig, "{err}");
+        assert!(
+            matches!(err.error, WorkflowError::NoMeaningfulLoading { .. }),
+            "{}",
+            err.error
+        );
+        assert_eq!(err.stages[0].state, StageState::Failed);
+        assert!(err.stages[1..]
+            .iter()
+            .all(|r| r.state == StageState::Pending));
     }
 }
