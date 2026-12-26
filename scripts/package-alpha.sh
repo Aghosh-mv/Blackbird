@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
-# Licensed under the Apache License, Version 2.0 (LICENSE.txt); retain this notice
+# Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
 # and the NOTICE attribution in modified copies.
 # SPDX-License-Identifier: Apache-2.0
 
@@ -64,7 +64,7 @@ cp docs/ALPHA_QUICKSTART.md "$STAGE/QUICKSTART.md"
 cp README.md "$STAGE/README.md"
 cp crates/blackbird-core/templates/first_flight_naca0012.json "$STAGE/examples/first_flight_naca0012.json"
 cp cases/wing_vlm_re1e6/scene.json "$STAGE/examples/wing_vlm_re1e6.json"
-for f in LICENSE.txt NOTICE; do
+for f in LICENSE NOTICE; do
   if [ -f "$f" ]; then cp "$f" "$STAGE/$f"; fi
 done
 
