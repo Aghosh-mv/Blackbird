@@ -8,7 +8,7 @@
 ## 1. What this project is
 
 Project Blackbird is open source under the Apache License 2.0
-(`LICENSE.txt`, SPDX `Apache-2.0`, attribution in `NOTICE`), headless-first
+(`LICENSE`, SPDX `Apache-2.0`, attribution in `NOTICE`), headless-first
 aerodynamics and fluid-dynamics simulator in Rust. It is built for two users:
 human engineers and AI agents. JSON on stdout, files, and stdio is the main
 interface. The GUI is optional.
@@ -109,7 +109,7 @@ Do not run the full suite for a docs-only change.
 
 ## 4. Non-negotiable rules
 
-1. **Licence**: Apache-2.0 single licence. `license = "Apache-2.0"` in `[workspace.package]`, `license.workspace = true` in every crate, full text in `LICENSE.txt` (mirrored as `LICENSE` for GitHub detection), attribution in `NOTICE`. Everyone may use/edit/redistribute (incl. commercially); copyright headers + `NOTICE` attribution to Kalpajit Bepary — Project Blackbird (Vayu Dynamics) must be retained in modified copies and modified files marked (Apache-2.0 §4). New crates use `license.workspace = true`; extensions/scaffold default `Apache-2.0`. Prior releases keep the terms they were distributed under.
+1. **Licence**: Apache-2.0 single licence. `license = "Apache-2.0"` in `[workspace.package]`, `license.workspace = true` in every crate, full text in `LICENSE`, attribution in `NOTICE`. Everyone may use/edit/redistribute (incl. commercially); copyright headers + `NOTICE` attribution to Kalpajit Bepary — Project Blackbird (Vayu Dynamics) must be retained in modified copies and modified files marked (Apache-2.0 §4). New crates use `license.workspace = true`; extensions/scaffold default `Apache-2.0`. Prior releases keep the terms they were distributed under.
 2. **Oracle boundary**: GPL/LGPL tools — SU2, OpenFOAM, OpenLB, waLBerla,
    XFOIL, AVL, Gmsh, FreeCAD — are external validators or separate CLI
    processes only. Never link, vendor, or copy them. Their numbers may be
