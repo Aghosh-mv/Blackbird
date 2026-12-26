@@ -61,11 +61,14 @@ pub use material::{
 pub use mesh::{
     generate_box_geo, generate_hex8_box, generate_mesh, gmsh_version, load_gmsh_msh2,
     parse_gmsh_msh2, physical_groups_of, run_gmsh_external, verify_physical_groups, ElementKind,
-    ElementRecord, MeshError, MeshReceipt, MeshValidationReport, StructMesh, GMSH_PINNED_VERSION,
+    ElementRecord, MeshError, MeshQualityReport, MeshReceipt, MeshValidationReport, StructMesh,
+    GMSH_PINNED_VERSION, MESH_QUALITY_ASPECT_RATIO_WARN, MESH_QUALITY_DEGENERATE_MEASURE_EPS,
+    MESH_QUALITY_TET_MEAN_RATIO_WARN,
 };
 pub use mesh_study::{
-    compute_richardson, evaluate_mesh_study_samples, run_mesh_study, MeshStudyConfig,
-    MeshStudyError, MeshStudyLevelResult, MeshStudyReport, RichardsonEstimate, MESH_STUDY_SCHEMA,
+    compute_richardson, compute_richardson_from_h, evaluate_mesh_study_samples, run_mesh_study,
+    MeshStudyConfig, MeshStudyError, MeshStudyLevelResult, MeshStudyReport, RichardsonEstimate,
+    MESH_STUDY_SCHEMA,
 };
 pub use postprocess::{
     apply_deformation_scale, build_postprocess_view, display_band_for, probe_element, probe_node,

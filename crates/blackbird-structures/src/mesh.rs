@@ -6,7 +6,7 @@
 //! FEA mesh types, Route A in-code generators, Route B external Gmsh `.msh`
 //! intake, CAD surface conversion, and mandatory mesh validation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Command;
 
@@ -79,6 +79,105 @@ pub struct StructMesh {
     pub node_sets: HashMap<String, Vec<usize>>,
     #[serde(default)]
     pub element_sets: HashMap<String, Vec<usize>>,
+}
+
+/// Measure at or below this magnitude is degenerate. This is the same
+/// threshold [`StructMesh::validate`] uses, so quality and validation
+/// never disagree about which elements are degenerate.
+pub const MESH_QUALITY_DEGENERATE_MEASURE_EPS: f64 = 1e-15;
+/// Aspect ratio (longest edge / shortest edge) above this is warned about.
+pub const MESH_QUALITY_ASPECT_RATIO_WARN: f64 = 10.0;
+/// Tet4 mean-ratio quality below this is warned about.
+pub const MESH_QUALITY_TET_MEAN_RATIO_WARN: f64 = 0.1;
+
+/// Pure mesh-quality summary (plan 12H §10.2) plus the global
+/// characteristic size (§10.4). Produced by [`StructMesh::quality_report`];
+/// it never panics on malformed input — bad elements are counted and
+/// skipped instead.
+///
+/// Definitions:
+/// - Element measures follow [`StructMesh::validate`]: Bar2/Beam2 length,
+///   Tri3 area, Quad4 diagonal-cross area, Tet4 signed volume, Hex8
+///   5-tet-decomposition approximate signed volume.
+/// - Volume statistics are over the *signed* volumes of measured
+///   (well-formed, finite) Tet4/Hex8 elements, so inverted elements pull
+///   the mean down and show up in the minimum.
+///   `total_positive_volume_m3` sums only positive signed volumes;
+///   `total_signed_volume_m3` sums all of them.
+/// - Aspect ratio is longest edge / shortest edge over the element's
+///   edges (Tet4 6, Hex8 12, Tri3 3, Quad4 4 perimeter edges; Bar2/Beam2
+///   are not measured). Elements with a zero-length edge have no finite
+///   aspect ratio and are excluded from the statistics (counted
+///   degenerate instead).
+/// - Tet4 mean-ratio quality is `q = 12 * (3V)^(2/3) / sum(edge_len^2)`
+///   for positive-volume tets only, in `(0, 1]`, with 1 = equilateral.
+///   Inverted and degenerate tets are excluded from `q` and counted in
+///   `inverted_count` / `degenerate_count`.
+/// - `degenerate_count` counts elements whose measure magnitude is
+///   `<= MESH_QUALITY_DEGENERATE_MEASURE_EPS` (for signed volumes the
+///   magnitude, so an inverted element is not double-counted) or that
+///   have a zero-length measured edge. `inverted_count` counts Tet4/Hex8
+///   elements with signed volume `< -MESH_QUALITY_DEGENERATE_MEASURE_EPS`.
+///   `nonfinite_count` counts elements referencing a non-finite node
+///   coordinate or producing a non-finite measure/edge.
+///   `malformed_count` counts elements with the wrong node count for
+///   their kind or an out-of-range node index. Malformed and non-finite
+///   elements are excluded from every statistic.
+/// - `characteristic_size_m` is `h = (total_positive_volume_m3 /
+///   volume_element_count)^(1/3)`, `None` when there is no positive
+///   volume. It is a single global isotropic size: it assumes the
+///   positive volume is spread evenly over the volume elements and says
+///   nothing about local grading, anisotropy, or boundary-layer spacing.
+/// - `element_counts_by_kind` keys are the snake-case kind names
+///   (`bar2`, `beam2`, `tri3`, `quad4`, `tet4`, `hex8`); only kinds
+///   present in the mesh appear, and malformed elements are included.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct MeshQualityReport {
+    pub node_count: usize,
+    pub element_count: usize,
+    #[serde(default)]
+    pub element_counts_by_kind: BTreeMap<String, usize>,
+    /// Measured (well-formed, finite) Tet4/Hex8 elements.
+    pub volume_element_count: usize,
+    pub total_signed_volume_m3: f64,
+    pub total_positive_volume_m3: f64,
+    pub min_element_volume_m3: Option<f64>,
+    pub max_element_volume_m3: Option<f64>,
+    pub mean_element_volume_m3: Option<f64>,
+    /// Measured (well-formed, finite) Tri3/Quad4 elements.
+    pub surface_element_count: usize,
+    pub min_surface_area_m2: Option<f64>,
+    pub max_surface_area_m2: Option<f64>,
+    pub mean_surface_area_m2: Option<f64>,
+    /// Elements that contributed an aspect ratio.
+    pub aspect_measured_count: usize,
+    pub aspect_ratio_min: Option<f64>,
+    pub aspect_ratio_max: Option<f64>,
+    pub aspect_ratio_mean: Option<f64>,
+    /// Element id with the largest aspect ratio (first on ties).
+    pub worst_aspect_element_id: Option<usize>,
+    /// Elements with aspect ratio above [`MESH_QUALITY_ASPECT_RATIO_WARN`].
+    pub poor_aspect_count: usize,
+    /// Positive-volume Tet4 elements that contributed a mean-ratio `q`.
+    pub tet_quality_measured_count: usize,
+    pub tet_quality_min: Option<f64>,
+    pub tet_quality_mean: Option<f64>,
+    /// Tet4 element id with the smallest `q` (first on ties).
+    pub worst_tet_id: Option<usize>,
+    /// Tets with `q` below [`MESH_QUALITY_TET_MEAN_RATIO_WARN`].
+    pub poor_tet_quality_count: usize,
+    pub degenerate_count: usize,
+    pub inverted_count: usize,
+    pub nonfinite_count: usize,
+    pub malformed_count: usize,
+    pub characteristic_size_m: Option<f64>,
+    pub node_set_count: usize,
+    pub element_set_count: usize,
+    pub physical_tagged_element_count: usize,
+    pub untagged_element_count: usize,
+    /// Human-readable poor-quality warnings with counts; empty when clean.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -240,7 +339,7 @@ impl StructMesh {
                 }
                 ElementKind::Hex8 => hex8_approx_volume(&self.nodes, &el.nodes),
             };
-            if !measure.is_finite() || measure <= 1e-15 {
+            if !measure.is_finite() || measure <= MESH_QUALITY_DEGENERATE_MEASURE_EPS {
                 errors.push(format!(
                     "element {} ({:?}) is degenerate or inverted (measure={measure:.3e})",
                     el.id, el.kind
@@ -264,9 +363,299 @@ impl StructMesh {
             warnings,
         }
     }
+
+    /// Computes the §10.2 quality report and §10.4 characteristic size.
+    /// Pure (no I/O) and total: malformed or non-finite elements are
+    /// counted and skipped, never panicked on. See [`MeshQualityReport`]
+    /// for the exact definitions.
+    pub fn quality_report(&self) -> MeshQualityReport {
+        let mut report = MeshQualityReport {
+            node_count: self.nodes.len(),
+            element_count: self.elements.len(),
+            node_set_count: self.node_sets.len(),
+            element_set_count: self.element_sets.len(),
+            ..MeshQualityReport::default()
+        };
+        let mut volumes = StatAccum::default();
+        let mut areas = StatAccum::default();
+        let mut aspects = StatAccum::default();
+        let mut tet_q = StatAccum::default();
+
+        for el in &self.elements {
+            *report
+                .element_counts_by_kind
+                .entry(element_kind_key(el.kind).to_string())
+                .or_insert(0) += 1;
+            if el.physical_tag.is_some() {
+                report.physical_tagged_element_count += 1;
+            } else {
+                report.untagged_element_count += 1;
+            }
+
+            if el.nodes.len() != el.kind.expected_node_count()
+                || el.nodes.iter().any(|&nid| nid >= self.nodes.len())
+            {
+                report.malformed_count += 1;
+                continue;
+            }
+            let pts: Vec<[f64; 3]> = el.nodes.iter().map(|&i| self.nodes[i]).collect();
+            if pts.iter().any(|p| !p.iter().all(|v| v.is_finite())) {
+                report.nonfinite_count += 1;
+                continue;
+            }
+
+            let measure = element_measure(el.kind, &pts);
+            let edges = element_edge_lengths(el.kind, &pts);
+            if !measure.is_finite() || edges.iter().any(|e| !e.is_finite()) {
+                report.nonfinite_count += 1;
+                continue;
+            }
+
+            let is_volume = matches!(el.kind, ElementKind::Tet4 | ElementKind::Hex8);
+            let inverted = is_volume && measure < -MESH_QUALITY_DEGENERATE_MEASURE_EPS;
+            if inverted {
+                report.inverted_count += 1;
+            }
+            let zero_edge = edges.contains(&0.0);
+            if measure.abs() <= MESH_QUALITY_DEGENERATE_MEASURE_EPS || zero_edge {
+                report.degenerate_count += 1;
+            }
+
+            if is_volume {
+                report.volume_element_count += 1;
+                report.total_signed_volume_m3 += measure;
+                if measure > 0.0 {
+                    report.total_positive_volume_m3 += measure;
+                }
+                volumes.push(measure);
+            } else if matches!(el.kind, ElementKind::Tri3 | ElementKind::Quad4) {
+                report.surface_element_count += 1;
+                areas.push(measure);
+            }
+
+            // Aspect ratio: Bar2/Beam2 have no edges here and are
+            // unmeasured; a zero-length edge makes the ratio infinite,
+            // so such elements stay out of the statistics.
+            if !edges.is_empty() && !zero_edge {
+                let longest = edges.iter().copied().fold(f64::MIN, f64::max);
+                let shortest = edges.iter().copied().fold(f64::MAX, f64::min);
+                let aspect = longest / shortest;
+                if aspect.is_finite() {
+                    if report
+                        .aspect_ratio_max
+                        .is_none_or(|current_max| aspect > current_max)
+                    {
+                        report.worst_aspect_element_id = Some(el.id);
+                    }
+                    aspects.push(aspect);
+                    report.aspect_ratio_max = aspects.max();
+                    if aspect > MESH_QUALITY_ASPECT_RATIO_WARN {
+                        report.poor_aspect_count += 1;
+                    }
+                }
+            }
+
+            if el.kind == ElementKind::Tet4 && measure > MESH_QUALITY_DEGENERATE_MEASURE_EPS {
+                let sum_edge_sq: f64 = edges.iter().map(|e| e * e).sum();
+                if sum_edge_sq > 0.0 {
+                    let q = 12.0 * (3.0 * measure).powf(2.0 / 3.0) / sum_edge_sq;
+                    if q.is_finite() {
+                        if report
+                            .tet_quality_min
+                            .is_none_or(|current_min| q < current_min)
+                        {
+                            report.worst_tet_id = Some(el.id);
+                        }
+                        tet_q.push(q);
+                        report.tet_quality_min = tet_q.min();
+                        if q < MESH_QUALITY_TET_MEAN_RATIO_WARN {
+                            report.poor_tet_quality_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        report.min_element_volume_m3 = volumes.min();
+        report.max_element_volume_m3 = volumes.max();
+        report.mean_element_volume_m3 = volumes.mean();
+        report.min_surface_area_m2 = areas.min();
+        report.max_surface_area_m2 = areas.max();
+        report.mean_surface_area_m2 = areas.mean();
+        report.aspect_measured_count = aspects.count;
+        report.aspect_ratio_min = aspects.min();
+        report.aspect_ratio_max = aspects.max();
+        report.aspect_ratio_mean = aspects.mean();
+        report.tet_quality_measured_count = tet_q.count;
+        report.tet_quality_min = tet_q.min();
+        report.tet_quality_mean = tet_q.mean();
+
+        if report.total_positive_volume_m3 > 0.0 && report.volume_element_count > 0 {
+            report.characteristic_size_m = Some(
+                (report.total_positive_volume_m3 / report.volume_element_count as f64)
+                    .powf(1.0 / 3.0),
+            );
+        }
+
+        if report.inverted_count > 0 {
+            report.warnings.push(format!(
+                "{} inverted volume element(s) (signed volume < -{:.0e})",
+                report.inverted_count, MESH_QUALITY_DEGENERATE_MEASURE_EPS
+            ));
+        }
+        if report.degenerate_count > 0 {
+            report.warnings.push(format!(
+                "{} degenerate element(s) (measure magnitude <= {:.0e} or zero-length edge)",
+                report.degenerate_count, MESH_QUALITY_DEGENERATE_MEASURE_EPS
+            ));
+        }
+        if report.nonfinite_count > 0 {
+            report.warnings.push(format!(
+                "{} element(s) with non-finite coordinates or measure",
+                report.nonfinite_count
+            ));
+        }
+        if report.malformed_count > 0 {
+            report.warnings.push(format!(
+                "{} malformed element(s) (wrong node count or out-of-range node)",
+                report.malformed_count
+            ));
+        }
+        if report.poor_aspect_count > 0 {
+            report.warnings.push(format!(
+                "{} element(s) with aspect ratio > {} (worst element {:?}, max {:.3})",
+                report.poor_aspect_count,
+                MESH_QUALITY_ASPECT_RATIO_WARN,
+                report.worst_aspect_element_id,
+                report.aspect_ratio_max.unwrap_or(f64::NAN)
+            ));
+        }
+        if report.poor_tet_quality_count > 0 {
+            report.warnings.push(format!(
+                "{} Tet4 element(s) with mean-ratio quality q < {} (worst tet {:?}, min q {:.4})",
+                report.poor_tet_quality_count,
+                MESH_QUALITY_TET_MEAN_RATIO_WARN,
+                report.worst_tet_id,
+                report.tet_quality_min.unwrap_or(f64::NAN)
+            ));
+        }
+
+        report
+    }
 }
 
-fn hex8_approx_volume(nodes: &[[f64; 3]], idx: &[usize]) -> f64 {
+/// Running count/sum/min/max for quality statistics; empty means `None`.
+#[derive(Debug, Default)]
+struct StatAccum {
+    count: usize,
+    sum: f64,
+    min: f64,
+    max: f64,
+}
+
+impl StatAccum {
+    fn push(&mut self, value: f64) {
+        if self.count == 0 {
+            self.min = value;
+            self.max = value;
+        } else {
+            self.min = self.min.min(value);
+            self.max = self.max.max(value);
+        }
+        self.count += 1;
+        self.sum += value;
+    }
+
+    fn min(&self) -> Option<f64> {
+        (self.count > 0).then_some(self.min)
+    }
+
+    fn max(&self) -> Option<f64> {
+        (self.count > 0).then_some(self.max)
+    }
+
+    fn mean(&self) -> Option<f64> {
+        (self.count > 0).then_some(self.sum / self.count as f64)
+    }
+}
+
+fn element_kind_key(kind: ElementKind) -> &'static str {
+    match kind {
+        ElementKind::Bar2 => "bar2",
+        ElementKind::Beam2 => "beam2",
+        ElementKind::Tri3 => "tri3",
+        ElementKind::Quad4 => "quad4",
+        ElementKind::Tet4 => "tet4",
+        ElementKind::Hex8 => "hex8",
+    }
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn norm(a: [f64; 3]) -> f64 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+/// Signed Tet4 volume for points `[a, b, c, d]`.
+fn tet_signed_volume(pts: &[[f64; 3]]) -> f64 {
+    let cr = cross(sub(pts[1], pts[0]), sub(pts[2], pts[0]));
+    let ad = sub(pts[3], pts[0]);
+    (cr[0] * ad[0] + cr[1] * ad[1] + cr[2] * ad[2]) / 6.0
+}
+
+/// Element measure with the same definitions as [`StructMesh::validate`]:
+/// length (Bar2/Beam2), area (Tri3/Quad4), signed volume (Tet4/Hex8).
+/// `pts` must hold exactly the kind's expected node count.
+fn element_measure(kind: ElementKind, pts: &[[f64; 3]]) -> f64 {
+    match kind {
+        ElementKind::Bar2 | ElementKind::Beam2 => norm(sub(pts[1], pts[0])),
+        ElementKind::Tri3 => 0.5 * norm(cross(sub(pts[1], pts[0]), sub(pts[2], pts[0]))),
+        ElementKind::Quad4 => 0.5 * norm(cross(sub(pts[2], pts[0]), sub(pts[3], pts[1]))),
+        ElementKind::Tet4 => tet_signed_volume(pts),
+        ElementKind::Hex8 => hex8_approx_volume_points(pts),
+    }
+}
+
+/// Edge lengths for aspect-ratio / Tet4-quality measurement. Bar2/Beam2
+/// return no edges (unmeasured); Quad4 uses its 4 perimeter edges.
+fn element_edge_lengths(kind: ElementKind, pts: &[[f64; 3]]) -> Vec<f64> {
+    let pairs: &[(usize, usize)] = match kind {
+        ElementKind::Bar2 | ElementKind::Beam2 => &[],
+        ElementKind::Tri3 => &[(0, 1), (1, 2), (2, 0)],
+        ElementKind::Quad4 => &[(0, 1), (1, 2), (2, 3), (3, 0)],
+        ElementKind::Tet4 => &[(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
+        ElementKind::Hex8 => &[
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ],
+    };
+    pairs
+        .iter()
+        .map(|&(a, b)| norm(sub(pts[b], pts[a])))
+        .collect()
+}
+
+fn hex8_approx_volume_points(pts: &[[f64; 3]]) -> f64 {
     // Sum 5-tet decomposition signed volumes for positive Jacobian check.
     let tets = [
         [0, 1, 3, 4],
@@ -275,23 +664,14 @@ fn hex8_approx_volume(nodes: &[[f64; 3]], idx: &[usize]) -> f64 {
         [3, 4, 6, 7],
         [1, 3, 4, 6],
     ];
-    let mut vol = 0.0;
-    for t in tets {
-        let a = nodes[idx[t[0]]];
-        let b = nodes[idx[t[1]]];
-        let c = nodes[idx[t[2]]];
-        let d = nodes[idx[t[3]]];
-        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let ad = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
-        let cr = [
-            ab[1] * ac[2] - ab[2] * ac[1],
-            ab[2] * ac[0] - ab[0] * ac[2],
-            ab[0] * ac[1] - ab[1] * ac[0],
-        ];
-        vol += (cr[0] * ad[0] + cr[1] * ad[1] + cr[2] * ad[2]) / 6.0;
-    }
-    vol
+    tets.iter()
+        .map(|t| tet_signed_volume(&[pts[t[0]], pts[t[1]], pts[t[2]], pts[t[3]]]))
+        .sum()
+}
+
+fn hex8_approx_volume(nodes: &[[f64; 3]], idx: &[usize]) -> f64 {
+    let pts: Vec<[f64; 3]> = idx.iter().map(|&i| nodes[i]).collect();
+    hex8_approx_volume_points(&pts)
 }
 
 /// Generates a structured 3D Hex8 box mesh `[0, lx] x [0, ly] x [0, lz]`.
@@ -1190,5 +1570,242 @@ $EndElements
             vec![("solid_sel".to_string(), "Ti-6Al-4V".to_string())]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tet_mesh(nodes: Vec<[f64; 3]>) -> StructMesh {
+        StructMesh {
+            nodes,
+            elements: vec![ElementRecord {
+                id: 42,
+                kind: ElementKind::Tet4,
+                nodes: vec![0, 1, 2, 3],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        }
+    }
+
+    #[test]
+    fn quality_equilateral_tet_has_unit_q_and_aspect() {
+        // Unit-edge equilateral tet: V = sqrt(2)/12, all 6 edges = 1,
+        // so q = 12*(3V)^(2/3)/6 = 1 and aspect = 1 by construction.
+        let mesh = tet_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.5, 3.0_f64.sqrt() / 2.0, 0.0],
+            [0.5, 3.0_f64.sqrt() / 6.0, (2.0_f64 / 3.0).sqrt()],
+        ]);
+        let rep = mesh.quality_report();
+        let expected_volume = 2.0_f64.sqrt() / 12.0;
+        assert_eq!(rep.node_count, 4);
+        assert_eq!(rep.element_count, 1);
+        assert_eq!(rep.element_counts_by_kind.get("tet4"), Some(&1));
+        assert_eq!(rep.volume_element_count, 1);
+        assert!((rep.total_signed_volume_m3 - expected_volume).abs() < 1e-12);
+        assert!((rep.total_positive_volume_m3 - expected_volume).abs() < 1e-12);
+        assert!((rep.mean_element_volume_m3.unwrap() - expected_volume).abs() < 1e-12);
+        assert!((rep.aspect_ratio_min.unwrap() - 1.0).abs() < 1e-12);
+        assert!((rep.aspect_ratio_max.unwrap() - 1.0).abs() < 1e-12);
+        assert_eq!(rep.worst_aspect_element_id, Some(42));
+        assert!((rep.tet_quality_min.unwrap() - 1.0).abs() < 1e-12);
+        assert!((rep.tet_quality_mean.unwrap() - 1.0).abs() < 1e-12);
+        assert_eq!(rep.worst_tet_id, Some(42));
+        assert!(
+            (rep.characteristic_size_m.unwrap() - expected_volume.powf(1.0 / 3.0)).abs() < 1e-12
+        );
+        assert_eq!(rep.untagged_element_count, 1);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        // Report round-trips through serde unchanged.
+        let back: MeshQualityReport =
+            serde_json::from_str(&serde_json::to_string(&rep).unwrap()).unwrap();
+        assert_eq!(back, rep);
+    }
+
+    #[test]
+    fn quality_stretched_tet_has_hand_computed_aspect_and_q() {
+        // Corners (0,0,0),(10,0,0),(0,1,0),(0,0,1): V = 10/6.
+        // Edges: 10, 1, 1, sqrt(101), sqrt(101), sqrt(2), so aspect =
+        // sqrt(101)/1 and sum(edge^2) = 100+1+1+101+101+2 = 306, giving
+        // q = 12*(3*(10/6))^(2/3)/306 = 12*5^(2/3)/306.
+        let mesh = tet_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]);
+        let rep = mesh.quality_report();
+        assert!((rep.total_positive_volume_m3 - 10.0 / 6.0).abs() < 1e-12);
+        assert!((rep.aspect_ratio_max.unwrap() - 101.0_f64.sqrt()).abs() < 1e-12);
+        let expected_q = 12.0 * 5.0_f64.powf(2.0 / 3.0) / 306.0;
+        assert!((rep.tet_quality_min.unwrap() - expected_q).abs() < 1e-12);
+        assert!(expected_q < 1.0 && expected_q > MESH_QUALITY_TET_MEAN_RATIO_WARN);
+        // Aspect sqrt(101) > 10 warns; q stays above the warn threshold.
+        assert_eq!(rep.poor_aspect_count, 1);
+        assert_eq!(rep.poor_tet_quality_count, 0);
+        assert_eq!(rep.warnings.len(), 1, "{:?}", rep.warnings);
+        assert!(
+            rep.warnings[0].contains("aspect ratio"),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn quality_inverted_tet_is_counted_and_excluded_from_q() {
+        // Swapping two corners of the unit corner tet flips V to -1/6.
+        let mesh = tet_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]);
+        let rep = mesh.quality_report();
+        assert_eq!(rep.inverted_count, 1);
+        assert_eq!(rep.degenerate_count, 0, "inverted is not double-counted");
+        assert!((rep.total_signed_volume_m3 + 1.0 / 6.0).abs() < 1e-12);
+        assert_eq!(rep.total_positive_volume_m3, 0.0);
+        assert!((rep.min_element_volume_m3.unwrap() + 1.0 / 6.0).abs() < 1e-12);
+        assert_eq!(rep.tet_quality_measured_count, 0);
+        assert!(rep.tet_quality_min.is_none());
+        assert!(rep.worst_tet_id.is_none());
+        assert!(rep.characteristic_size_m.is_none(), "no positive volume");
+        // Edges are 1,1,1,sqrt(2),sqrt(2),sqrt(2): aspect still measured.
+        assert!((rep.aspect_ratio_max.unwrap() - 2.0_f64.sqrt()).abs() < 1e-12);
+        assert!(rep.warnings.iter().any(|w| w.contains("inverted")));
+    }
+
+    #[test]
+    fn quality_degenerate_and_nonfinite_tets_are_counted() {
+        // Coplanar corners: V = 0 exactly.
+        let flat = tet_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ]);
+        let rep = flat.quality_report();
+        assert_eq!(rep.degenerate_count, 1);
+        assert_eq!(rep.inverted_count, 0);
+        assert!(rep.tet_quality_min.is_none());
+        assert!(rep.characteristic_size_m.is_none());
+        assert!(rep.warnings.iter().any(|w| w.contains("degenerate")));
+
+        let nan = tet_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, f64::NAN, 0.0],
+            [0.0, 0.0, 1.0],
+        ]);
+        let rep = nan.quality_report();
+        assert_eq!(rep.nonfinite_count, 1);
+        assert_eq!(rep.volume_element_count, 0, "non-finite is skipped");
+        assert!(rep.mean_element_volume_m3.is_none());
+        assert!(rep.aspect_ratio_max.is_none());
+    }
+
+    #[test]
+    fn quality_malformed_elements_are_counted_without_panicking() {
+        let mesh = StructMesh {
+            nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            elements: vec![
+                ElementRecord {
+                    id: 1,
+                    kind: ElementKind::Tet4,
+                    nodes: vec![0, 1, 2, 99],
+                    physical_tag: Some("solid".into()),
+                },
+                ElementRecord {
+                    id: 2,
+                    kind: ElementKind::Tet4,
+                    nodes: vec![0, 1, 2],
+                    physical_tag: None,
+                },
+            ],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let rep = mesh.quality_report();
+        assert_eq!(rep.malformed_count, 2);
+        assert_eq!(rep.element_count, 2);
+        assert_eq!(rep.element_counts_by_kind.get("tet4"), Some(&2));
+        assert_eq!(rep.volume_element_count, 0);
+        assert_eq!(rep.physical_tagged_element_count, 1);
+        assert_eq!(rep.untagged_element_count, 1);
+        assert!(rep.characteristic_size_m.is_none());
+        assert!(rep.warnings.iter().any(|w| w.contains("malformed")));
+    }
+
+    #[test]
+    fn quality_hex8_box_matches_analytic_volume_and_h() {
+        // 2 x 1 x 1 box in 2 unit cubes: total volume 2, mean element
+        // volume 1, h = (2/2)^(1/3) = 1, cube aspect = 1.
+        let mesh = generate_hex8_box(2.0, 1.0, 1.0, 2, 1, 1).unwrap();
+        let rep = mesh.quality_report();
+        assert_eq!(rep.element_counts_by_kind.get("hex8"), Some(&2));
+        assert_eq!(rep.volume_element_count, 2);
+        assert!((rep.total_signed_volume_m3 - 2.0).abs() < 1e-12);
+        assert!((rep.total_positive_volume_m3 - 2.0).abs() < 1e-12);
+        assert!((rep.min_element_volume_m3.unwrap() - 1.0).abs() < 1e-12);
+        assert!((rep.max_element_volume_m3.unwrap() - 1.0).abs() < 1e-12);
+        assert!((rep.characteristic_size_m.unwrap() - 1.0).abs() < 1e-12);
+        assert!((rep.aspect_ratio_max.unwrap() - 1.0).abs() < 1e-12);
+        assert_eq!(rep.physical_tagged_element_count, 2);
+        assert_eq!(rep.node_set_count, 2, "x_min and x_max");
+        assert_eq!(rep.element_set_count, 0);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    }
+
+    #[test]
+    fn quality_surface_areas_and_empty_mesh() {
+        // 3-4-5 triangle (area 6, aspect 5/3) plus unit square quad
+        // (area 1, aspect 1): mean area 3.5.
+        let mesh = StructMesh {
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [0.0, 4.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [2.0, 1.0, 0.0],
+                [2.0, 2.0, 0.0],
+                [1.0, 2.0, 0.0],
+            ],
+            elements: vec![
+                ElementRecord {
+                    id: 0,
+                    kind: ElementKind::Tri3,
+                    nodes: vec![0, 1, 2],
+                    physical_tag: None,
+                },
+                ElementRecord {
+                    id: 1,
+                    kind: ElementKind::Quad4,
+                    nodes: vec![3, 4, 5, 6],
+                    physical_tag: None,
+                },
+            ],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let rep = mesh.quality_report();
+        assert_eq!(rep.surface_element_count, 2);
+        assert!((rep.min_surface_area_m2.unwrap() - 1.0).abs() < 1e-12);
+        assert!((rep.max_surface_area_m2.unwrap() - 6.0).abs() < 1e-12);
+        assert!((rep.mean_surface_area_m2.unwrap() - 3.5).abs() < 1e-12);
+        assert!((rep.aspect_ratio_max.unwrap() - 5.0 / 3.0).abs() < 1e-12);
+        assert_eq!(rep.worst_aspect_element_id, Some(0));
+        assert!(rep.characteristic_size_m.is_none(), "no volume elements");
+
+        let empty = StructMesh::default().quality_report();
+        assert_eq!(empty.node_count, 0);
+        assert_eq!(empty.element_count, 0);
+        assert!(empty.element_counts_by_kind.is_empty());
+        assert!(empty.min_element_volume_m3.is_none());
+        assert!(empty.mean_surface_area_m2.is_none());
+        assert!(empty.aspect_ratio_max.is_none());
+        assert!(empty.tet_quality_min.is_none());
+        assert!(empty.characteristic_size_m.is_none());
+        assert_eq!(empty.degenerate_count, 0);
+        assert!(empty.warnings.is_empty());
     }
 }

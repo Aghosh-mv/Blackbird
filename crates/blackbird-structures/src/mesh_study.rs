@@ -13,6 +13,9 @@
       only for monotonic sequences with finite, plausible apparent order (`0 < p <= 10.0`).
     - Flags effective isotropic ratio `r = (N_fine / N_mid)^(1/3)` assumptions and omits
       GCI whenever non-monotonicity or corner stress singularities invalidate extrapolation.
+      When the last three levels carry a measured characteristic size `h` (§10.4), the
+      ratio is `r = h_medium / h_fine` instead and `ratio_basis` records which was used;
+      a non-decreasing `h` sequence omits Richardson/GCI rather than falling back silently.
 */
 
 //! Automated multi-level mesh refinement and convergence orchestration (Milestone 40% Phase 5).
@@ -36,6 +39,7 @@ use thiserror::Error;
 use crate::convergence::{
     assess_convergence, ConvergenceError, ConvergenceReport, ConvergenceSample, ConvergenceStatus,
 };
+use crate::mesh::MeshQualityReport;
 use crate::workflow::{run_structural_workflow, WorkflowError};
 
 pub const MESH_STUDY_SCHEMA: &str = "bb-mesh-study/1";
@@ -208,6 +212,16 @@ pub struct MeshStudyLevelResult {
     pub run_id: Option<String>,
     pub results_hash: Option<String>,
     pub results_path: Option<String>,
+    /// Measured characteristic size `h` of this level's actual mesh
+    /// (§10.4, from [`MeshQualityReport::characteristic_size_m`]).
+    /// Additive: absent in reports written before Phase F, which still
+    /// load with `None` here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characteristic_size_m: Option<f64>,
+    /// Full §10.2 quality report of this level's actual mesh.
+    /// Additive like `characteristic_size_m`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<MeshQualityReport>,
 }
 
 /// Richardson extrapolation and GCI uncertainty estimate (Roache, factor of
@@ -220,6 +234,17 @@ pub struct RichardsonEstimate {
     pub extrapolated_value: f64,
     pub gci_fine_percent: f64,
     pub safety_factor: f64,
+    /// Which refinement ratio was used: `"characteristic_size"`
+    /// (`r = h_medium / h_fine` from measured §10.4 sizes) or
+    /// `"element_count"` (`r = (N_fine / N_medium)^(1/3)`). Additive:
+    /// estimates written before Phase F were always count-based, so a
+    /// missing field loads as `"element_count"`.
+    #[serde(default = "default_ratio_basis")]
+    pub ratio_basis: String,
+}
+
+fn default_ratio_basis() -> String {
+    "element_count".to_string()
 }
 
 /// Machine-readable report produced by [`run_mesh_study`] or [`evaluate_mesh_study_samples`].
@@ -260,7 +285,9 @@ impl MeshStudyReport {
 }
 
 /// Compute Richardson extrapolation + GCI on the last 3 levels of a monotonic,
-/// refining sequence. Returns `None` when asymptotic assumptions are not met.
+/// refining sequence, with the count-based ratio
+/// `r = (N_fine / N_medium)^(1/3)`. Returns `None` when asymptotic
+/// assumptions are not met.
 pub fn compute_richardson(values: &[(usize, f64)]) -> Option<RichardsonEstimate> {
     if values.len() < 3 {
         return None;
@@ -269,7 +296,44 @@ pub fn compute_richardson(values: &[(usize, f64)]) -> Option<RichardsonEstimate>
     let (_, f3) = values[n - 3];
     let (n2, f2) = values[n - 2];
     let (n1, f1) = values[n - 1];
-    if n1 <= n2 || n2 == 0 || !f1.is_finite() || !f2.is_finite() || !f3.is_finite() || f1 == 0.0 {
+    if n1 <= n2 || n2 == 0 {
+        return None;
+    }
+    let r = (n1 as f64 / n2 as f64).powf(1.0 / 3.0);
+    compute_richardson_with_ratio(f3, f2, f1, r, "element_count")
+}
+
+/// H-based Richardson extrapolation + GCI (§10.4): `values` are
+/// `(characteristic_size_m, value)` pairs ordered coarse to fine, and
+/// the refinement ratio is `r = h_medium / h_fine` from the measured
+/// sizes of the last 3 levels. Returns `None` when the last 3 sizes are
+/// not finite, positive, and strictly decreasing, or when the value
+/// sequence fails the same monotonic asymptotic checks as
+/// [`compute_richardson`].
+pub fn compute_richardson_from_h(values: &[(f64, f64)]) -> Option<RichardsonEstimate> {
+    if values.len() < 3 {
+        return None;
+    }
+    let n = values.len();
+    let (h3, f3) = values[n - 3];
+    let (h2, f2) = values[n - 2];
+    let (h1, f1) = values[n - 1];
+    if ![h3, h2, h1].iter().all(|h| h.is_finite() && *h > 0.0) || !(h3 > h2 && h2 > h1) {
+        return None;
+    }
+    compute_richardson_with_ratio(f3, f2, f1, h2 / h1, "characteristic_size")
+}
+
+/// Shared Richardson/GCI core for a coarse/medium/fine value triple and
+/// an already-derived refinement ratio `r > 1`.
+fn compute_richardson_with_ratio(
+    f3: f64,
+    f2: f64,
+    f1: f64,
+    r: f64,
+    ratio_basis: &str,
+) -> Option<RichardsonEstimate> {
+    if !f1.is_finite() || !f2.is_finite() || !f3.is_finite() || f1 == 0.0 {
         return None;
     }
     let d0 = f2 - f3;
@@ -277,7 +341,6 @@ pub fn compute_richardson(values: &[(usize, f64)]) -> Option<RichardsonEstimate>
     if d0 == 0.0 || d1 == 0.0 || d0.signum() != d1.signum() || d1.abs() >= d0.abs() {
         return None;
     }
-    let r = (n1 as f64 / n2 as f64).powf(1.0 / 3.0);
     if !r.is_finite() || r <= 1.0 {
         return None;
     }
@@ -304,6 +367,7 @@ pub fn compute_richardson(values: &[(usize, f64)]) -> Option<RichardsonEstimate>
         extrapolated_value: extrapolated,
         gci_fine_percent,
         safety_factor,
+        ratio_basis: ratio_basis.to_string(),
     })
 }
 
@@ -330,21 +394,71 @@ pub fn evaluate_mesh_study_samples(
     let disp_report = assess_convergence(&samples, config.displacement_tol_percent)?;
     let stress_report = assess_convergence(&samples, config.stress_tol_percent)?;
 
-    let disp_pts: Vec<(usize, f64)> = levels
+    // Ratio basis (§10.4): when the last 3 levels all carry a measured
+    // characteristic size, r = h_medium / h_fine and a non-decreasing h
+    // sequence omits Richardson/GCI outright (no silent fallback to the
+    // count ratio, which would hide that the meshes did not refine as
+    // measured). Partial h coverage falls back to the count ratio with
+    // a warning; no h at all keeps the historical count-based path.
+    let last_three_h: Vec<Option<f64>> = levels
         .iter()
-        .map(|l| (l.element_count, l.max_displacement_m))
+        .rev()
+        .take(3)
+        .map(|l| l.characteristic_size_m)
         .collect();
-    let stress_pts: Vec<(usize, f64)> = levels
-        .iter()
-        .map(|l| (l.element_count, l.max_von_mises_pa))
-        .collect();
-    let richardson_displacement = compute_richardson(&disp_pts);
-    let richardson_stress = compute_richardson(&stress_pts);
+    let h_present = last_three_h.iter().filter(|h| h.is_some()).count();
+    let h_basis = levels.len() >= 3 && h_present == 3;
+    let h_invalid = h_basis && {
+        let hs: Vec<f64> = levels
+            .iter()
+            .rev()
+            .take(3)
+            .filter_map(|l| l.characteristic_size_m)
+            .collect();
+        // hs is fine..coarse; require finite, positive, strictly
+        // increasing towards coarse (i.e. h strictly decreasing
+        // coarse -> fine).
+        !hs.iter().all(|h| h.is_finite() && *h > 0.0) || !(hs[0] < hs[1] && hs[1] < hs[2])
+    };
+
+    let richardson_for = |pick: fn(&MeshStudyLevelResult) -> f64| {
+        if h_basis {
+            let pts: Vec<(f64, f64)> = levels
+                .iter()
+                .map(|l| (l.characteristic_size_m.unwrap_or(f64::NAN), pick(l)))
+                .collect();
+            compute_richardson_from_h(&pts)
+        } else {
+            let pts: Vec<(usize, f64)> =
+                levels.iter().map(|l| (l.element_count, pick(l))).collect();
+            compute_richardson(&pts)
+        }
+    };
+    let richardson_displacement = richardson_for(|l| l.max_displacement_m);
+    let richardson_stress = richardson_for(|l| l.max_von_mises_pa);
 
     let mut warnings = Vec::new();
-    if richardson_displacement.is_none() {
+    if h_invalid {
         warnings.push(
-            "Displacement sequence did not satisfy monotonic asymptotic assumptions; Richardson/GCI omitted."
+            "characteristic_size_m of the last 3 levels is not finite, positive, and strictly decreasing coarse-to-fine; Richardson/GCI omitted rather than falling back to the element-count ratio."
+                .into(),
+        );
+    } else if h_present > 0 && !h_basis {
+        warnings.push(
+            "characteristic_size_m is present on only some of the last 3 levels; Richardson/GCI uses the element-count ratio r = (N_fine / N_mid)^(1/3)."
+                .into(),
+        );
+    }
+    if richardson_displacement.is_none() {
+        if !h_invalid {
+            warnings.push(
+                "Displacement sequence did not satisfy monotonic asymptotic assumptions; Richardson/GCI omitted."
+                    .into(),
+            );
+        }
+    } else if h_basis {
+        warnings.push(
+            "Richardson/GCI for displacement uses measured ratio r = h_medium / h_fine from characteristic_size_m."
                 .into(),
         );
     } else {
@@ -354,10 +468,12 @@ pub fn evaluate_mesh_study_samples(
         );
     }
     if richardson_stress.is_none() {
-        warnings.push(
-            "Peak stress sequence did not satisfy monotonic asymptotic assumptions (possible singularity); Richardson/GCI omitted."
-                .into(),
-        );
+        if !h_invalid {
+            warnings.push(
+                "Peak stress sequence did not satisfy monotonic asymptotic assumptions (possible singularity); Richardson/GCI omitted."
+                    .into(),
+            );
+        }
     } else {
         warnings.push(
             "Peak stress Richardson/GCI assumes smooth stress without re-entrant corner singularities; verify locally before accepting."
@@ -469,6 +585,10 @@ pub fn run_mesh_study(
                 })
                 .fold(0.0_f64, |acc, v| acc + v * v)
                 .sqrt();
+            // §10.2/§10.4: quality and characteristic size measured on
+            // this level's actual mesh, retained in the report.
+            let quality = rep.mesh.mesh.quality_report();
+            let characteristic_size_m = quality.characteristic_size_m;
             level_results.push(MeshStudyLevelResult {
                 label,
                 mesh_size_m: h,
@@ -481,6 +601,8 @@ pub fn run_mesh_study(
                 run_id: Some(rep.run.receipt.run_id.clone()),
                 results_hash: Some(rep.run.receipt.results_hash.clone()),
                 results_path: Some(rep.results_path.to_string_lossy().replace('\\', "/")),
+                characteristic_size_m,
+                quality: Some(quality),
             });
         }
         Ok(level_results)
@@ -523,6 +645,8 @@ mod tests {
             run_id: None,
             results_hash: None,
             results_path: None,
+            characteristic_size_m: None,
+            quality: None,
         }
     }
 
@@ -821,5 +945,139 @@ mod tests {
         let err = a.save(&missing).unwrap_err();
         assert!(matches!(err, MeshStudyError::Io { .. }), "{err:?}");
         assert!(format!("{err}").contains("mesh_study.json"), "{err}");
+    }
+
+    fn lvl_h(
+        label: &str,
+        elems: usize,
+        u: f64,
+        s: f64,
+        characteristic_size_m: Option<f64>,
+    ) -> MeshStudyLevelResult {
+        MeshStudyLevelResult {
+            characteristic_size_m,
+            ..lvl(label, 0.004, elems, u, s)
+        }
+    }
+
+    #[test]
+    fn old_level_and_richardson_json_without_phase_f_fields_still_load() {
+        // Exactly the pre-Phase-F field set: no characteristic_size_m,
+        // no quality, no ratio_basis.
+        let level: MeshStudyLevelResult = serde_json::from_str(
+            r#"{"label":"coarse","mesh_size_m":0.008,"node_count":251,
+                "element_count":1000,"max_displacement_m":99.0,
+                "max_von_mises_pa":198.0,"force_residual_n":0.0,
+                "moment_residual_nm":0.0,"run_id":null,
+                "results_hash":null,"results_path":null}"#,
+        )
+        .unwrap();
+        assert!(level.characteristic_size_m.is_none());
+        assert!(level.quality.is_none());
+        // Re-serializing an old level does not invent the new fields.
+        let text = serde_json::to_string(&level).unwrap();
+        assert!(!text.contains("characteristic_size_m"), "{text}");
+        assert!(!text.contains("quality"), "{text}");
+
+        let estimate: RichardsonEstimate = serde_json::from_str(
+            r#"{"refinement_ratio":2.0,"observed_order":2.0,
+                "extrapolated_value":100.0,"gci_fine_percent":0.1,
+                "safety_factor":1.25}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            estimate.ratio_basis, "element_count",
+            "pre-Phase-F estimates were always count-based"
+        );
+    }
+
+    #[test]
+    fn h_based_richardson_uses_measured_ratio_not_element_count() {
+        // Values are exactly second-order in h (99, 99.75, 99.9375 at
+        // h = 8, 4, 2 mm extrapolate to 100 with p = 2 when r = 2).
+        // Element counts only double per level, so the count ratio
+        // 2^(1/3) would give p = 6 instead; asserting p = 2 and
+        // r = 2 proves the measured h ratio was used.
+        let cfg = MeshStudyConfig {
+            initial_size_m: 0.008,
+            refinement_factor: 2.0,
+            levels: 3,
+            min_size_m: 0.001,
+            max_size_m: 0.02,
+            ..Default::default()
+        };
+        let levels = vec![
+            lvl_h("coarse", 1_000, 99.0, 198.0, Some(0.008)),
+            lvl_h("medium", 2_000, 99.75, 199.5, Some(0.004)),
+            lvl_h("fine", 4_000, 99.9375, 199.875, Some(0.002)),
+        ];
+        let rep = evaluate_mesh_study_samples(&cfg, "g1", "b1", "Al 7075-T6", levels).unwrap();
+        let rd = rep.richardson_displacement.as_ref().unwrap();
+        assert_eq!(rd.ratio_basis, "characteristic_size");
+        assert!((rd.refinement_ratio - 2.0).abs() < 1e-12);
+        assert!((rd.observed_order - 2.0).abs() < 1e-6);
+        assert!((rd.extrapolated_value - 100.0).abs() < 1e-6);
+        assert_eq!(
+            rep.richardson_stress.as_ref().unwrap().ratio_basis,
+            "characteristic_size"
+        );
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("h_medium / h_fine")),
+            "{:?}",
+            rep.warnings
+        );
+
+        // Direct h-based entry point agrees, and refuses equal sizes.
+        let direct =
+            compute_richardson_from_h(&[(0.008, 99.0), (0.004, 99.75), (0.002, 99.9375)]).unwrap();
+        assert_eq!(direct.ratio_basis, "characteristic_size");
+        assert!((direct.observed_order - 2.0).abs() < 1e-6);
+        assert!(
+            compute_richardson_from_h(&[(0.004, 99.0), (0.004, 99.75), (0.002, 99.9375)]).is_none()
+        );
+    }
+
+    #[test]
+    fn non_decreasing_h_refuses_richardson_with_named_reason() {
+        // Same values/counts as the h-based test, but measured h grows
+        // coarse-to-fine: the meshes did not refine as measured, so
+        // Richardson/GCI must be omitted (not silently count-based,
+        // which would have produced an estimate from these counts).
+        let cfg = MeshStudyConfig {
+            initial_size_m: 0.008,
+            refinement_factor: 2.0,
+            levels: 3,
+            min_size_m: 0.001,
+            max_size_m: 0.02,
+            ..Default::default()
+        };
+        let levels = vec![
+            lvl_h("coarse", 1_000, 99.0, 198.0, Some(0.002)),
+            lvl_h("medium", 8_000, 99.75, 199.5, Some(0.004)),
+            lvl_h("fine", 64_000, 99.9375, 199.875, Some(0.008)),
+        ];
+        let rep = evaluate_mesh_study_samples(&cfg, "g1", "b1", "Al 7075-T6", levels).unwrap();
+        assert!(rep.richardson_displacement.is_none());
+        assert!(rep.richardson_stress.is_none());
+        assert!(
+            rep.warnings.iter().any(|w| {
+                w.contains("characteristic_size_m") && w.contains("strictly decreasing")
+            }),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn count_based_richardson_numbers_unchanged_without_h() {
+        // The recorded second-order sequence: r = (64000/8000)^(1/3) = 2,
+        // p = 2, extrapolated 100 — identical to the pre-Phase-F path,
+        // now labelled with its basis.
+        let estimate =
+            compute_richardson(&[(1_000, 99.0), (8_000, 99.75), (64_000, 99.9375)]).unwrap();
+        assert_eq!(estimate.ratio_basis, "element_count");
+        assert!((estimate.refinement_ratio - 2.0).abs() < 1e-12);
+        assert!((estimate.observed_order - 2.0).abs() < 1e-6);
+        assert!((estimate.extrapolated_value - 100.0).abs() < 1e-6);
     }
 }
