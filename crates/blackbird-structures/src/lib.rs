@@ -76,10 +76,10 @@ pub use postprocess::{
     AveragingPolicy, DeformationScale, DeformationView, ElementProbe, NodeProbe, PostprocessError,
     PostprocessView, StressDisplayBand,
 };
-pub use preflight::preflight_struct_scene;
+pub use preflight::{preflight_struct_scene, preflight_struct_scene_with_material};
 pub use recover::{
-    run_struct_scene, RecoverError, StructAnalysisKind, StructReceipt, StructResults,
-    StructRunOutput, StructScene,
+    run_struct_scene, run_struct_scene_with_material, RecoverError, StructAnalysisKind,
+    StructReceipt, StructResults, StructRunOutput, StructScene,
 };
 pub use step_mesh::{
     generate_volume_mesh_from_step, generate_volume_mesh_from_step_with_controls,

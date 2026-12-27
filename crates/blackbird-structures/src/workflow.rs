@@ -12,10 +12,13 @@
     - Consistent nodal forces integrate `TotalForce`, `UniformPressure`, and `Traction`
       over `Tri3`/`Quad4` boundary groups and verify both force and moment equilibrium.
     - Pre-solve checks (PLAN_12H §9.2/§9.5): the material record is resolved
-      and validated in `ValidateConfig` before exact recompute or meshing
-      (isotropic elasticity and strength required, since the solve and the
-      factor-of-safety assessment always run); a setup with no load
-      statement is refused there too. After face mapping, fixed nodes must span
+      and validated for the isotropic elastic and strength blocks this
+      workflow consumes in `ValidateConfig`, before exact recompute or
+      meshing, and that single record is threaded through preflight, the
+      solve and failure assessment under its canonical name (no reload by
+      name mid-run; an alias in the authored config stays authored, the
+      scene/record name what ran); a setup with no load statement is
+      refused there too. After face mapping, fixed nodes must span
       at least 3 non-collinear positions (otherwise a rigid rotation mode is
       unconstrained) and the integrated nodal loads must not cancel at every
       node (a pure couple passes) nor act entirely on fixed support nodes
@@ -56,7 +59,7 @@ use crate::failure::{
 use crate::material::{load_material, MaterialError, MaterialRecord};
 use crate::mesh::{MeshError, MeshResourceLimits};
 use crate::recover::{
-    run_struct_scene, RecoverError, StructAnalysisKind, StructRunOutput, StructScene,
+    run_struct_scene_with_material, RecoverError, StructAnalysisKind, StructRunOutput, StructScene,
 };
 use crate::step_mesh::{
     generate_volume_mesh_from_step_with_controls, integrate_surface_load,
@@ -1570,16 +1573,16 @@ pub fn run_structural_workflow_with_ledger(
         ));
     }
     // §9.2 fail-fast material: resolve and validate the material record
-    // now, before exact recompute + Gmsh meshing, and pass the record
-    // through to the solve/failure stages instead of reloading it there.
-    // Loading validates every block the record carries; the workflow
-    // additionally requires the isotropic elastic block (the solve) and
-    // the strength block (factor of safety is always assessed) up front,
-    // so a material missing either fails here by name, not after the
-    // expensive stages. No default material is substituted.
+    // now, before exact recompute + Gmsh meshing, and thread that single
+    // record through preflight/solve/failure/provenance instead of
+    // reloading it by name later (a mid-mesh file edit then affects the
+    // next run, never half of this one). The profile validator requires
+    // exactly what this workflow consumes — isotropic elastic (solve)
+    // and strength (factor of safety is always assessed) — so an
+    // orthotropic-only or strength-less material fails here by name,
+    // not after the expensive stages. No default is substituted.
     let material = match load_material(&material_name, materials_dir).and_then(|m| {
-        m.require_isotropic_elastic()?;
-        m.require_strength()?;
+        m.validate_for_linear_static_workflow()?;
         Ok(m)
     }) {
         Ok(m) => m,
@@ -1677,14 +1680,12 @@ pub fn run_structural_workflow_with_ledger(
         doc,
         part_id,
         engineering,
-        material_name,
         material,
         mesh_settings,
         structural,
         exact,
         volume,
         out_dir,
-        materials_dir,
     )
     .map_err(|err| {
         let stage = err.failing_stage();
@@ -1705,15 +1706,24 @@ fn run_structural_stages(
     doc: &mut CadDocument,
     part_id: &str,
     engineering: EngineeringModel,
-    material_name: String,
     material: MaterialRecord,
     mesh_settings: MeshSettings,
     structural: StructuralSetup,
     exact: ExactRecomputeReport,
     volume: StepVolumeMesh,
     out_dir: &Path,
-    materials_dir: Option<&Path>,
 ) -> Result<WorkflowReport, WorkflowError> {
+    // Defensive §9.2 re-check first, before any output directory or face
+    // mapping: a hand-built record must not bypass schema/name/source/
+    // density or the elastic+strength profile. The canonical name is
+    // taken from the record itself — there is no separate name argument
+    // left to disagree with it, and no material file is read after this
+    // point in the run.
+    material.validate_for_linear_static_workflow()?;
+    // Defensive §9.5 re-check: the public entry point already refused a
+    // load-free setup in ValidateConfig, but this seam must not solve one
+    // either if called with a hand-built setup.
+    check_load_config_present(&structural)?;
     std::fs::create_dir_all(out_dir).map_err(|source| WorkflowError::Io {
         path: out_dir.display().to_string(),
         source,
@@ -1722,15 +1732,6 @@ fn run_structural_stages(
         .topology
         .as_ref()
         .ok_or(WorkflowError::MissingConfig("kernel topology"))?;
-    // Defensive §9.5 re-check: the public entry point already refused a
-    // load-free setup in ValidateConfig, but this seam must not solve one
-    // either if called with a hand-built setup.
-    check_load_config_present(&structural)?;
-    // Same defensive §9.2 check for a hand-built material record: the
-    // solve needs isotropic elasticity and the failure assessment needs
-    // strength; refuse by name before face mapping rather than after.
-    material.require_isotropic_elastic()?;
-    material.require_strength()?;
 
     // PLAN_55 P2 interim: orphan groups (e.g. untagged catch-all "surface")
     // must fail closed, not silently drop boundary area/BCs.
@@ -1966,16 +1967,18 @@ fn run_structural_stages(
     // load/fixed overlap (shared face edge) passes on its free part.
     check_meaningful_loading(&point_loads, &volume.mesh.nodes, &fixed_nodes)?;
 
-    // 4. Linear static solve with the assigned material. The material record
-    // was resolved in ValidateConfig (§9.2) and is reused for the failure
-    // assessment below, so both see the same record.
+    // 4. Linear static solve with the assigned material. The single
+    // record resolved in ValidateConfig (§9.2) is threaded into the
+    // solve and reused for failure assessment and provenance below, so
+    // all three describe the same material. The scene names it by its
+    // canonical record name, not the authored alias.
     let scene_fixed_node_count = fixed_nodes.len();
     let scene = StructScene {
         schema_version: CURRENT_SCHEMA_VERSION.to_string(),
         case_name: format!("{}-{}", doc.name, part_id),
         seed: 0,
         analysis: StructAnalysisKind::LinearStatic,
-        material: material_name.clone(),
+        material: material.name.clone(),
         bar_area_m2: 1.0e-4,
         sections: Default::default(),
         mesh: volume.mesh.clone(),
@@ -1988,7 +1991,7 @@ fn run_structural_stages(
         gravity_mps2: None,
         centrifugal: None,
     };
-    let run = run_struct_scene(&scene, materials_dir)?;
+    let run = run_struct_scene_with_material(&scene, &material)?;
 
     // 5. Equilibrium validation (§9.6): reactions must balance applied
     // loads in both force and moment about the global origin. The report
@@ -2074,7 +2077,7 @@ fn run_structural_stages(
     let record = AnalysisRecord {
         run_id: run.receipt.run_id.clone(),
         solver: run.receipt.solver.clone(),
-        material: material_name.clone(),
+        material: material.name.clone(),
         mesh_size_m: mesh_settings.global_size_m,
         node_count: volume.mesh.nodes.len(),
         element_count: volume.mesh.elements.len(),
@@ -2399,13 +2402,11 @@ mod tests {
         let engineering = fixture_engineering(structural.clone());
         let mut doc = CadDocument::new("cube-workflow");
         let out_dir = fixture_out_dir("solve");
-        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
 
         let report = run_structural_stages(
             &mut doc,
             "part-0001",
             engineering,
-            "Al 7075-T6".into(),
             fixture_material(),
             MeshSettings {
                 global_size_m: 0.5,
@@ -2422,7 +2423,6 @@ mod tests {
             exact,
             volume,
             &out_dir,
-            Some(&materials),
         )
         .expect("fixture stages must solve");
 
@@ -2507,7 +2507,6 @@ mod tests {
     fn in_process_stages_refuse_malformed_or_unresolved_loads_by_name() {
         use blackbird_cad::document_kernel::FaceLoadSpec;
 
-        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
         let base_mesh = MeshSettings {
             global_size_m: 0.5,
             min_size_m: None,
@@ -2541,14 +2540,12 @@ mod tests {
             &mut doc,
             "part-0001",
             fixture_engineering(structural.clone()),
-            "Al 7075-T6".into(),
             fixture_material(),
             base_mesh.clone(),
             structural.clone(),
             exact,
             volume,
             &out_dir,
-            Some(&materials),
         )
         .unwrap_err();
         let msg = format!("{err}");
@@ -2568,14 +2565,12 @@ mod tests {
             &mut doc,
             "part-0001",
             fixture_engineering(structural.clone()),
-            "Al 7075-T6".into(),
             fixture_material(),
             base_mesh.clone(),
             structural.clone(),
             exact,
             volume,
             &out_dir,
-            Some(&materials),
         )
         .unwrap_err();
         let msg = format!("{err}");
@@ -2596,14 +2591,12 @@ mod tests {
             &mut doc,
             "part-0001",
             fixture_engineering(structural.clone()),
-            "Al 7075-T6".into(),
             fixture_material(),
             base_mesh,
             structural.clone(),
             exact,
             volume,
             &out_dir,
-            Some(&materials),
         )
         .unwrap_err();
         let msg = format!("{err}");
@@ -2615,7 +2608,6 @@ mod tests {
     fn in_process_stages_refuse_lost_ambiguous_and_edge_named_boundary_conditions() {
         use blackbird_cad::document_kernel::FaceLoadSpec;
 
-        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
         let base_mesh = MeshSettings {
             global_size_m: 0.5,
             min_size_m: None,
@@ -2654,14 +2646,12 @@ mod tests {
             &mut doc,
             "part-0001",
             fixture_engineering(load_setup.clone()),
-            "Al 7075-T6".into(),
             fixture_material(),
             base_mesh.clone(),
             load_setup.clone(),
             exact,
             volume,
             &out_dir,
-            Some(&materials),
         )
         .unwrap_err();
         let msg = format!("{err}");
@@ -2685,14 +2675,12 @@ mod tests {
             &mut doc,
             "part-0001",
             fixture_engineering(load_setup.clone()),
-            "Al 7075-T6".into(),
             fixture_material(),
             base_mesh.clone(),
             load_setup.clone(),
             exact,
             volume,
             &out_dir,
-            Some(&materials),
         )
         .unwrap_err();
         let msg = format!("{err}");
@@ -2719,14 +2707,12 @@ mod tests {
             &mut doc,
             "part-0001",
             fixture_engineering(structural.clone()),
-            "Al 7075-T6".into(),
             fixture_material(),
             base_mesh,
             structural,
             exact,
             volume,
             &out_dir,
-            Some(&materials),
         )
         .unwrap_err();
         let msg = format!("{err}");
@@ -2834,7 +2820,6 @@ mod tests {
 
     #[test]
     fn in_process_stages_report_every_stage_completed_in_order() {
-        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
         let mesh = MeshSettings {
             global_size_m: 0.5,
             min_size_m: None,
@@ -2860,14 +2845,12 @@ mod tests {
             &mut doc,
             "part-0001",
             fixture_engineering(setup.clone()),
-            "Al 7075-T6".into(),
             fixture_material(),
             mesh,
             setup,
             exact,
             volume,
             &out_dir,
-            Some(&materials),
         )
         .expect("fixture stages must solve");
         let labels: Vec<&str> = report.stages.iter().map(|r| r.stage.label()).collect();
@@ -3161,7 +3144,6 @@ mod tests {
 
     #[test]
     fn in_process_stages_refuse_no_load_cancelling_loads_and_single_node_fix() {
-        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
         let out_dir = fixture_out_dir("presolve");
         let mut doc = CadDocument::new("cube-presolve");
 
@@ -3178,14 +3160,12 @@ mod tests {
             &mut doc,
             "part-0001",
             fixture_engineering(structural.clone()),
-            "Al 7075-T6".into(),
             fixture_material(),
             fixture_mesh_settings(),
             structural,
             exact,
             volume,
             &out_dir,
-            Some(&materials),
         )
         .unwrap_err();
         let msg = format!("{err}");
@@ -3212,14 +3192,12 @@ mod tests {
             &mut doc,
             "part-0001",
             fixture_engineering(structural.clone()),
-            "Al 7075-T6".into(),
             fixture_material(),
             fixture_mesh_settings(),
             structural,
             exact,
             volume,
             &out_dir,
-            Some(&materials),
         )
         .unwrap_err();
         let msg = format!("{err}");
@@ -3244,14 +3222,12 @@ mod tests {
             &mut doc,
             "part-0001",
             fixture_engineering(structural.clone()),
-            "Al 7075-T6".into(),
             fixture_material(),
             fixture_mesh_settings(),
             structural,
             exact,
             volume,
             &out_dir,
-            Some(&materials),
         )
         .unwrap_err();
         let msg = format!("{err}");
@@ -3276,14 +3252,12 @@ mod tests {
             &mut doc,
             "part-0001",
             fixture_engineering(structural.clone()),
-            "Al 7075-T6".into(),
             fixture_material(),
             fixture_mesh_settings(),
             structural,
             exact,
             volume,
             &out_dir,
-            Some(&materials),
         )
         .unwrap_err();
         let msg = format!("{err}");
@@ -3610,12 +3584,10 @@ mod tests {
         let engineering = fixture_engineering(structural.clone());
         let mut doc = CadDocument::new("cube-provenance");
         let out_dir = fixture_out_dir("provenance");
-        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
         let report = run_structural_stages(
             &mut doc,
             "part-0001",
             engineering,
-            "Al 7075-T6".into(),
             fixture_material(),
             MeshSettings {
                 global_size_m: 0.5,
@@ -3632,7 +3604,6 @@ mod tests {
             exact,
             volume,
             &out_dir,
-            Some(&materials),
         )
         .expect("fixture stages must solve");
 
@@ -3738,5 +3709,112 @@ mod tests {
         })
         .expect_err("provenance without equilibrium duplicate must be refused");
         assert!(matches!(err, WorkflowError::InvalidResults { .. }));
+    }
+    #[test]
+    fn seam_solves_from_supplied_record_and_records_canonical_name() {
+        let structural = StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: Some("LoadFace_01".into()),
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 120.0,
+            face_loads: Vec::new(),
+        };
+        let mesh = MeshSettings {
+            global_size_m: 0.5,
+            min_size_m: None,
+            max_size_m: None,
+            element_family: "tet4".into(),
+            growth_rate: None,
+            curvature_refinement: false,
+            local_refinements: Vec::new(),
+            max_elements: None,
+            max_nodes: None,
+        };
+        // Authored config carries the alias; the record is canonical.
+        let mut engineering = fixture_engineering(structural.clone());
+        engineering.material = Some("al_7075_t6".into());
+
+        let (volume, exact) = synthetic_cube_fixture();
+        let mut doc = CadDocument::new("cube-single-record");
+        let out_dir = fixture_out_dir("single-record");
+        let baseline = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            engineering.clone(),
+            fixture_material(),
+            mesh.clone(),
+            structural.clone(),
+            exact,
+            volume,
+            &out_dir,
+        )
+        .expect("baseline seam solve");
+        // Scene, record and provenance all name the canonical material;
+        // the authored alias is not rewritten.
+        let saved = WorkflowResults::load(&out_dir.join("results.json")).unwrap();
+        assert_eq!(saved.scene.material, "Al 7075-T6");
+        assert_eq!(baseline.provenance.material.name, "Al 7075-T6");
+        let record = doc
+            .engineering
+            .as_ref()
+            .and_then(|e| e.last_analysis.as_ref())
+            .expect("analysis record persisted");
+        assert_eq!(record.material, "Al 7075-T6");
+        assert_eq!(
+            doc.engineering.as_ref().unwrap().material.as_deref(),
+            Some("al_7075_t6")
+        );
+
+        // The supplied record is the solved record: stiffening it in
+        // memory (materials file untouched) shrinks displacement ~x10,
+        // proving no reload by name happens inside the seam.
+        let mut stiff = fixture_material();
+        stiff.elastic.as_mut().unwrap().e_pa *= 10.0;
+        stiff.strength.as_mut().unwrap().yield_pa *= 10.0;
+        stiff.strength.as_mut().unwrap().ultimate_pa *= 10.0;
+        let (volume, exact) = synthetic_cube_fixture();
+        let mut doc = CadDocument::new("cube-single-record-stiff");
+        let out_dir = fixture_out_dir("single-record-stiff");
+        let stiff_out = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            engineering.clone(),
+            stiff,
+            mesh.clone(),
+            structural.clone(),
+            exact,
+            volume,
+            &out_dir,
+        )
+        .expect("stiff seam solve");
+        let ratio =
+            baseline.run.results.max_displacement_m / stiff_out.run.results.max_displacement_m;
+        assert!((ratio - 10.0).abs() < 0.01, "ratio {ratio}");
+
+        // A hand-built unvalidated record is refused before any work:
+        // no output directory is created.
+        let mut bad = fixture_material();
+        bad.strength = None;
+        let (volume, exact) = synthetic_cube_fixture();
+        let mut doc = CadDocument::new("cube-single-record-bad");
+        let out_dir = std::env::temp_dir().join(format!(
+            "blackbird_workflow_fixture_single-record-bad_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let err = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            engineering,
+            bad,
+            mesh,
+            structural,
+            exact,
+            volume,
+            &out_dir,
+        )
+        .unwrap_err();
+        assert!(matches!(err, WorkflowError::Material(_)), "{err}");
+        assert!(!out_dir.exists(), "refused seam must not create output");
     }
 }

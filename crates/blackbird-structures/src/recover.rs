@@ -21,9 +21,9 @@ use crate::element::{
     bar2_recover_axial, beam2_recover_max_stress, hex8_recover_center_stress, stress_invariants,
     tet4_recover_stress, tri3_shell_recover_stress, ElementError,
 };
-use crate::material::{load_material, MaterialError};
+use crate::material::{load_material, MaterialError, MaterialRecord};
 use crate::mesh::{ElementKind, MeshError, StructMesh};
-use crate::preflight::preflight_struct_scene;
+use crate::preflight::{preflight_struct_scene, preflight_struct_scene_with_material};
 use crate::solve::{solve_linear_system, SolveError};
 
 #[derive(Debug, Error)]
@@ -291,7 +291,54 @@ pub fn run_struct_scene(
     scene: &StructScene,
     materials_dir: Option<&Path>,
 ) -> Result<StructRunOutput, RecoverError> {
-    let report = preflight_struct_scene(scene, materials_dir);
+    // Load once. Preflight and the solve see this one record; previously
+    // preflight loaded it, then the solve reloaded by name, so a file
+    // edited between the two split the checked record from the solved
+    // one. Error shape is preserved: an unknown/invalid material
+    // surfaces as the preflight blocker (`missing_material` /
+    // `invalid_material`), exactly as `struct validate` reports it.
+    let mat = match load_material(&scene.material, materials_dir) {
+        Ok(mat) => mat,
+        Err(_) => {
+            let report = preflight_struct_scene(scene, materials_dir);
+            if let Some(first) = report.blockers.first() {
+                return Err(RecoverError::Preflight {
+                    code: first.code.clone(),
+                    message: first.message.clone(),
+                });
+            }
+            // Unreachable: a load failure always produces a blocker.
+            return Err(RecoverError::Preflight {
+                code: "missing_material".to_string(),
+                message: format!(
+                    "material '{}' could not be loaded; choose a valid material from materials/",
+                    scene.material
+                ),
+            });
+        }
+    };
+    // Canonicalise an alias request to the record that actually runs,
+    // so the scene hash/receipt name the solved material. Exact-name
+    // requests are bit-identical to before.
+    if scene.material == mat.name {
+        run_struct_scene_with_material(scene, &mat)
+    } else {
+        let mut canonical = scene.clone();
+        canonical.material = mat.name.clone();
+        run_struct_scene_with_material(&canonical, &mat)
+    }
+}
+
+/// Solve from a caller-supplied record: the single-record path. No
+/// material file is read, so the record preflight checks is the record
+/// assembled, recovered and FoS'd. `scene.material` must be the
+/// record's canonical name exactly (`material_name_mismatch`
+/// otherwise); resolve aliases at the boundary via `load_material`.
+pub fn run_struct_scene_with_material(
+    scene: &StructScene,
+    mat: &MaterialRecord,
+) -> Result<StructRunOutput, RecoverError> {
+    let report = preflight_struct_scene_with_material(scene, mat);
     if let Some(first) = report.blockers.first() {
         return Err(RecoverError::Preflight {
             code: first.code.clone(),
@@ -299,14 +346,13 @@ pub fn run_struct_scene(
         });
     }
 
-    let mat = load_material(&scene.material, materials_dir)?;
     let el = mat.require_isotropic_elastic()?;
     let sec = scene.effective_sections();
     let dof_per_node = mesh_dof_per_node(&scene.mesh);
 
     let sys = assemble_static_system(
         &scene.mesh,
-        &mat,
+        mat,
         &sec,
         &scene.dirichlet_bcs,
         &scene.constraint_presets,
@@ -845,5 +891,44 @@ mod tests {
         assert_ne!(base.receipt.material_hash, other.receipt.material_hash);
         assert_ne!(base.receipt.input_hash, other.receipt.input_hash);
         assert_ne!(base.receipt.run_id, other.receipt.run_id);
+    }
+
+    #[test]
+    fn run_with_material_refuses_mismatch_and_solves_from_supplied_record() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let raw = std::fs::read_to_string(root.join("cases/structures_cantilever/scene.json"))
+            .expect("checked-in cantilever case");
+        let materials = root.join("materials");
+        let scene = StructScene::from_json_str(&raw).unwrap();
+        let mat = load_material(&scene.material, Some(&materials)).unwrap();
+
+        // Alias at the internal seam is refused: canonical-exact only.
+        let mut alias = scene.clone();
+        alias.material = "steel_4340".into();
+        let err = run_struct_scene_with_material(&alias, &mat).unwrap_err();
+        match err {
+            RecoverError::Preflight { code, message } => {
+                assert_eq!(code, "material_name_mismatch", "{message}");
+                assert!(message.contains(&mat.name), "{message}");
+            }
+            other => panic!("expected mismatch refusal, got {other:?}"),
+        }
+
+        // Supplied record is the record solved: stiffening it x10 in
+        // memory (file untouched) shrinks displacement ~x10.
+        let base = run_struct_scene_with_material(&scene, &mat).unwrap();
+        let mut stiff = mat.clone();
+        stiff.elastic.as_mut().unwrap().e_pa *= 10.0;
+        let stiff_out = run_struct_scene_with_material(&scene, &stiff).unwrap();
+        let ratio = base.results.max_displacement_m / stiff_out.results.max_displacement_m;
+        assert!((ratio - 10.0).abs() < 0.01, "ratio {ratio}");
+
+        // Unknown material via the public path keeps the preflight shape.
+        let mut unknown = scene.clone();
+        unknown.material = "unobtanium".into();
+        match run_struct_scene(&unknown, Some(&materials)).unwrap_err() {
+            RecoverError::Preflight { code, .. } => assert_eq!(code, "missing_material"),
+            other => panic!("expected preflight refusal, got {other:?}"),
+        }
     }
 }

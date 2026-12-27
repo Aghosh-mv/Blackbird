@@ -20,7 +20,7 @@ use blackbird_core::{PreflightIssue, PreflightReport};
 use crate::assemble::{
     element_by_id, expand_constraint_presets, mesh_dof_per_node, ConstraintPreset,
 };
-use crate::material::load_material;
+use crate::material::{load_material, MaterialError, MaterialRecord};
 use crate::mesh::ElementKind;
 use crate::recover::StructScene;
 
@@ -115,10 +115,101 @@ fn rigid_mode_matrix(nodes: &[[f64; 3]], dof_per_node: usize) -> Vec<[f64; 6]> {
     a
 }
 
+/// Material blockers for one already-resolved record. Missing and
+/// invalid are different codes with different fixes: an absent elastic
+/// block is `missing_material_property`, a present-but-invalid one is
+/// `invalid_material_property` (previously both were coded missing, and
+/// the strength branch was unreachable because load validated every
+/// block globally — slice 48 §3.3).
+fn material_blockers(mat: &MaterialRecord) -> Vec<PreflightIssue> {
+    let mut blockers = Vec::new();
+    if let Err(err) = mat.require_isotropic_elastic() {
+        let (code, remedy) = match err {
+            MaterialError::MissingProperty { .. } => (
+                "missing_material_property",
+                "provide an isotropic elastic material",
+            ),
+            _ => (
+                "invalid_material_property",
+                "the linear-static solve needs a valid isotropic elastic block \
+                 (elastic.e_pa, elastic.nu)",
+            ),
+        };
+        blockers.push(PreflightIssue {
+            code: code.to_string(),
+            message: format!("{err}; {remedy}"),
+        });
+    }
+    // Results always carry a yield factor of safety when a strength
+    // block is present, so a present-but-invalid block is a blocker
+    // here, not a negative FoS after the solve. Absent strength stays
+    // absent (FoS reported as None).
+    if mat.strength.is_some() {
+        if let Err(err) = mat.require_strength() {
+            blockers.push(PreflightIssue {
+                code: "invalid_material_property".to_string(),
+                message: format!(
+                    "{err}; strength is present but invalid, so no safety factor \
+                     can be reported from it — fix the strength block or remove it"
+                ),
+            });
+        }
+    }
+    blockers
+}
+
 pub fn preflight_struct_scene(
     scene: &StructScene,
     materials_dir: Option<&Path>,
 ) -> PreflightReport {
+    // Alias-tolerant boundary: `scene.material` may be a file stem or
+    // normalised alias; the record it resolves to is what is checked.
+    let material_blockers = match load_material(&scene.material, materials_dir) {
+        Ok(mat) => material_blockers(&mat),
+        // Unknown name and unreadable/invalid file are different
+        // problems with different fixes; do not code both missing.
+        Err(err @ MaterialError::NotFound { .. }) => vec![PreflightIssue {
+            code: "missing_material".to_string(),
+            message: format!("{err}; choose a valid material from materials/"),
+        }],
+        Err(err) => vec![PreflightIssue {
+            code: "invalid_material".to_string(),
+            message: format!(
+                "{err}; fix the material record for '{}' in materials/",
+                scene.material
+            ),
+        }],
+    };
+    preflight_inner(scene, material_blockers)
+}
+
+/// Preflight against a caller-supplied record: the single-record path.
+/// No material file is read. The scene must name the record by its
+/// canonical name exactly — an alias here would let provenance describe
+/// a different record than the solve, so it is refused by name; resolve
+/// aliases at the boundary (`load_material`) and construct the scene
+/// with `record.name`.
+pub fn preflight_struct_scene_with_material(
+    scene: &StructScene,
+    mat: &MaterialRecord,
+) -> PreflightReport {
+    let mut blockers = Vec::new();
+    if scene.material != mat.name {
+        blockers.push(PreflightIssue {
+            code: "material_name_mismatch".to_string(),
+            message: format!(
+                "scene material '{}' does not match supplied material record '{}'; \
+                 pass the record resolved for the scene material under its canonical \
+                 name, or reload by the scene material name",
+                scene.material, mat.name
+            ),
+        });
+    }
+    blockers.extend(material_blockers(mat));
+    preflight_inner(scene, blockers)
+}
+
+fn preflight_inner(scene: &StructScene, material_blockers: Vec<PreflightIssue>) -> PreflightReport {
     let mut blockers = Vec::new();
     let warnings = Vec::new();
 
@@ -133,34 +224,7 @@ pub fn preflight_struct_scene(
         });
     }
 
-    match load_material(&scene.material, materials_dir) {
-        Ok(mat) => {
-            if let Err(err) = mat.require_isotropic_elastic() {
-                blockers.push(PreflightIssue {
-                    code: "missing_material_property".to_string(),
-                    message: format!("{err}; provide an isotropic elastic material"),
-                });
-            }
-            // §9.2: results always carry a yield factor of safety when a
-            // strength block is present, so a present-but-invalid block is
-            // a blocker here, not a negative FoS after the solve. Absent
-            // strength stays absent (FoS reported as None).
-            if mat.strength.is_some() {
-                if let Err(err) = mat.require_strength() {
-                    blockers.push(PreflightIssue {
-                        code: "invalid_material_property".to_string(),
-                        message: format!("{err}; fix the material strength block"),
-                    });
-                }
-            }
-        }
-        Err(err) => {
-            blockers.push(PreflightIssue {
-                code: "missing_material".to_string(),
-                message: format!("{err}; choose a valid material from materials/"),
-            });
-        }
-    }
+    blockers.extend(material_blockers);
 
     let dof_per_node = mesh_dof_per_node(&scene.mesh);
 
@@ -1580,5 +1644,98 @@ mod tests {
             "axial beam load on constrained ux passed: {:?}",
             codes(&report)
         );
+    }
+
+    #[test]
+    fn material_codes_distinguish_missing_invalid_and_mismatch() {
+        let (nodes, elements) = beam_mesh(4);
+        let scene = scene_with(
+            nodes,
+            elements,
+            (0..6)
+                .map(|dof| DirichletBc {
+                    node: 0,
+                    dof,
+                    value: 0.0,
+                })
+                .collect(),
+            Vec::new(),
+            beam_sections(),
+        );
+        let steel = load_material("Steel 4340", Some(&materials_dir())).unwrap();
+
+        // Supplied record for a different scene material: mismatch, by name.
+        let mut other = scene.clone();
+        other.material = "Al 7075-T6".into();
+        let report = preflight_struct_scene_with_material(&other, &steel);
+        assert!(
+            codes(&report).contains(&"material_name_mismatch"),
+            "{:?}",
+            codes(&report)
+        );
+
+        // Present-but-invalid elastic is invalid, not missing.
+        let mut bad = steel.clone();
+        bad.elastic.as_mut().unwrap().e_pa = 0.0;
+        let report = preflight_struct_scene_with_material(&scene, &bad);
+        assert!(
+            codes(&report).contains(&"invalid_material_property"),
+            "{:?}",
+            codes(&report)
+        );
+        assert!(!codes(&report).contains(&"missing_material_property"));
+
+        // Absent elastic is missing.
+        let mut absent = steel.clone();
+        absent.elastic = None;
+        let report = preflight_struct_scene_with_material(&scene, &absent);
+        assert!(
+            codes(&report).contains(&"missing_material_property"),
+            "{:?}",
+            codes(&report)
+        );
+
+        // Present-but-invalid strength surfaces (reachable now that load
+        // no longer validates every block globally).
+        let mut bad_strength = steel.clone();
+        bad_strength.strength.as_mut().unwrap().yield_pa = -1.0;
+        let report = preflight_struct_scene_with_material(&scene, &bad_strength);
+        assert!(
+            codes(&report).contains(&"invalid_material_property"),
+            "{:?}",
+            codes(&report)
+        );
+
+        // Unknown material stays missing_material; an unreadable/invalid
+        // material file is invalid_material, not "unknown".
+        let mut unknown = scene.clone();
+        unknown.material = "unobtanium".into();
+        let report = preflight_struct_scene(&unknown, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"missing_material"),
+            "{:?}",
+            codes(&report)
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "blackbird-material-record-preflight-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("broken.json"),
+            r#"{"schema_version":"0.1.0","name":"Broken","category":"metal","source":"test","rho_kg_m3":0.0}"#,
+        )
+        .unwrap();
+        let mut broken = scene.clone();
+        broken.material = "broken".into();
+        let report = preflight_struct_scene(&broken, Some(&dir));
+        assert!(
+            codes(&report).contains(&"invalid_material"),
+            "{:?}",
+            codes(&report)
+        );
+        assert!(!codes(&report).contains(&"missing_material"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -221,15 +221,17 @@ impl MaterialRecord {
                 reason: format!("must be finite and positive, got {}", rec.rho_kg_m3),
             });
         }
-        // §9.2: every property block the record *carries* is validated at
-        // load, not only when a solver later asks for it. A record with
-        // E <= 0, nu outside (-1, 0.5), or a non-positive yield used to load
-        // cleanly and surface only as a singular solve, a negative factor of
-        // safety, or invalid provenance. Absent blocks stay absent (a CFRP
-        // record legitimately has no isotropic elastic block); requiring a
-        // specific block remains the caller's `require_*` decision, and no
-        // default is substituted for a missing one.
-        rec.validate_present_properties()?;
+        // Loading validates only what every consumer relies on: schema
+        // version, density (mass/body-force), and appearance (display).
+        // Property blocks are validated by the analysis that consumes
+        // them (`require_*` / profile validators), not globally at load:
+        // an invalid S-N curve must not poison `list_materials` or a
+        // linear-static run that never reads it, and an invalid
+        // orthotropic block beside a valid isotropic one must not refuse
+        // the isotropic analyses (slice 46 E1H-3; the global regime was
+        // slice 48 §3.3's accept-or-revert item). Absent blocks stay
+        // absent (a CFRP record legitimately has no isotropic elastic
+        // block); no default is substituted for a missing one.
         if let Some(appearance) = rec.appearance {
             for channel in appearance.base_color_rgb {
                 if !channel.is_finite() || !(0.0..=1.0).contains(&channel) {
@@ -280,12 +282,13 @@ impl MaterialRecord {
         Self::from_json_str(&raw, &path.display().to_string())
     }
 
-    /// Validates every property block present on the record (§9.2), plus
-    /// the reference temperature when stated. Absent blocks are not an
-    /// error here: which blocks a given analysis needs is decided by the
+    /// Validates every property block present on the record, plus the
+    /// reference temperature when stated. Absent blocks are not an error
+    /// here: which blocks a given analysis needs is decided by the
     /// `require_*` call at that analysis, never by substituting defaults.
-    /// Called by [`Self::from_json_str`], so a record that loads is a
-    /// record whose stated numbers are all physically usable.
+    /// Explicit opt-in (catalogue audit / tests): deliberately *not*
+    /// called by [`Self::from_json_str`], so one invalid unused block
+    /// cannot refuse unrelated analyses or listing.
     pub fn validate_present_properties(&self) -> Result<(), MaterialError> {
         if !self.rho_kg_m3.is_finite() || self.rho_kg_m3 <= 0.0 {
             return Err(MaterialError::InvalidProperty {
@@ -408,6 +411,65 @@ impl MaterialRecord {
             }
         }
         Ok(st)
+    }
+
+    /// Everything the linear-static CAD workflow consumes: isotropic
+    /// elastic (solve), isotropic strength (always-run failure
+    /// assessment), and name/source (recorded as the run's material and
+    /// cited as allowables provenance). Checked in `ValidateConfig`
+    /// before recompute/meshing and again at the stages seam, so a
+    /// hand-built record cannot bypass schema/name/source/density.
+    /// Orthotropic/thermal/S-N/appearance blocks are neither required
+    /// nor refused here: this workflow does not consume them.
+    pub fn validate_for_linear_static_workflow(&self) -> Result<(), MaterialError> {
+        if self.schema_version != MATERIAL_SCHEMA_VERSION {
+            return Err(MaterialError::UnsupportedSchemaVersion(
+                self.schema_version.clone(),
+            ));
+        }
+        if self.name.trim().is_empty() {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "name",
+                reason: "must be non-empty; it is recorded as the run's material".into(),
+            });
+        }
+        if self.source.trim().is_empty() {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "source",
+                reason: "must be non-empty; it is cited as allowables provenance".into(),
+            });
+        }
+        if !self.rho_kg_m3.is_finite() || self.rho_kg_m3 <= 0.0 {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "rho_kg_m3",
+                reason: format!(
+                    "density must be finite and positive, got {} kg/m3",
+                    self.rho_kg_m3
+                ),
+            });
+        }
+        if self.elastic.is_none() && self.orthotropic_elastic.is_some() {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "elastic",
+                reason: "the linear-static workflow needs an isotropic elastic block                          {e_pa, nu}; this record only provides orthotropic_elastic,                          which this workflow does not consume — choose an isotropic                          material, or run the laminate/composite analysis for this record"
+                    .into(),
+            });
+        }
+        self.require_isotropic_elastic()?;
+        if self.strength.is_none() && self.orthotropic_strength.is_some() {
+            return Err(MaterialError::InvalidProperty {
+                name: self.name.clone(),
+                property: "strength",
+                reason: "the linear-static workflow always runs failure assessment and                          needs an isotropic strength block {yield_pa, ultimate_pa};                          this record only provides orthotropic_strength, which this                          workflow does not consume"
+                    .into(),
+            });
+        }
+        self.require_strength()?;
+        Ok(())
     }
 
     pub fn require_thermal(&self) -> Result<ThermalProperties, MaterialError> {
@@ -899,19 +961,22 @@ mod tests {
 
     /// Every property block that a solver consumes is checked where it is
     /// handed out. A zero modulus, zero strength or zero conductivity is not
-    /// small: the consumers divide by these numbers.
+    /// small: the consumers divide by these numbers. Loading itself checks
+    /// only schema/density/appearance: an invalid block an analysis does
+    /// not consume must not poison listing or unrelated analyses
+    /// (slice 46 E1H-3 / slice 48 §3.3), so these records load and are
+    /// refused by `validate_present_properties` / the `require_*` gate of
+    /// the analysis that consumes the block, naming the property.
     #[test]
     fn rejects_non_physical_property_blocks() {
-        // §9.2: an invalid block is refused at load (from_json_str), naming
-        // the property, instead of loading cleanly and failing later inside
-        // a solver. `inline` panics on a refused record, so these go through
-        // the raw parser directly.
         let refused_at_load = |extra: &str| -> String {
             let raw = format!(
                 r#"{{"schema_version":"0.1.0","name":"X","category":"metal","source":"test","rho_kg_m3":1000.0,{extra}}}"#
             );
-            MaterialRecord::from_json_str(&raw, "inline")
-                .expect_err("invalid property block must be refused at load")
+            let rec = MaterialRecord::from_json_str(&raw, "inline")
+                .expect("invalid unused block must not refuse the load itself");
+            rec.validate_present_properties()
+                .expect_err("invalid property block must be refused when validated")
                 .to_string()
         };
         let msg = refused_at_load(
@@ -948,18 +1013,21 @@ mod tests {
 
     /// §9.2 isotropic validation: E finite and positive, nu in (-1, 0.5)
     /// exclusive (both boundaries singular), density finite and positive,
-    /// yield/ultimate consistent, elongation a positive fraction. Each
-    /// invalid case is refused by name at load; the valid case (including
-    /// an auxetic nu) loads unchanged, and a record with no elastic block
-    /// still loads — absence is not silently defaulted, `require_*` refuses.
+    /// yield/ultimate consistent, elongation a positive fraction. Density
+    /// is refused at load; each other invalid case loads but is refused by
+    /// name when validated/consumed; the valid case (including an auxetic
+    /// nu) loads unchanged, and a record with no elastic block still loads
+    /// — absence is not silently defaulted, `require_*` refuses.
     #[test]
     fn isotropic_material_validation_names_each_invalid_field() {
         let refused = |extra: &str| -> String {
             let raw = format!(
                 r#"{{"schema_version":"0.1.0","name":"X","category":"metal","source":"test","rho_kg_m3":1000.0,{extra}}}"#
             );
-            MaterialRecord::from_json_str(&raw, "inline")
-                .expect_err("invalid material must be refused at load")
+            let rec = MaterialRecord::from_json_str(&raw, "inline")
+                .expect("record loads; consumption gates refuse invalid blocks");
+            rec.validate_present_properties()
+                .expect_err("invalid material must be refused when validated")
                 .to_string()
         };
         for (extra, needle) in [
@@ -1050,6 +1118,54 @@ mod tests {
         rec.elastic.as_mut().unwrap().nu = 0.3;
         rec.rho_kg_m3 = f64::NAN;
         assert!(rec.validate_present_properties().is_err());
+    }
+
+    #[test]
+    fn workflow_profile_refuses_orthotropic_only_and_strength_less() {
+        let dir = workspace_materials_dir();
+        for alias in ["CFRP Unidirectional", "cfrp_ud"] {
+            let cfrp = load_material(alias, Some(&dir)).unwrap();
+            let err = cfrp.validate_for_linear_static_workflow().unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("orthotropic_elastic"), "{alias}: {msg}");
+            assert!(msg.contains("does not consume"), "{alias}: {msg}");
+            // Profile refusal is not a catalogue refusal.
+            cfrp.require_orthotropic_elastic().unwrap();
+        }
+        let elastic_only = inline(r#""elastic":{"e_pa":2e11,"nu":0.3}"#);
+        assert!(matches!(
+            elastic_only
+                .validate_for_linear_static_workflow()
+                .unwrap_err(),
+            MaterialError::MissingProperty {
+                property: "strength",
+                ..
+            }
+        ));
+        // An invalid block the workflow does not consume (bad S-N curve)
+        // neither refuses the load nor the workflow profile; fatigue's own
+        // gate still refuses it by name.
+        let bad_sn = inline(
+            r#""elastic":{"e_pa":2e11,"nu":0.3},"strength":{"yield_pa":1e8,"ultimate_pa":2e8},"sn_curve":[{"cycles":1e5,"stress_amplitude_pa":1.0e8},{"cycles":1e4,"stress_amplitude_pa":1.5e8}]"#,
+        );
+        bad_sn.validate_for_linear_static_workflow().unwrap();
+        assert!(bad_sn.require_sn_curve().is_err());
+        // Hand-built records cannot bypass schema/name/source/rho.
+        let mut rec = inline(
+            r#""elastic":{"e_pa":2e11,"nu":0.3},"strength":{"yield_pa":1e8,"ultimate_pa":2e8}"#,
+        );
+        rec.schema_version = "9.9.0".into();
+        assert!(matches!(
+            rec.validate_for_linear_static_workflow().unwrap_err(),
+            MaterialError::UnsupportedSchemaVersion(_)
+        ));
+        rec.schema_version = MATERIAL_SCHEMA_VERSION.into();
+        rec.name = "  ".into();
+        assert!(rec
+            .validate_for_linear_static_workflow()
+            .unwrap_err()
+            .to_string()
+            .contains("name"));
     }
 
     /// The shipped database must pass the same checks it is served through.
