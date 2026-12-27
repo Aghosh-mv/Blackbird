@@ -67,6 +67,15 @@ the MSVC environment and clears `CC`, `CXX`,
 .\scripts\cargo-msvc.ps1 run --release -p blackbird-ui --bin blackbird-ui   # optional GUI
 ```
 
+**Windows Build-Storage Rule (Dell host):** All Cargo compilation work,
+incremental caches, and output binaries must be stored on **`E:\bb-target`**
+(never `F:\Blackbird\target`, to keep `F:` free). `scripts\cargo-msvc.ps1`
+automatically sets `$env:CARGO_TARGET_DIR = 'E:\bb-target'` when `E:\` exists
+and the variable is unset. Pass `--package <crate>` (not `-p`) to
+`cargo-msvc.ps1` so PowerShell does not bind `-p` as `-PipelineVariable`.
+Periodically prune `E:\bb-target\debug\incremental` and stale binaries in
+`E:\bb-target\debug\deps` to keep `E:` healthy.
+
 ### Linux
 
 ```bash
