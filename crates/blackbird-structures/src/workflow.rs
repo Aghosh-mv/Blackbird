@@ -48,7 +48,7 @@ use blackbird_cad::document_kernel::{
 };
 use blackbird_cad::kernel::{GeometryKernel, KernelTopology};
 use blackbird_core::cancel::CancelToken;
-use blackbird_core::scene::CURRENT_SCHEMA_VERSION;
+use blackbird_core::scene::{sha256_hex, CURRENT_SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -59,7 +59,8 @@ use crate::failure::{
 use crate::material::{load_material, MaterialError, MaterialRecord};
 use crate::mesh::{MeshError, MeshResourceLimits};
 use crate::recover::{
-    run_struct_scene_with_material, RecoverError, StructAnalysisKind, StructRunOutput, StructScene,
+    run_struct_scene_with_material, validate_struct_results, RecoverError, StructAnalysisKind,
+    StructRunOutput, StructScene,
 };
 use crate::step_mesh::{
     generate_volume_mesh_from_step_with_controls, integrate_surface_load,
@@ -691,6 +692,226 @@ impl WorkflowResults {
             path: path.display().to_string(),
             reason,
         };
+        // Bind the file to its embedded scene/run unconditionally —
+        // including pre-E2 files with no equilibrium/provenance block.
+        // The writer only persists finite, equilibrated results whose
+        // displacement/stress/failure rows are exactly the embedded
+        // mesh's, in mesh order, with headline maxima, load-path and
+        // receipt fields copied from those rows. A grafted or truncated
+        // file breaks one of those identities and refuses by name
+        // instead of displaying under a passing block. Exact equality
+        // throughout (serde_json round-trips f64 exactly).
+        let results = &self.run.results;
+        validate_struct_results(results).map_err(|e| {
+            invalid(format!(
+                "stored results fail finite/equilibrium validation: {e}"
+            ))
+        })?;
+        if self.scene.schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(invalid(format!(
+                "embedded scene schema_version '{}' is not supported ('{CURRENT_SCHEMA_VERSION}')",
+                self.scene.schema_version
+            )));
+        }
+        if results.nodal_displacements_m.len() != self.scene.mesh.nodes.len() {
+            return Err(invalid(format!(
+                "nodal_displacements_m has {} rows for {} embedded mesh nodes; \
+                 the results do not belong to the embedded scene",
+                results.nodal_displacements_m.len(),
+                self.scene.mesh.nodes.len()
+            )));
+        }
+        let mesh_element_ids: Vec<usize> = self.scene.mesh.elements.iter().map(|e| e.id).collect();
+        let stress_element_ids: Vec<usize> = results
+            .element_stresses
+            .iter()
+            .map(|e| e.element_id)
+            .collect();
+        if stress_element_ids != mesh_element_ids {
+            return Err(invalid(
+                "element_stresses element ids do not match the embedded mesh \
+                 elements in order; the results do not belong to the embedded scene"
+                    .to_string(),
+            ));
+        }
+        let failure_element_ids: Vec<usize> =
+            self.failure.elements.iter().map(|e| e.element_id).collect();
+        if failure_element_ids != mesh_element_ids {
+            return Err(invalid(
+                "failure element ids do not match the embedded mesh elements \
+                 in order; the failure report does not belong to the embedded scene"
+                    .to_string(),
+            ));
+        }
+        for element in &self.failure.elements {
+            if element.criterion != self.failure.criterion
+                || !element.utilisation.is_finite()
+                || element.utilisation < 0.0
+                || !element.governing_stress_pa.is_finite()
+                || element
+                    .safety_factor
+                    .is_some_and(|sf| !sf.is_finite() || sf < 0.0)
+                || element.allowables.iter().any(|a| !a.value_pa.is_finite())
+            {
+                return Err(invalid(format!(
+                    "failure assessment for element {} is inconsistent or non-finite",
+                    element.element_id
+                )));
+            }
+            let expected_sf = if element.utilisation > 0.0 {
+                Some(1.0 / element.utilisation)
+            } else {
+                None
+            };
+            if element.safety_factor != expected_sf {
+                return Err(invalid(format!(
+                    "failure safety_factor for element {} does not match its utilisation",
+                    element.element_id
+                )));
+            }
+        }
+        let expected_min_sf = self
+            .failure
+            .elements
+            .iter()
+            .filter_map(|e| e.safety_factor)
+            .fold(None, |acc: Option<f64>, sf| {
+                Some(acc.map_or(sf, |a| a.min(sf)))
+            });
+        if self.failure.min_safety_factor != expected_min_sf
+            || self.failure.all_accepted
+                != self
+                    .failure
+                    .required_safety_factor
+                    .and_then(|required| expected_min_sf.map(|min_sf| min_sf >= required))
+            || self
+                .failure
+                .required_safety_factor
+                .is_some_and(|r| !r.is_finite() || r <= 0.0)
+        {
+            return Err(invalid(
+                "failure min_safety_factor/all_accepted do not match its element rows".to_string(),
+            ));
+        }
+        let max_displacement = results
+            .nodal_displacements_m
+            .iter()
+            .fold(0.0_f64, |acc, u| acc.max(vec_mag(*u)));
+        let max_von_mises = results
+            .element_stresses
+            .iter()
+            .fold(0.0_f64, |acc, e| acc.max(e.von_mises_pa));
+        let max_abs_axial = results
+            .element_stresses
+            .iter()
+            .fold(0.0_f64, |acc, e| acc.max(e.axial_stress_pa.abs()));
+        if results.max_displacement_m != max_displacement
+            || results.max_von_mises_pa != max_von_mises
+            || results.max_abs_axial_stress_pa != max_abs_axial
+        {
+            return Err(invalid(
+                "headline maxima do not match the stored displacement/stress rows".to_string(),
+            ));
+        }
+        let mut ranked: Vec<(usize, f64)> = results
+            .element_stresses
+            .iter()
+            .map(|e| (e.element_id, e.von_mises_pa))
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let top_element_ids: Vec<usize> = ranked.iter().take(5).map(|x| x.0).collect();
+        if results.load_path.top_element_ids != top_element_ids
+            || results.load_path.peak_von_mises_pa != max_von_mises
+            || results.load_path.summary
+                != format!(
+                    "peak von Mises {:.3} MPa; primary load path carried by elements {:?}",
+                    max_von_mises * 1e-6,
+                    top_element_ids
+                )
+        {
+            return Err(invalid(
+                "load_path summary does not match the stored element stresses".to_string(),
+            ));
+        }
+        let receipt = &self.run.receipt;
+        if receipt.status != "completed"
+            || receipt.seed != self.scene.seed
+            || receipt.max_displacement_m != results.max_displacement_m
+            || receipt.max_abs_axial_stress_pa != results.max_abs_axial_stress_pa
+            || receipt.max_von_mises_pa != results.max_von_mises_pa
+        {
+            return Err(invalid(
+                "run receipt status/seed/maxima do not match the embedded scene/results"
+                    .to_string(),
+            ));
+        }
+        let expected_solver = match self.scene.analysis {
+            StructAnalysisKind::TrussLinearStatic => "truss_linear_static",
+            StructAnalysisKind::LinearStatic => "linear_static",
+        };
+        if receipt.solver != expected_solver {
+            return Err(invalid(format!(
+                "run receipt solver '{}' does not match the embedded scene analysis \
+                 ('{expected_solver}')",
+                receipt.solver
+            )));
+        }
+        // Current-era receipts carry the material binding; legacy ones
+        // have all three fields empty (unverified material, still
+        // loadable). A partial binding is grafted. Only current-era
+        // hashes are recomputed: legacy scene/results serialisations
+        // predate additive fields, so their hashes cannot be re-derived
+        // from today's structs.
+        let binding_fields = [
+            receipt.material_name.as_str(),
+            receipt.material_hash.as_str(),
+            receipt.input_hash.as_str(),
+        ];
+        if binding_fields.iter().any(|f| f.is_empty())
+            && binding_fields.iter().any(|f| !f.is_empty())
+        {
+            return Err(invalid(
+                "run receipt material binding is partial (material_name/material_hash/\
+                 input_hash must be all present or all empty on a legacy receipt)"
+                    .to_string(),
+            ));
+        }
+        if !receipt.input_hash.is_empty() {
+            if receipt.material_name != self.scene.material {
+                return Err(invalid(format!(
+                    "run receipt material '{}' does not match the embedded scene \
+                     material '{}'",
+                    receipt.material_name, self.scene.material
+                )));
+            }
+            // NOTE: receipt.scene_hash is not recomputed here.
+            // StructScene::canonical_hash serialises the mesh node/element
+            // HashMaps in iteration order, so the same scene hashes
+            // differently after a save/load round-trip; verifying it at
+            // load would refuse genuine files. Scene binding above
+            // (ids/counts/material/seed/solver) plus the input_hash
+            // derivation below are what can be checked today; making
+            // canonical_hash order-stable is a recover.rs follow-up
+            // outside this claim.
+            let results_hash = serde_json::to_vec(results)
+                .map(|bytes| sha256_hex(&bytes))
+                .map_err(|e| invalid(format!("stored results cannot be hashed: {e}")))?;
+            if receipt.results_hash != results_hash {
+                return Err(invalid(
+                    "run receipt results_hash does not match the stored results".to_string(),
+                ));
+            }
+            let input_hash =
+                sha256_hex(format!("{}{}", receipt.scene_hash, receipt.material_hash).as_bytes());
+            if receipt.input_hash != input_hash
+                || receipt.run_id != format!("struct-{}", &input_hash[..12])
+            {
+                return Err(invalid(
+                    "run receipt input_hash/run_id do not match its scene/material hashes"
+                        .to_string(),
+                ));
+            }
+        }
         if let Some(eq) = &self.equilibrium {
             let recomputed = EquilibriumReport::new(
                 eq.applied_force_n,
@@ -766,6 +987,24 @@ impl WorkflowResults {
             {
                 return Err(invalid(
                     "provenance mesh/load counts do not match the stored scene".to_string(),
+                ));
+            }
+            if p.material.name != self.scene.material
+                || (!receipt.material_name.is_empty() && p.material.name != receipt.material_name)
+                || !p.material.density_kg_m3.is_finite()
+                || [
+                    p.material.youngs_modulus_pa,
+                    p.material.poisson_ratio,
+                    p.material.yield_strength_pa,
+                    p.material.ultimate_strength_pa,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|v| !v.is_finite())
+            {
+                return Err(invalid(
+                    "provenance material does not match the embedded scene/receipt material"
+                        .to_string(),
                 ));
             }
             if p.document_hash.is_empty() {
@@ -2487,7 +2726,10 @@ mod tests {
         // Record is bound to the run's input identity: binding matches
         // provenance exactly, the persisted document reads Current, and
         // an edit stales it without loading the results file.
-        assert!(record_binding_matches_provenance(record, &report.provenance));
+        assert!(record_binding_matches_provenance(
+            record,
+            &report.provenance
+        ));
         assert_eq!(
             doc.analysis_freshness(),
             blackbird_cad::document_kernel::AnalysisFreshness::Current
@@ -2500,7 +2742,10 @@ mod tests {
         ));
         let mut legacy = record.clone();
         legacy.binding = None;
-        assert!(!record_binding_matches_provenance(&legacy, &report.provenance));
+        assert!(!record_binding_matches_provenance(
+            &legacy,
+            &report.provenance
+        ));
     }
 
     #[test]
@@ -3689,9 +3934,111 @@ mod tests {
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
             (
+                "truncated-displacements",
+                &(|v: &mut serde_json::Value| {
+                    v["run"]["results"]["nodal_displacements_m"]
+                        .as_array_mut()
+                        .unwrap()
+                        .pop();
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "grafted-element-stress",
+                &(|v: &mut serde_json::Value| {
+                    v["run"]["results"]["element_stresses"][0]["element_id"] =
+                        serde_json::json!(999);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "receipt-maximum",
+                &(|v: &mut serde_json::Value| {
+                    v["run"]["receipt"]["max_von_mises_pa"] = serde_json::json!(1.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "receipt-seed",
+                &(|v: &mut serde_json::Value| {
+                    v["run"]["receipt"]["seed"] = serde_json::json!(7);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "receipt-input-hash",
+                &(|v: &mut serde_json::Value| {
+                    v["run"]["receipt"]["input_hash"] = serde_json::json!("0".repeat(64));
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "results-summary-hash",
+                &(|v: &mut serde_json::Value| {
+                    v["run"]["results"]["load_path"]["summary"] =
+                        serde_json::json!("grafted summary");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "failure-element",
+                &(|v: &mut serde_json::Value| {
+                    v["failure"]["elements"][0]["element_id"] = serde_json::json!(999);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
                 "provenance-mesh-count",
                 &(|v: &mut serde_json::Value| {
                     v["provenance"]["mesh_node_count"] = serde_json::json!(999);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "stress-graft",
+                &(|v: &mut serde_json::Value| {
+                    let stress = v["run"]["results"]["element_stresses"][0]["von_mises_pa"]
+                        .as_f64()
+                        .unwrap();
+                    v["run"]["results"]["element_stresses"][0]["von_mises_pa"] =
+                        serde_json::json!(stress * 2.0 + 1.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "displacement-truncated",
+                &(|v: &mut serde_json::Value| {
+                    v["run"]["results"]["nodal_displacements_m"]
+                        .as_array_mut()
+                        .unwrap()
+                        .pop();
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "element-id-duplicated",
+                &(|v: &mut serde_json::Value| {
+                    let first = v["run"]["results"]["element_stresses"][0]["element_id"].clone();
+                    v["run"]["results"]["element_stresses"][1]["element_id"] = first;
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "receipt-maxima",
+                &(|v: &mut serde_json::Value| {
+                    let max = v["run"]["receipt"]["max_von_mises_pa"].as_f64().unwrap();
+                    v["run"]["receipt"]["max_von_mises_pa"] = serde_json::json!(max + 1.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "receipt-seed",
+                &(|v: &mut serde_json::Value| {
+                    let seed = v["run"]["receipt"]["seed"].as_u64().unwrap();
+                    v["run"]["receipt"]["seed"] = serde_json::json!(seed + 1);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "receipt-material",
+                &(|v: &mut serde_json::Value| {
+                    v["run"]["receipt"]["material_name"] = serde_json::json!("Other Material");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "legacy-zero-reactions",
+                &(|v: &mut serde_json::Value| {
+                    let object = v.as_object_mut().unwrap();
+                    object.remove("equilibrium");
+                    object.remove("provenance");
+                    v["run"]["results"]["reaction_sum_n"] = serde_json::json!([0.0, 0.0, 0.0]);
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
         ] {
@@ -3708,6 +4055,27 @@ mod tests {
             v.as_object_mut().unwrap().remove("equilibrium");
         })
         .expect_err("provenance without equilibrium duplicate must be refused");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }));
+
+        // Genuine legacy receipt (pre-material-binding: empty
+        // material_name/material_hash/input_hash, no eq/provenance)
+        // still loads; truncating its displacements still refuses.
+        let mut legacy = base.clone();
+        legacy.as_object_mut().unwrap().remove("equilibrium");
+        legacy.as_object_mut().unwrap().remove("provenance");
+        for field in ["material_name", "material_hash", "input_hash"] {
+            legacy["run"]["receipt"][field] = serde_json::json!("");
+        }
+        let legacy_path = out_dir.join("legacy-results.json");
+        std::fs::write(&legacy_path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+        WorkflowResults::load(&legacy_path).expect("genuine legacy results must load");
+        legacy["run"]["results"]["nodal_displacements_m"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        std::fs::write(&legacy_path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+        let err = WorkflowResults::load(&legacy_path)
+            .expect_err("truncated legacy results must be refused");
         assert!(matches!(err, WorkflowError::InvalidResults { .. }));
     }
     #[test]
