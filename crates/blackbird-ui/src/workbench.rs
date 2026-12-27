@@ -25,7 +25,8 @@ use blackbird_opt::{RbfSurrogate, latin_hypercube_sample, nsga2_minimize};
 use blackbird_solvers::acoustics::{solve_fwh_compact_dipole, solve_helmholtz_duct_modes_hz};
 use blackbird_solvers::cht::{ChtConfig, solve_conjugate_heat_transfer};
 use blackbird_solvers::panel_2d::{Panel2dConfig, solve_airfoil_2d};
-use blackbird_core::Airfoil;
+use blackbird_core::{Airfoil, CancelToken};
+use std::sync::mpsc::{channel, Receiver};
 use egui;
 
 
@@ -75,7 +76,96 @@ impl DoeMode {
     }
 }
 
-#[derive(Debug, Clone)]
+/// One Workbench Studio run that can execute on the worker thread.
+///
+/// Every heavy `run_*` body is one kind, so its report can carry the
+/// fingerprint of the inputs that produced it and its result can be
+/// judged at ingest against the inputs now shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkbenchJobKind {
+    Cad,
+    Assembly,
+    Multiphysics,
+    Doe,
+    Cluster,
+    LbmJob7,
+    LbmJob8,
+    LbmJob9,
+    LbmJob10,
+    QWindow,
+    QWindow3d,
+    ClusterWindow,
+}
+
+impl WorkbenchJobKind {
+    pub const ALL: [WorkbenchJobKind; 12] = [
+        WorkbenchJobKind::Cad,
+        WorkbenchJobKind::Assembly,
+        WorkbenchJobKind::Multiphysics,
+        WorkbenchJobKind::Doe,
+        WorkbenchJobKind::Cluster,
+        WorkbenchJobKind::LbmJob7,
+        WorkbenchJobKind::LbmJob8,
+        WorkbenchJobKind::LbmJob9,
+        WorkbenchJobKind::LbmJob10,
+        WorkbenchJobKind::QWindow,
+        WorkbenchJobKind::QWindow3d,
+        WorkbenchJobKind::ClusterWindow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WorkbenchJobKind::Cad => "CAD sketch & features",
+            WorkbenchJobKind::Assembly => "assembly & sheet metal",
+            WorkbenchJobKind::Multiphysics => "multiphysics",
+            WorkbenchJobKind::Doe => "DOE & NSGA-II",
+            WorkbenchJobKind::Cluster => "cluster probe",
+            WorkbenchJobKind::LbmJob7 => "LBM job 7",
+            WorkbenchJobKind::LbmJob8 => "LBM job 8",
+            WorkbenchJobKind::LbmJob9 => "LBM job 9",
+            WorkbenchJobKind::LbmJob10 => "LBM job 10",
+            WorkbenchJobKind::QWindow => "Q window (2-D)",
+            WorkbenchJobKind::QWindow3d => "Q window (3-D)",
+            WorkbenchJobKind::ClusterWindow => "cluster window",
+        }
+    }
+
+    fn index(self) -> usize {
+        WorkbenchJobKind::ALL
+            .iter()
+            .position(|k| *k == self)
+            .expect("every kind is in ALL")
+    }
+}
+
+/// Whether a retained report describes the inputs currently shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportFreshness {
+    /// No report yet.
+    NoReport,
+    /// The report's recorded inputs match the inputs shown.
+    Current,
+    /// Inputs moved after the run: the report is retained, labelled, and
+    /// must not be read as describing the current inputs.
+    Stale,
+    /// A report exists but no input record was kept for it (hand-written
+    /// or restored state): never presented as current.
+    Unknown,
+}
+
+/// A workbench run executing on the worker thread.
+#[derive(Debug)]
+struct WorkbenchJob {
+    id: u64,
+    kind: WorkbenchJobKind,
+    /// Fingerprint of the inputs at spawn; judged against the live inputs
+    /// at ingest, so an edit during the run ingests labelled stale.
+    spawn_fingerprint: String,
+    cancel: CancelToken,
+    rx: Receiver<Result<Box<WorkbenchState>, String>>,
+}
+
+#[derive(Debug)]
 pub struct WorkbenchState {
     pub tab: WorkbenchTab,
     // CAD Sketch & Feature Tree inputs
@@ -146,6 +236,17 @@ pub struct WorkbenchState {
     pub cluster_window_report: String,
     /// Queued 3D mesh + optional per-vertex scalar + label to push into the 3D wgpu viewport.
     pub pending_snapshot: Option<PendingViewportSnapshot>,
+    /// Input fingerprint that produced each kind's retained report.
+    report_stamps: [Option<String>; 12],
+    /// Which run produced `last_cad_mesh`, and from which inputs, so STL
+    /// export can refuse a mesh the panel no longer describes.
+    mesh_stamp: Option<(WorkbenchJobKind, String)>,
+    /// The one running workbench job, if any. Heavy runs execute on a
+    /// worker thread from an input snapshot, never on the UI thread.
+    job: Option<WorkbenchJob>,
+    next_job_id: u64,
+    /// Last job outcome, in words: completed / STALE / cancelled / failed.
+    pub job_status: String,
 }
 
 /// Bounds for the workbench's typed dimensions.
@@ -332,6 +433,454 @@ impl Default for WorkbenchState {
             q_report: String::new(),
             cluster_window_report: String::new(),
             pending_snapshot: None,
+            report_stamps: Default::default(),
+            mesh_stamp: None,
+            job: None,
+            next_job_id: 1,
+            job_status: String::new(),
+        }
+    }
+}
+
+
+impl WorkbenchState {
+    /// Exact fingerprint of the inputs one kind's run consumes.
+    ///
+    /// Floats are fingerprinted by bit pattern, so any edit — however
+    /// small — moves the fingerprint, and returning an input to its exact
+    /// previous value makes the retained report current again. Kinds with
+    /// no panel inputs (the shipped LBM/Q configurations) fingerprint as
+    /// a constant: their reports cannot go stale from panel edits, and
+    /// saying so is the truth, not a shortcut.
+    fn input_fingerprint(&self, kind: WorkbenchJobKind) -> String {
+        fn f(v: f64) -> u64 {
+            v.to_bits()
+        }
+        match kind {
+            WorkbenchJobKind::Cad => format!(
+                "cad:{}:{}:{}:{}:{}:{}",
+                f(self.sketch_leg_a),
+                f(self.sketch_leg_b),
+                f(self.extrude_depth_m),
+                self.pattern_count,
+                f(self.pattern_pitch),
+                self.include_fillet
+            ),
+            WorkbenchJobKind::Assembly => format!(
+                "assembly:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+                f(self.mate_gap_m),
+                f(self.spar_length_m),
+                f(self.spar_section_m),
+                f(self.rib_size_m),
+                f(self.sheet_leg_a_m),
+                f(self.sheet_leg_b_m),
+                f(self.sheet_k_factor),
+                f(self.sheet_thickness_m),
+                f(self.bend_radius_m),
+                f(self.bend_angle_deg)
+            ),
+            WorkbenchJobKind::Multiphysics => format!(
+                "multiphysics:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+                f(self.cht_k_solid),
+                f(self.cht_h_conv),
+                f(self.cht_wall_thickness_m),
+                f(self.cht_t_base_k),
+                f(self.cht_t_fluid_k),
+                f(self.duct_length_m),
+                f(self.emag_freq_hz),
+                f(self.emag_domain_m),
+                f(self.emag_j_a_m2),
+                f(self.acoustic_freq_hz),
+            ) + &format!(":{}", f(self.acoustic_force_peak_n)),
+            WorkbenchJobKind::Doe => format!(
+                "doe:{:?}:{}:{}:{}:{}:{}:{}",
+                self.doe_mode,
+                self.doe_samples,
+                self.nsga_generations,
+                f(self.doe_target_x),
+                f(self.doe_target_y),
+                f(self.doe_reynolds),
+                f(self.doe_alpha_deg)
+            ),
+            WorkbenchJobKind::Cluster => format!(
+                "cluster:{}:{}:{}:{}",
+                self.cluster_ranks, self.cluster_nx, self.cluster_ny, self.cluster_nz
+            ),
+            WorkbenchJobKind::LbmJob7 => "lbm7:shipped".to_string(),
+            WorkbenchJobKind::LbmJob8 => "lbm8:shipped".to_string(),
+            WorkbenchJobKind::LbmJob9 => format!("lbm9:{}", self.output_dir),
+            WorkbenchJobKind::LbmJob10 => "lbm10:shipped".to_string(),
+            WorkbenchJobKind::QWindow => "q:shipped-2d".to_string(),
+            WorkbenchJobKind::QWindow3d => "q:shipped-3d".to_string(),
+            WorkbenchJobKind::ClusterWindow => format!("cluster-window:{}", self.output_dir),
+        }
+    }
+
+    fn report_of(&self, kind: WorkbenchJobKind) -> &str {
+        match kind {
+            WorkbenchJobKind::Cad => &self.cad_report,
+            WorkbenchJobKind::Assembly => &self.assembly_report,
+            WorkbenchJobKind::Multiphysics => &self.multiphysics_report,
+            WorkbenchJobKind::Doe => &self.opt_report,
+            WorkbenchJobKind::Cluster => &self.cluster_report,
+            WorkbenchJobKind::LbmJob7 => &self.lbm_job7_report,
+            WorkbenchJobKind::LbmJob8 => &self.lbm_job8_report,
+            WorkbenchJobKind::LbmJob9 => &self.lbm_job9_report,
+            WorkbenchJobKind::LbmJob10 => &self.lbm_job10_report,
+            WorkbenchJobKind::QWindow | WorkbenchJobKind::QWindow3d => &self.q_report,
+            WorkbenchJobKind::ClusterWindow => &self.cluster_window_report,
+        }
+    }
+
+    /// Records that `kind`'s report is being produced from the current
+    /// inputs. Called at the start of every `run_*` body, so even a
+    /// rejection report carries the inputs that were rejected.
+    fn stamp_report(&mut self, kind: WorkbenchJobKind) {
+        let fingerprint = self.input_fingerprint(kind);
+        // The Q tabs share one report field: whichever ran last owns it.
+        match kind {
+            WorkbenchJobKind::QWindow => {
+                self.report_stamps[WorkbenchJobKind::QWindow3d.index()] = None;
+            }
+            WorkbenchJobKind::QWindow3d => {
+                self.report_stamps[WorkbenchJobKind::QWindow.index()] = None;
+            }
+            _ => {}
+        }
+        self.report_stamps[kind.index()] = Some(fingerprint);
+    }
+
+    /// Whether `kind`'s retained report describes the inputs now shown.
+    pub fn report_freshness(&self, kind: WorkbenchJobKind) -> ReportFreshness {
+        if self.report_of(kind).is_empty() {
+            return ReportFreshness::NoReport;
+        }
+        // Shared Q report: judge by whichever Q kind produced it.
+        let stamp = self.report_stamps[kind.index()].as_ref().or_else(|| match kind {
+            WorkbenchJobKind::QWindow => {
+                self.report_stamps[WorkbenchJobKind::QWindow3d.index()].as_ref()
+            }
+            WorkbenchJobKind::QWindow3d => {
+                self.report_stamps[WorkbenchJobKind::QWindow.index()].as_ref()
+            }
+            _ => None,
+        });
+        match stamp {
+            None => ReportFreshness::Unknown,
+            Some(recorded) if *recorded == self.input_fingerprint(kind) => {
+                ReportFreshness::Current
+            }
+            Some(_) => ReportFreshness::Stale,
+        }
+    }
+
+    /// An owned copy for the worker thread: same inputs and retained
+    /// reports, no running job. The worker mutates this snapshot; only
+    /// the finished kind's outputs are merged back at ingest, so edits
+    /// made during the run are never overwritten by the snapshot.
+    fn snapshot_for_job(&self) -> WorkbenchState {
+        WorkbenchState {
+            tab: self.tab,
+            sketch_leg_a: self.sketch_leg_a,
+            sketch_leg_b: self.sketch_leg_b,
+            extrude_depth_m: self.extrude_depth_m,
+            pattern_count: self.pattern_count,
+            pattern_pitch: self.pattern_pitch,
+            include_fillet: self.include_fillet,
+            cad_report: self.cad_report.clone(),
+            sketch_points_2d: self.sketch_points_2d.clone(),
+            last_cad_mesh: self.last_cad_mesh.clone(),
+            mate_gap_m: self.mate_gap_m,
+            spar_length_m: self.spar_length_m,
+            spar_section_m: self.spar_section_m,
+            rib_size_m: self.rib_size_m,
+            sheet_leg_a_m: self.sheet_leg_a_m,
+            sheet_leg_b_m: self.sheet_leg_b_m,
+            sheet_k_factor: self.sheet_k_factor,
+            sheet_thickness_m: self.sheet_thickness_m,
+            bend_radius_m: self.bend_radius_m,
+            bend_angle_deg: self.bend_angle_deg,
+            assembly_report: self.assembly_report.clone(),
+            last_svg: self.last_svg.clone(),
+            cht_k_solid: self.cht_k_solid,
+            cht_h_conv: self.cht_h_conv,
+            cht_wall_thickness_m: self.cht_wall_thickness_m,
+            cht_t_base_k: self.cht_t_base_k,
+            cht_t_fluid_k: self.cht_t_fluid_k,
+            duct_length_m: self.duct_length_m,
+            emag_freq_hz: self.emag_freq_hz,
+            emag_domain_m: self.emag_domain_m,
+            emag_j_a_m2: self.emag_j_a_m2,
+            acoustic_freq_hz: self.acoustic_freq_hz,
+            acoustic_force_peak_n: self.acoustic_force_peak_n,
+            multiphysics_report: self.multiphysics_report.clone(),
+            cht_profile_t: self.cht_profile_t.clone(),
+            doe_mode: self.doe_mode,
+            doe_samples: self.doe_samples,
+            nsga_generations: self.nsga_generations,
+            doe_target_x: self.doe_target_x,
+            doe_target_y: self.doe_target_y,
+            doe_reynolds: self.doe_reynolds,
+            doe_alpha_deg: self.doe_alpha_deg,
+            opt_report: self.opt_report.clone(),
+            pareto_points: self.pareto_points.clone(),
+            cluster_ranks: self.cluster_ranks,
+            cluster_nx: self.cluster_nx,
+            cluster_ny: self.cluster_ny,
+            cluster_nz: self.cluster_nz,
+            cluster_report: self.cluster_report.clone(),
+            output_dir: self.output_dir.clone(),
+            export_status: self.export_status.clone(),
+            lbm_job_report: self.lbm_job_report.clone(),
+            lbm_job7_report: self.lbm_job7_report.clone(),
+            lbm_job8_report: self.lbm_job8_report.clone(),
+            lbm_job9_report: self.lbm_job9_report.clone(),
+            lbm_job10_report: self.lbm_job10_report.clone(),
+            q_report: self.q_report.clone(),
+            cluster_window_report: self.cluster_window_report.clone(),
+            pending_snapshot: self.pending_snapshot.clone(),
+            report_stamps: self.report_stamps.clone(),
+            mesh_stamp: self.mesh_stamp.clone(),
+            job: None,
+            next_job_id: self.next_job_id,
+            job_status: self.job_status.clone(),
+        }
+    }
+
+    /// Starts `kind`'s run on the worker thread from an input snapshot.
+    ///
+    /// One job at a time: a second submit is refused by name rather than
+    /// queueing silently or running two heavy solves against the same
+    /// export folder. Returns the job id.
+    pub fn start_job(&mut self, kind: WorkbenchJobKind) -> Result<u64, String> {
+        self.start_job_with(kind, move |snapshot| snapshot.run_kind(kind))
+    }
+
+    fn run_kind(&mut self, kind: WorkbenchJobKind) {
+        match kind {
+            WorkbenchJobKind::Cad => self.run_cad_sketch_and_features(),
+            WorkbenchJobKind::Assembly => self.run_assembly_and_sheet_metal(),
+            WorkbenchJobKind::Multiphysics => self.run_multiphysics(),
+            WorkbenchJobKind::Doe => self.run_doe_nsga2(),
+            WorkbenchJobKind::Cluster => self.run_cluster_probe(),
+            WorkbenchJobKind::LbmJob7 => self.run_lbm_job7(),
+            WorkbenchJobKind::LbmJob8 => self.run_lbm_job8(),
+            WorkbenchJobKind::LbmJob9 => self.run_lbm_job9(),
+            WorkbenchJobKind::LbmJob10 => self.run_lbm_job10(),
+            WorkbenchJobKind::QWindow => self.run_q_window(),
+            WorkbenchJobKind::QWindow3d => self.run_q_window_3d(),
+            WorkbenchJobKind::ClusterWindow => self.run_cluster_window(),
+        }
+    }
+
+    /// Injected-worker seam (the `cad_jobs::spawn_with` pattern): tests
+    /// hold the worker on a channel to make edit-during-run, cancel and
+    /// panic deterministic instead of racing a real solve.
+    fn start_job_with<F>(&mut self, kind: WorkbenchJobKind, work: F) -> Result<u64, String>
+    where
+        F: FnOnce(&mut WorkbenchState) + Send + 'static,
+    {
+        if let Some(job) = &self.job {
+            return Err(format!(
+                "a workbench job is already running ({} job #{});                  wait for it or cancel it before starting {}",
+                job.kind.label(),
+                job.id,
+                kind.label()
+            ));
+        }
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        let spawn_fingerprint = self.input_fingerprint(kind);
+        let mut snapshot = self.snapshot_for_job();
+        let (tx, rx) = channel();
+        let spawned = std::thread::Builder::new()
+            .name("bb-workbench-job".to_string())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    work(&mut snapshot);
+                    snapshot
+                }))
+                .map(Box::new)
+                .map_err(|payload| {
+                    if let Some(text) = payload.downcast_ref::<&str>() {
+                        (*text).to_string()
+                    } else if let Some(text) = payload.downcast_ref::<String>() {
+                        text.clone()
+                    } else {
+                        "unknown panic payload".to_string()
+                    }
+                });
+                let _ = tx.send(outcome);
+            });
+        if let Err(e) = spawned {
+            return Err(format!("could not spawn the workbench worker: {e}"));
+        }
+        self.job = Some(WorkbenchJob {
+            id,
+            kind,
+            spawn_fingerprint,
+            cancel: CancelToken::new(),
+            rx,
+        });
+        self.job_status = format!("running {} (job #{id})…", kind.label());
+        Ok(id)
+    }
+
+    /// `(id, kind, cancelling)` while a job runs.
+    pub fn job_running(&self) -> Option<(u64, WorkbenchJobKind, bool)> {
+        self.job
+            .as_ref()
+            .map(|job| (job.id, job.kind, job.cancel.is_cancelled()))
+    }
+
+    /// Requests cancellation. The `run_*` bodies take no token, so this
+    /// is honest finish-then-discard: the job reads Cancelling until the
+    /// worker returns, and its result is then discarded — the previous
+    /// report and its freshness are retained untouched.
+    pub fn cancel_job(&mut self) -> bool {
+        let Some(job) = &self.job else {
+            return false;
+        };
+        if job.cancel.is_cancelled() {
+            return false;
+        }
+        job.cancel.cancel();
+        self.job_status = format!(
+            "cancelling {} (job #{}): the current run finishes, then its              result is discarded",
+            job.kind.label(),
+            job.id
+        );
+        true
+    }
+
+    /// Collects a finished job, if one has finished. Returns true when a
+    /// job was ingested/discarded/failed on this call.
+    ///
+    /// Ingest merges only the finished kind's outputs and stamps them
+    /// with the spawn fingerprint: if the inputs moved during the run
+    /// the result lands labelled STALE, never current. A cancelled job's
+    /// result is discarded; a panic or a disconnected worker is a named
+    /// failure with the previous report retained.
+    pub fn poll_job(&mut self) -> bool {
+        let Some(job) = &self.job else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let job = self.job.take().expect("job present");
+                self.job_status = format!(
+                    "{} (job #{}) failed: the worker stopped without an answer;                      previous report retained",
+                    job.kind.label(),
+                    job.id
+                );
+                true
+            }
+            Ok(Err(panic)) => {
+                let job = self.job.take().expect("job present");
+                self.job_status = if job.cancel.is_cancelled() {
+                    format!(
+                        "{} (job #{}) cancelled; previous report retained",
+                        job.kind.label(),
+                        job.id
+                    )
+                } else {
+                    format!(
+                        "{} (job #{}) failed: worker panicked: {panic};                          previous report retained",
+                        job.kind.label(),
+                        job.id
+                    )
+                };
+                true
+            }
+            Ok(Ok(snapshot)) => {
+                let job = self.job.take().expect("job present");
+                if job.cancel.is_cancelled() {
+                    self.job_status = format!(
+                        "{} (job #{}) cancelled; result discarded,                          previous report retained",
+                        job.kind.label(),
+                        job.id
+                    );
+                    return true;
+                }
+                self.merge_job_outputs(job.kind, *snapshot);
+                self.report_stamps[job.kind.index()] =
+                    Some(job.spawn_fingerprint.clone());
+                if job.kind == WorkbenchJobKind::QWindow {
+                    self.report_stamps[WorkbenchJobKind::QWindow3d.index()] = None;
+                }
+                if job.kind == WorkbenchJobKind::QWindow3d {
+                    self.report_stamps[WorkbenchJobKind::QWindow.index()] = None;
+                }
+                self.job_status =
+                    if self.input_fingerprint(job.kind) == job.spawn_fingerprint {
+                        format!("{} (job #{}) completed", job.kind.label(), job.id)
+                    } else {
+                        format!(
+                            "{} (job #{}) completed STALE: inputs changed while it                              ran, so the report describes the spawn snapshot, not                              the inputs now shown",
+                            job.kind.label(),
+                            job.id
+                        )
+                    };
+                true
+            }
+        }
+    }
+
+    /// Copies only `kind`'s outputs out of a finished worker snapshot.
+    fn merge_job_outputs(&mut self, kind: WorkbenchJobKind, snapshot: WorkbenchState) {
+        match kind {
+            WorkbenchJobKind::Cad => {
+                self.cad_report = snapshot.cad_report;
+                self.sketch_points_2d = snapshot.sketch_points_2d;
+                self.last_cad_mesh = snapshot.last_cad_mesh;
+                self.mesh_stamp = snapshot.mesh_stamp;
+                self.pending_snapshot = snapshot.pending_snapshot;
+            }
+            WorkbenchJobKind::Assembly => {
+                self.assembly_report = snapshot.assembly_report;
+                self.last_svg = snapshot.last_svg;
+                self.last_cad_mesh = snapshot.last_cad_mesh;
+                self.mesh_stamp = snapshot.mesh_stamp;
+                self.pending_snapshot = snapshot.pending_snapshot;
+            }
+            WorkbenchJobKind::Multiphysics => {
+                self.multiphysics_report = snapshot.multiphysics_report;
+                self.cht_profile_t = snapshot.cht_profile_t;
+                self.pending_snapshot = snapshot.pending_snapshot;
+            }
+            WorkbenchJobKind::Doe => {
+                self.opt_report = snapshot.opt_report;
+                self.pareto_points = snapshot.pareto_points;
+            }
+            WorkbenchJobKind::Cluster => {
+                self.cluster_report = snapshot.cluster_report;
+                self.pending_snapshot = snapshot.pending_snapshot;
+            }
+            WorkbenchJobKind::LbmJob7 => {
+                self.lbm_job7_report = snapshot.lbm_job7_report;
+                self.lbm_job_report = snapshot.lbm_job_report;
+                self.pending_snapshot = snapshot.pending_snapshot;
+            }
+            WorkbenchJobKind::LbmJob8 => {
+                self.lbm_job8_report = snapshot.lbm_job8_report;
+                self.lbm_job_report = snapshot.lbm_job_report;
+            }
+            WorkbenchJobKind::LbmJob9 => {
+                self.lbm_job9_report = snapshot.lbm_job9_report;
+                self.lbm_job_report = snapshot.lbm_job_report;
+            }
+            WorkbenchJobKind::LbmJob10 => {
+                self.lbm_job10_report = snapshot.lbm_job10_report;
+                self.lbm_job_report = snapshot.lbm_job_report;
+            }
+            WorkbenchJobKind::QWindow | WorkbenchJobKind::QWindow3d => {
+                self.q_report = snapshot.q_report;
+                self.pending_snapshot = snapshot.pending_snapshot;
+            }
+            WorkbenchJobKind::ClusterWindow => {
+                self.cluster_window_report = snapshot.cluster_window_report;
+            }
         }
     }
 }
@@ -570,6 +1119,7 @@ impl WorkbenchState {
 
     /// the body follows the sketch instead of a hard-coded box.
     pub fn run_cad_sketch_and_features(&mut self) {
+        self.stamp_report(WorkbenchJobKind::Cad);
         // Every typed dimension is checked against the widget's own bounds and
         // any move is reported. The panel used to solve `sketch_leg_a.max(0.1)`
         // while the field still displayed the typed 0.02 m, so the answer
@@ -685,6 +1235,10 @@ impl WorkbenchState {
         self.cad_report = match tree.evaluate() {
             Ok(eval) => {
                 self.last_cad_mesh = Some((eval.positions.clone(), eval.triangles.clone()));
+                self.mesh_stamp = Some((
+                    WorkbenchJobKind::Cad,
+                    self.input_fingerprint(WorkbenchJobKind::Cad),
+                ));
                 self.pending_snapshot = Some((
                     eval.positions.clone(),
                     eval.triangles.clone(),
@@ -712,6 +1266,7 @@ impl WorkbenchState {
     /// inputs; the report names that they are sketch dimensions, not a
     /// loaded model.
     pub fn run_assembly_and_sheet_metal(&mut self) {
+        self.stamp_report(WorkbenchJobKind::Assembly);
         // `bounded`, not `.clamp`: a typed 0.4 m spar length used to become
         // 0.01 m with nothing said, so the report described a spar the panel did
         // not show. Every substitution is now named beside the result.
@@ -807,6 +1362,10 @@ impl WorkbenchState {
         let svg = project_orthographic_svg(&pos, &tris, "WorkbenchAssembly");
         self.last_svg = svg.clone();
         self.last_cad_mesh = Some((pos.clone(), tris.clone()));
+        self.mesh_stamp = Some((
+            WorkbenchJobKind::Assembly,
+            self.input_fingerprint(WorkbenchJobKind::Assembly),
+        ));
         self.pending_snapshot = Some((
             pos,
             tris,
@@ -840,6 +1399,7 @@ impl WorkbenchState {
     /// Every number is either a user input or derived from one; a rejected
     /// input is reported by name instead of being silently replaced with zero.
     pub fn run_multiphysics(&mut self) {
+        self.stamp_report(WorkbenchJobKind::Multiphysics);
         let cht = match solve_conjugate_heat_transfer(&ChtConfig {
             wall_thickness_m: self.cht_wall_thickness_m,
             k_solid_w_mk: self.cht_k_solid,
@@ -1025,6 +1585,7 @@ impl WorkbenchState {
     /// left out of the fit and reported by name; it is never replaced by a
     /// plausible number.
     pub fn run_doe_airfoil_polar(&mut self) {
+        self.stamp_report(WorkbenchJobKind::Doe);
         let (re, re_note) = bounded("Reynolds number", self.doe_reynolds, 1.0e4, 1.0e8);
         let (alpha, alpha_note) = bounded("angle of attack", self.doe_alpha_deg, -5.0, 15.0);
         let mut notes: Vec<String> = Vec::new();
@@ -1237,6 +1798,7 @@ impl WorkbenchState {
     /// `f2 = (x-1)^2 + y^2`). This is a test problem for the optimiser, not a
     /// physics model, and every report it writes says so.
     pub fn run_doe_zdt(&mut self) {
+        self.stamp_report(WorkbenchJobKind::Doe);
         let bounds = [(0.0, 1.0), (0.0, 1.0)];
         // The target is a typed input, so an out-of-range one is reported by
         // name like every other field here, not silently bent to the bound.
@@ -1323,6 +1885,7 @@ impl WorkbenchState {
     /// a visible gap so neighbouring ranks can be told apart; they are not
     /// a solved flow field, and the report says so.
     pub fn run_cluster_probe(&mut self) {
+        self.stamp_report(WorkbenchJobKind::Cluster);
         let inv = probe_multi_gpu_inventory();
         let mut notes: Vec<String> = Vec::new();
         let (nx, n) = bounded_count("cluster nx", self.cluster_nx, CLUSTER_DIM_MIN, CLUSTER_DIM_MAX);
@@ -1411,6 +1974,28 @@ impl WorkbenchState {
 
     /// Writes the last generated mesh as ASCII STL into the export folder.
     pub fn export_stl(&mut self) {
+        // A mesh whose inputs moved is not the geometry the panel shows:
+        // refuse by name instead of writing it as if it were current.
+        if self.last_cad_mesh.is_some() {
+            match &self.mesh_stamp {
+                Some((kind, recorded)) if *recorded != self.input_fingerprint(*kind) => {
+                    self.export_status = format!(
+                        "STALE mesh: {} inputs changed since this mesh was built; \
+                         re-run before exporting",
+                        kind.label()
+                    );
+                    return;
+                }
+                None => {
+                    self.export_status =
+                        "mesh freshness unknown: no input record for this mesh; \
+                         re-run before exporting"
+                            .into();
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
         let Some((pos, tris)) = &self.last_cad_mesh else {
             self.export_status = "nothing to export; run the sketch first".into();
             return;
@@ -1455,6 +2040,15 @@ impl WorkbenchState {
 
     /// Writes the last 2D drawing SVG into the export folder.
     pub fn export_svg(&mut self) {
+        if !self.last_svg.is_empty()
+            && self.report_freshness(WorkbenchJobKind::Assembly) == ReportFreshness::Stale
+        {
+            self.export_status =
+                "STALE drawing: assembly inputs changed since this SVG was built; \
+                 re-run before exporting"
+                    .into();
+            return;
+        }
         if self.last_svg.is_empty() {
             self.export_status = "nothing to export; run the mate solve first".into();
             return;
@@ -1475,6 +2069,7 @@ impl WorkbenchState {
 
     /// Job 7: GPU voxelizer + marching-cubes surface into the 3D view.
     pub fn run_lbm_job7(&mut self) {
+        self.stamp_report(WorkbenchJobKind::LbmJob7);
         let (report, mesh) = run_voxel_and_surface();
         self.lbm_job7_report = report;
         self.lbm_job_report = self.lbm_job7_report.clone();
@@ -1483,6 +2078,7 @@ impl WorkbenchState {
 
     /// Job 8: checkpoint/restart hash gate (report only, no mesh).
     pub fn run_lbm_job8(&mut self) {
+        self.stamp_report(WorkbenchJobKind::LbmJob8);
         let (report, _mesh) = run_checkpoint_gate();
         self.lbm_job8_report = report;
         self.lbm_job_report = self.lbm_job8_report.clone();
@@ -1490,6 +2086,7 @@ impl WorkbenchState {
 
     /// Job 9: slab halo report + VTK export into the export folder.
     pub fn run_lbm_job9(&mut self) {
+        self.stamp_report(WorkbenchJobKind::LbmJob9);
         let dir = match self.ensure_output_dir() {
             Ok(d) => d,
             Err(e) => {
@@ -1505,6 +2102,7 @@ impl WorkbenchState {
 
     /// Job 10: truth sweep rows (report only, no mesh).
     pub fn run_lbm_job10(&mut self) {
+        self.stamp_report(WorkbenchJobKind::LbmJob10);
         let (report, _mesh) = run_truth_panel();
         self.lbm_job10_report = report;
         self.lbm_job_report = self.lbm_job10_report.clone();
@@ -1513,6 +2111,7 @@ impl WorkbenchState {
     /// Row 29: Q-criterion window from the live 2-D slice. Fast, and the label
     /// says the surface is a slice.
     pub fn run_q_window(&mut self) {
+        self.stamp_report(WorkbenchJobKind::QWindow);
         let (report, mesh) = crate::q_window::run_q_window();
         self.q_report = report;
         self.pending_snapshot = mesh;
@@ -1527,6 +2126,7 @@ impl WorkbenchState {
     /// costs seconds rather than milliseconds, which is why it is its own
     /// button.
     pub fn run_q_window_3d(&mut self) {
+        self.stamp_report(WorkbenchJobKind::QWindow3d);
         let (report, mesh) = crate::q_window::run_q_window_3d(&crate::q_window::Q3dConfig::shipped());
         self.q_report = report;
         self.pending_snapshot = mesh;
@@ -1534,6 +2134,7 @@ impl WorkbenchState {
 
     /// Rows 30-32: cluster window (stats overlay, multi-GPU, field dump).
     pub fn run_cluster_window(&mut self) {
+        self.stamp_report(WorkbenchJobKind::ClusterWindow);
         let dir = match self.ensure_output_dir() {
             Ok(d) => d,
             Err(e) => {
@@ -1546,8 +2147,31 @@ impl WorkbenchState {
     }
 }
 
+/// Freshness line above a retained report: current, STALE, or unknown —
+/// never silent about which inputs the report describes.
+fn report_freshness_ui(ui: &mut egui::Ui, state: &WorkbenchState, kind: WorkbenchJobKind) {
+    match state.report_freshness(kind) {
+        ReportFreshness::NoReport => {}
+        ReportFreshness::Current => {
+            ui.label("Report: current for the inputs shown.");
+        }
+        ReportFreshness::Stale => {
+            ui.label(
+                "STALE report: inputs changed since this run; it describes the \
+                 earlier inputs, not the ones now shown. Re-run before trusting it.",
+            );
+        }
+        ReportFreshness::Unknown => {
+            ui.label("Report freshness unknown: no input record for this report.");
+        }
+    }
+}
+
 /// Renders the Phase P8 Workbench Studio window.
 pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut WorkbenchState) {
+    // Collect a finished worker run before drawing, so the frame that
+    // first shows its report also shows its freshness verdict.
+    state.poll_job();
     egui::Window::new("Workbench Studio (CAD / Multiphysics / DOE / Cluster)")
         .open(open)
         .default_width(600.0)
@@ -1563,6 +2187,34 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                 ui.selectable_value(&mut state.tab, WorkbenchTab::ClusterWindow, "Cluster Window");
             });
             ui.separator();
+            if let Some((id, kind, cancelling)) = state.job_running() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(if cancelling {
+                        format!(
+                            "Cancelling {} (job #{id}): the current run finishes, \
+                             then its result is discarded",
+                            kind.label()
+                        )
+                    } else {
+                        format!(
+                            "Running {} (job #{id}) on a worker thread; inputs may \
+                             be edited, and the result will land labelled STALE if \
+                             they change",
+                            kind.label()
+                        )
+                    });
+                    if ui
+                        .add_enabled(!cancelling, egui::Button::new("Cancel"))
+                        .clicked()
+                    {
+                        state.cancel_job();
+                    }
+                });
+            }
+            if !state.job_status.is_empty() {
+                ui.label(&state.job_status);
+            }
             ui.horizontal(|ui| {
                 ui.label("Export folder:");
                 ui.add(egui::TextEdit::singleline(&mut state.output_dir).desired_width(220.0));
@@ -1602,8 +2254,16 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
         );
                     });
                     ui.horizontal(|ui| {
-                        if ui.button("Solve Sketch, Evaluate Feature Tree & Show 3D").clicked() {
-                            state.run_cad_sketch_and_features();
+                        if ui
+    .add_enabled(
+        state.job_running().is_none(),
+        egui::Button::new("Solve Sketch, Evaluate Feature Tree & Show 3D"),
+    )
+    .clicked()
+{
+    if let Err(e) = state.start_job(WorkbenchJobKind::Cad) {
+        state.job_status = e;
+    }
                         }
                         if state.last_cad_mesh.is_some() && ui.button("Export STL").clicked() {
                             state.export_stl();
@@ -1615,6 +2275,7 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                         sketch_canvas(ui, &state.sketch_points_2d, "m");
                     }
                     if !state.cad_report.is_empty() {
+                        report_freshness_ui(ui, state, WorkbenchJobKind::Cad);
                         ui.monospace(&state.cad_report);
                     }
                     if !state.export_status.is_empty() {
@@ -1645,14 +2306,23 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                         ui.add(egui::DragValue::new(&mut state.sheet_k_factor).speed(0.01).range(0.0..=1.0));
                     });
                     ui.horizontal(|ui| {
-                        if ui.button("Solve Mates, Sheet Metal & Show 3D").clicked() {
-                            state.run_assembly_and_sheet_metal();
+                        if ui
+    .add_enabled(
+        state.job_running().is_none(),
+        egui::Button::new("Solve Mates, Sheet Metal & Show 3D"),
+    )
+    .clicked()
+{
+    if let Err(e) = state.start_job(WorkbenchJobKind::Assembly) {
+        state.job_status = e;
+    }
                         }
                         if !state.last_svg.is_empty() && ui.button("Export 2D Drawing SVG").clicked() {
                             state.export_svg();
                         }
                     });
                     if !state.assembly_report.is_empty() {
+                        report_freshness_ui(ui, state, WorkbenchJobKind::Assembly);
                         ui.monospace(&state.assembly_report);
                     }
                 }
@@ -1691,8 +2361,16 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                         ui.label("J (A/m2):");
                         ui.add(egui::DragValue::new(&mut state.emag_j_a_m2).speed(1000.0).range(1.0..=1.0e9));
                     });
-                    if ui.button("Run CHT + Acoustics + Maxwell EMAG").clicked() {
-                        state.run_multiphysics();
+                    if ui
+    .add_enabled(
+        state.job_running().is_none(),
+        egui::Button::new("Run CHT + Acoustics + Maxwell EMAG"),
+    )
+    .clicked()
+{
+    if let Err(e) = state.start_job(WorkbenchJobKind::Multiphysics) {
+        state.job_status = e;
+    }
                     }
                     if !state.cht_profile_t.is_empty() {
                         let pts = cht_profile_points(
@@ -1710,6 +2388,7 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                         );
                     }
                     if !state.multiphysics_report.is_empty() {
+                        report_freshness_ui(ui, state, WorkbenchJobKind::Multiphysics);
                         ui.monospace(&state.multiphysics_report);
                     }
                 }
@@ -1760,8 +2439,16 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                             });
                         }
                     }
-                    if ui.button("Run LHS + RBF + NSGA-II").clicked() {
-                        state.run_doe_nsga2();
+                    if ui
+    .add_enabled(
+        state.job_running().is_none(),
+        egui::Button::new("Run LHS + RBF + NSGA-II"),
+    )
+    .clicked()
+{
+    if let Err(e) = state.start_job(WorkbenchJobKind::Doe) {
+        state.job_status = e;
+    }
                     }
                     if !state.pareto_points.is_empty() {
                         let pts: Vec<(f64, f64)> = state.pareto_points.iter().map(|p| (p[0], p[1])).collect();
@@ -1779,6 +2466,7 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                         );
                     }
                     if !state.opt_report.is_empty() {
+                        report_freshness_ui(ui, state, WorkbenchJobKind::Doe);
                         ui.monospace(&state.opt_report);
                     }
                 }
@@ -1802,43 +2490,88 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                 .range(CLUSTER_DIM_MIN..=CLUSTER_DIM_MAX),
         );
                     });
-                    if ui.button("Probe Multi-GPU & Show Partition in 3D").clicked() {
-                        state.run_cluster_probe();
+                    if ui
+    .add_enabled(
+        state.job_running().is_none(),
+        egui::Button::new("Probe Multi-GPU & Show Partition in 3D"),
+    )
+    .clicked()
+{
+    if let Err(e) = state.start_job(WorkbenchJobKind::Cluster) {
+        state.job_status = e;
+    }
                     }
                     if !state.cluster_report.is_empty() {
+                        report_freshness_ui(ui, state, WorkbenchJobKind::Cluster);
                         ui.monospace(&state.cluster_report);
                     }
                 }
                 WorkbenchTab::LbmJobs => {
                     ui.label("Job 7: GPU voxelizer vs CPU + marching-cubes surface (shown in 3D view).");
-                    if ui.button("Run Job 7: Voxelize + Surface").clicked() {
-                        state.run_lbm_job7();
+                    if ui
+    .add_enabled(
+        state.job_running().is_none(),
+        egui::Button::new("Run Job 7: Voxelize + Surface"),
+    )
+    .clicked()
+{
+    if let Err(e) = state.start_job(WorkbenchJobKind::LbmJob7) {
+        state.job_status = e;
+    }
                     }
                     if !state.lbm_job7_report.is_empty() {
+                        report_freshness_ui(ui, state, WorkbenchJobKind::LbmJob7);
                         ui.monospace(&state.lbm_job7_report);
                     }
                     ui.separator();
                     ui.label("Job 8: checkpoint save + restart. Hash gate must match exactly.");
-                    if ui.button("Run Job 8: Checkpoint Gate").clicked() {
-                        state.run_lbm_job8();
+                    if ui
+    .add_enabled(
+        state.job_running().is_none(),
+        egui::Button::new("Run Job 8: Checkpoint Gate"),
+    )
+    .clicked()
+{
+    if let Err(e) = state.start_job(WorkbenchJobKind::LbmJob8) {
+        state.job_status = e;
+    }
                     }
                     if !state.lbm_job8_report.is_empty() {
+                        report_freshness_ui(ui, state, WorkbenchJobKind::LbmJob8);
                         ui.monospace(&state.lbm_job8_report);
                     }
                     ui.separator();
                     ui.label("Job 9: slab halo run vs serial + VTK field export into the export folder.");
-                    if ui.button("Run Job 9: Slab + Export").clicked() {
-                        state.run_lbm_job9();
+                    if ui
+    .add_enabled(
+        state.job_running().is_none(),
+        egui::Button::new("Run Job 9: Slab + Export"),
+    )
+    .clicked()
+{
+    if let Err(e) = state.start_job(WorkbenchJobKind::LbmJob9) {
+        state.job_status = e;
+    }
                     }
                     if !state.lbm_job9_report.is_empty() {
+                        report_freshness_ui(ui, state, WorkbenchJobKind::LbmJob9);
                         ui.monospace(&state.lbm_job9_report);
                     }
                     ui.separator();
                     ui.label("Job 10: truth sweep. Final label for all 39 parity rows.");
-                    if ui.button("Run Job 10: Truth Sweep").clicked() {
-                        state.run_lbm_job10();
+                    if ui
+    .add_enabled(
+        state.job_running().is_none(),
+        egui::Button::new("Run Job 10: Truth Sweep"),
+    )
+    .clicked()
+{
+    if let Err(e) = state.start_job(WorkbenchJobKind::LbmJob10) {
+        state.job_status = e;
+    }
                     }
                     if !state.lbm_job10_report.is_empty() {
+                        report_freshness_ui(ui, state, WorkbenchJobKind::LbmJob10);
                         ui.monospace(&state.lbm_job10_report);
                     }
                 }
@@ -1848,34 +2581,54 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                     );
                     ui.horizontal(|ui| {
                         if ui
-                            .button("Run Q Window (2-D slice)")
+                            .add_enabled(
+                                state.job_running().is_none(),
+                                egui::Button::new("Run Q Window (2-D slice)"),
+                            )
                             .on_hover_text(
                                 "One lattice plane; Q from the 2-D reduction. Fast.",
                             )
                             .clicked()
                         {
-                            state.run_q_window();
+                            if let Err(e) = state.start_job(WorkbenchJobKind::QWindow) {
+                                state.job_status = e;
+                            }
                         }
                         if ui
-                            .button("Run Q Window (3-D field)")
+                            .add_enabled(
+                                state.job_running().is_none(),
+                                egui::Button::new("Run Q Window (3-D field)"),
+                            )
                             .on_hover_text(
-                                "nz = 24 lattice, full 3x3 velocity-gradient tensor on the CPU                                  kernel. Takes a few seconds.",
+                                "nz = 24 lattice, full 3x3 velocity-gradient tensor on the CPU kernel. Takes a few seconds.",
                             )
                             .clicked()
                         {
-                            state.run_q_window_3d();
+                            if let Err(e) = state.start_job(WorkbenchJobKind::QWindow3d) {
+                                state.job_status = e;
+                            }
                         }
                     });
                     if !state.q_report.is_empty() {
+                        report_freshness_ui(ui, state, WorkbenchJobKind::QWindow);
                         ui.monospace(&state.q_report);
                     }
                 }
                 WorkbenchTab::ClusterWindow => {
                     ui.label("Rows 30-32: stats overlay + multi-GPU slabs + field dump written into the export folder.");
-                    if ui.button("Run Cluster Window").clicked() {
-                        state.run_cluster_window();
+                    if ui
+    .add_enabled(
+        state.job_running().is_none(),
+        egui::Button::new("Run Cluster Window"),
+    )
+    .clicked()
+{
+    if let Err(e) = state.start_job(WorkbenchJobKind::ClusterWindow) {
+        state.job_status = e;
+    }
                     }
                     if !state.cluster_window_report.is_empty() {
+                        report_freshness_ui(ui, state, WorkbenchJobKind::ClusterWindow);
                         ui.monospace(&state.cluster_window_report);
                     }
                 }
@@ -2384,5 +3137,150 @@ mod tests {
 
         // No solve, no curve.
         assert!(cht_profile_points(&[], 0.005).is_empty());
+    }
+
+    /// Rank 5: a report describes the inputs that produced it. Editing an
+    /// input afterwards must label the retained report STALE, never leave it
+    /// reading as current; an unrelated tab's input must not stale it.
+    #[test]
+    fn editing_inputs_stales_the_retained_report() {
+        let mut st = WorkbenchState::default();
+        assert_eq!(
+            st.report_freshness(WorkbenchJobKind::Cad),
+            ReportFreshness::NoReport
+        );
+        st.run_cad_sketch_and_features();
+        assert_eq!(
+            st.report_freshness(WorkbenchJobKind::Cad),
+            ReportFreshness::Current
+        );
+        st.doe_samples += 1;
+        assert_eq!(
+            st.report_freshness(WorkbenchJobKind::Cad),
+            ReportFreshness::Current,
+            "an unrelated tab's input does not stale the CAD report"
+        );
+        st.sketch_leg_a += 0.5;
+        assert_eq!(
+            st.report_freshness(WorkbenchJobKind::Cad),
+            ReportFreshness::Stale
+        );
+        // A report with no recorded inputs is freshness-unknown, not current.
+        st.opt_report = "hand-written".to_string();
+        assert_eq!(
+            st.report_freshness(WorkbenchJobKind::Doe),
+            ReportFreshness::Unknown
+        );
+    }
+
+    /// Rank 5: runs happen on a worker from a snapshot. An edit during the
+    /// run ingests the result labelled stale; a second submit while one is
+    /// running is refused by name.
+    #[test]
+    fn a_job_runs_off_thread_and_an_edit_during_it_ingests_stale() {
+        let mut st = WorkbenchState::default();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let id = st
+            .start_job_with(WorkbenchJobKind::Cad, move |snapshot| {
+                let _ = release_rx.recv();
+                snapshot.cad_report = "worker report".to_string();
+            })
+            .expect("first submit starts");
+        assert!(st.job_running().is_some());
+        let refused = st
+            .start_job(WorkbenchJobKind::Doe)
+            .expect_err("one workbench job at a time");
+        assert!(refused.contains("already running"), "{refused}");
+        st.sketch_leg_b += 1.0;
+        release_tx.send(()).unwrap();
+        for _ in 0..200 {
+            if st.poll_job() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(st.job_running().is_none(), "job {id} finished");
+        assert_eq!(st.cad_report, "worker report");
+        assert_eq!(
+            st.report_freshness(WorkbenchJobKind::Cad),
+            ReportFreshness::Stale,
+            "the report describes the spawn snapshot, not the edited inputs"
+        );
+        assert!(st.job_status.contains("STALE"), "{}", st.job_status);
+    }
+
+    /// Rank 5: cancel is finish-then-discard. The previous report and its
+    /// freshness survive; the cancelled result is never ingested.
+    #[test]
+    fn cancelling_a_job_discards_its_result() {
+        let mut st = WorkbenchState::default();
+        st.run_cad_sketch_and_features();
+        let before = st.cad_report.clone();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        st.start_job_with(WorkbenchJobKind::Cad, move |snapshot| {
+            let _ = release_rx.recv();
+            snapshot.cad_report = "cancelled report".to_string();
+        })
+        .expect("submit starts");
+        assert!(st.cancel_job());
+        let (_, _, cancelling) = st.job_running().expect("still running");
+        assert!(cancelling, "typed Cancelling state, not a silent flag");
+        release_tx.send(()).unwrap();
+        for _ in 0..200 {
+            if st.poll_job() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(st.cad_report, before, "Ok-after-cancel is discarded");
+        assert_eq!(
+            st.report_freshness(WorkbenchJobKind::Cad),
+            ReportFreshness::Current
+        );
+        assert!(st.job_status.contains("cancelled"), "{}", st.job_status);
+    }
+
+    /// Rank 5: a panicking worker is a named Failed, never a stranded
+    /// Running, and the previous report is retained.
+    #[test]
+    fn a_panicking_job_fails_by_name_and_keeps_the_old_report() {
+        let mut st = WorkbenchState {
+            cad_report: "previous".to_string(),
+            ..Default::default()
+        };
+        st.start_job_with(WorkbenchJobKind::Cad, |_| panic!("boom-marker"))
+            .expect("submit starts");
+        for _ in 0..200 {
+            if st.poll_job() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(st.job_running().is_none());
+        assert_eq!(st.cad_report, "previous");
+        assert!(st.job_status.contains("failed"), "{}", st.job_status);
+        assert!(st.job_status.contains("boom-marker"), "{}", st.job_status);
+    }
+
+    /// Rank 5: exporting a mesh whose inputs moved is refused by name
+    /// instead of writing geometry the panel no longer shows.
+    #[test]
+    fn exporting_a_stale_mesh_is_refused() {
+        let mut st = WorkbenchState {
+            output_dir: temp_subdir("stale-export"),
+            ..Default::default()
+        };
+        st.run_cad_sketch_and_features();
+        assert!(st.last_cad_mesh.is_some());
+        st.extrude_depth_m += 0.25;
+        st.export_stl();
+        assert!(st.export_status.contains("STALE"), "{}", st.export_status);
+        assert!(
+            !std::path::Path::new(&st.output_dir)
+                .join("workbench_export.stl")
+                .exists(),
+            "no file written for a stale mesh"
+        );
+        std::fs::remove_dir_all(&st.output_dir).ok();
     }
 }

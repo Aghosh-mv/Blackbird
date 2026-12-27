@@ -40,8 +40,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use blackbird_ext_abi::{UiOverlayOutput, UiSpec, UiWidget};
 use blackbird_ext_host::live_host::{loaded_live_steppers, LiveStepperChoice, SharedLiveHost};
+use blackbird_core::CancelToken;
 use blackbird_ext_host::{
-    BootProfile, BootReport, CapabilityKind, ExtensionRegistry, ExtensionState,
+    BootProfile, BootReport, CapabilityKind, ExtHostError, ExtensionRegistry, ExtensionState,
 };
 use eframe::egui;
 
@@ -134,10 +135,22 @@ pub fn parse_color_lut(answer: &[u8]) -> Result<Vec<[u8; 4]>, String> {
     Ok(out)
 }
 
+/// How a build ended without a report: the user cancelled it, or it
+/// failed. Kept typed so a cancel is never logged as a build failure and
+/// never triggers a reload.
+enum BuildFailure {
+    Cancelled,
+    Failed(String),
+}
+
 /// A build running on a worker thread.
 struct BuildJob {
     dir: PathBuf,
-    rx: Receiver<Result<String, String>>,
+    rx: Receiver<Result<String, BuildFailure>>,
+    /// Cancelling kills the cargo child (see
+    /// `build_extension_cancellable`); the job stays in the typed
+    /// Cancelling state until the worker actually answers.
+    cancel: CancelToken,
 }
 
 /// Everything the Extensions Manager window owns.
@@ -557,11 +570,17 @@ impl ExtensionsManager {
         }
         let (tx, rx) = channel();
         let opts = blackbird_ext_host::BuildOptions::default();
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
         let thread_dir = dir.clone();
         std::thread::Builder::new()
             .name("bb-ext-build".to_string())
             .spawn(move || {
-                let result = blackbird_ext_host::build_extension(&thread_dir, &opts)
+                let result = blackbird_ext_host::build_extension_cancellable(
+                    &thread_dir,
+                    &opts,
+                    &worker_cancel,
+                )
                     .map(|report| {
                         format!(
                             "built {} ({} bytes, {} pins{})",
@@ -575,7 +594,10 @@ impl ExtensionsManager {
                             }
                         )
                     })
-                    .map_err(|e| e.to_string());
+                    .map_err(|e| match e {
+                        ExtHostError::Cancelled { .. } => BuildFailure::Cancelled,
+                        other => BuildFailure::Failed(other.to_string()),
+                    });
                 // The receiver may be gone if the window closed; that is not
                 // an error, the build already happened on disk.
                 let _ = tx.send(result);
@@ -583,7 +605,31 @@ impl ExtensionsManager {
             .expect("spawning the extension build thread");
         self.status = format!("building {}", dir.display());
         self.log.push(format!("build {}", dir.display()));
-        self.build = Some(BuildJob { dir, rx });
+        self.build = Some(BuildJob { dir, rx, cancel });
+    }
+
+    /// Requests cancellation of the running build, if any. The cargo
+    /// child is killed by the worker; the job reads Cancelling until the
+    /// worker answers, and a cancelled build is never reloaded.
+    pub fn cancel_build(&mut self) -> bool {
+        let Some(job) = &self.build else {
+            return false;
+        };
+        if job.cancel.is_cancelled() {
+            return false;
+        }
+        job.cancel.cancel();
+        self.status = format!("cancelling build of {}…", job.dir.display());
+        self.log
+            .push(format!("cancel build {}", job.dir.display()));
+        true
+    }
+
+    /// `(dir, cancelling)` while a build runs, for the status row.
+    pub fn build_running(&self) -> Option<(PathBuf, bool)> {
+        self.build
+            .as_ref()
+            .map(|job| (job.dir.clone(), job.cancel.is_cancelled()))
     }
 
     /// Collects a finished build, reloading the extension when it succeeded.
@@ -592,6 +638,22 @@ impl ExtensionsManager {
             return;
         };
         match job.rx.try_recv() {
+            Ok(Ok(_message)) if job.cancel.is_cancelled() => {
+                // The build finished just as the user cancelled: discard
+                // the outcome and do not reload. (The artefact/pins may
+                // already be on disk; the loaded extension is unchanged
+                // until an explicit reload, and the log says so.)
+                let dir = job.dir.clone();
+                self.build = None;
+                self.status = format!(
+                    "build of {} cancelled; not reloaded",
+                    dir.display()
+                );
+                self.log.push(format!(
+                    "build cancelled {} (finished as cancel landed; not reloaded)",
+                    dir.display()
+                ));
+            }
             Ok(Ok(message)) => {
                 let dir = job.dir.clone();
                 self.build = None;
@@ -619,7 +681,14 @@ impl ExtensionsManager {
                     }
                 }
             }
-            Ok(Err(message)) => {
+            Ok(Err(BuildFailure::Cancelled)) => {
+                let dir = job.dir.clone();
+                self.build = None;
+                self.status = format!("build of {} cancelled", dir.display());
+                self.log
+                    .push(format!("build cancelled {}", dir.display()));
+            }
+            Ok(Err(BuildFailure::Failed(message))) => {
                 self.build = None;
                 self.status = message.clone();
                 self.log.push(format!("build failed: {message}"));
@@ -663,6 +732,22 @@ impl ExtensionsManager {
                         ui.colored_label(Tokens::DARK.modded, "MODDED");
                     }
                 });
+                if let Some((dir, cancelling)) = self.build_running() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(if cancelling {
+                            format!("Cancelling build of {}…", dir.display())
+                        } else {
+                            format!("Building {}…", dir.display())
+                        });
+                        if ui
+                            .add_enabled(!cancelling, egui::Button::new("Cancel build"))
+                            .clicked()
+                        {
+                            self.cancel_build();
+                        }
+                    });
+                }
                 ui.separator();
                 match self.tab {
                     ManagerTab::Extensions => self.show_extensions(ui, running_build),

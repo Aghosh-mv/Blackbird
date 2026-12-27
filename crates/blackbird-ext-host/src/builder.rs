@@ -51,10 +51,12 @@
 //! `powershell -File`, so the wrapper is invoked the way its author intended
 //! instead of being handed to `CreateProcess` as an unopenable file.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
+use blackbird_core::CancelToken;
 use blackbird_ext_abi::{BackendKind, ExtFilePin, ExtensionManifest};
 
 use crate::declarative::DeclarativePack;
@@ -133,11 +135,33 @@ pub struct BuildReport {
 /// The manifest is validated first, so a build never produces an artefact for
 /// an extension the host would refuse to load anyway.
 pub fn build_extension(dir: &Path, opts: &BuildOptions) -> Result<BuildReport, ExtHostError> {
+    build_extension_cancellable(dir, opts, &CancelToken::never())
+}
+
+/// [`build_extension`] with cooperative cancellation.
+///
+/// The token is checked before any work, while the cargo child runs (the
+/// child is killed, not waited out), and again before the artefact is
+/// copied and the manifest pins are rewritten — so a cancelled build
+/// leaves `extension.json` and the entry artefact exactly as they were,
+/// and a caller can never reload half-built bytes believing they are the
+/// new build. Cancellation is the typed [`ExtHostError::Cancelled`],
+/// never a generic backend failure.
+pub fn build_extension_cancellable(
+    dir: &Path,
+    opts: &BuildOptions,
+    cancel: &CancelToken,
+) -> Result<BuildReport, ExtHostError> {
     let started = Instant::now();
     let manifest_path = dir.join(MANIFEST_NAME);
     let text = read_text(&manifest_path)?;
     let mut manifest =
         ExtensionManifest::from_json_str(&text, &manifest_path.display().to_string())?;
+    if cancel.is_cancelled() {
+        return Err(ExtHostError::Cancelled {
+            id: manifest.id.clone(),
+        });
+    }
     let entry_name = match (&manifest.backend, &manifest.entry) {
         (BackendKind::Builtin, _) => {
             return Err(ExtHostError::Backend {
@@ -256,19 +280,22 @@ pub fn build_extension(dir: &Path, opts: &BuildOptions) -> Result<BuildReport, E
                     .join(" ")
             );
             command_line = Some(rendered.clone());
-            let output = Command::new(&program)
-                .args(&args)
-                .current_dir(dir)
-                .output()
-                .map_err(|e| ExtHostError::Backend {
-                    id: manifest.id.clone(),
-                    backend: manifest.backend.as_str().to_string(),
-                    reason: format!(
-                        "could not run `{rendered}`: {e}. On this repository's Windows host, \
-                         point BLACKBIRD_CARGO_WRAPPER at `scripts\\cargo-msvc.ps1` or \
-                         `bb-tools\\ct.cmd`."
-                    ),
-                })?;
+            let output = run_cargo_cancellable(&program, &args, dir, cancel).map_err(|e| {
+                match e {
+                    CargoRunError::Cancelled => ExtHostError::Cancelled {
+                        id: manifest.id.clone(),
+                    },
+                    CargoRunError::Spawn(e) => ExtHostError::Backend {
+                        id: manifest.id.clone(),
+                        backend: manifest.backend.as_str().to_string(),
+                        reason: format!(
+                            "could not run `{rendered}`: {e}. On this repository's Windows host, \
+                             point BLACKBIRD_CARGO_WRAPPER at `scripts\\cargo-msvc.ps1` or \
+                             `bb-tools\\ct.cmd`."
+                        ),
+                    },
+                }
+            })?;
             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
             if !output.status.success() {
@@ -323,6 +350,14 @@ pub fn build_extension(dir: &Path, opts: &BuildOptions) -> Result<BuildReport, E
             }
         }
         BackendKind::Builtin => unreachable!("handled above"),
+    }
+
+    // A cancel that landed while cargo was finishing must not copy the
+    // artefact or rewrite pins: the entry file stays the previous build.
+    if cancel.is_cancelled() {
+        return Err(ExtHostError::Cancelled {
+            id: manifest.id.clone(),
+        });
     }
 
     // Copy the artefact to the name the manifest states, so the host reads
@@ -402,6 +437,93 @@ pub fn build_extension(dir: &Path, opts: &BuildOptions) -> Result<BuildReport, E
         command: command_line,
         duration_ms: started.elapsed().as_millis(),
         notes,
+    })
+}
+
+/// How often a running cargo child is checked against the cancel token.
+const CARGO_CANCEL_POLL: Duration = Duration::from_millis(20);
+
+enum CargoRunError {
+    Cancelled,
+    Spawn(std::io::Error),
+}
+
+/// Runs cargo, killing the child when `cancel` is set.
+///
+/// Stdout/stderr are drained on reader threads: cargo's JSON message
+/// stream can exceed a pipe buffer, and a child blocked writing to a full
+/// pipe would never exit for `try_wait` to observe. On cancel the child
+/// is killed and reaped before returning, so no orphan compiler keeps
+/// writing into the extension's target tree after the caller moved on.
+/// (Grandchildren cargo itself spawned, e.g. rustc, are cargo's to reap;
+/// killing cargo stops the build from producing or copying an artefact.)
+fn run_cargo_cancellable(
+    program: &Path,
+    args: &[String],
+    dir: &Path,
+    cancel: &CancelToken,
+) -> Result<std::process::Output, CargoRunError> {
+    if cancel.is_cancelled() {
+        return Err(CargoRunError::Cancelled);
+    }
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(CargoRunError::Spawn)?;
+    let mut stdout_pipe = child.stdout.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if cancel.is_cancelled() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // Do not join the reader threads: a grandchild the
+                    // child spawned (rustc under cargo, `sleep` under a
+                    // wrapper script) inherits the pipes and would keep
+                    // them open long after the child died, turning the
+                    // cancel back into a wait. The readers are detached;
+                    // they end when the pipes finally close and their
+                    // buffers are dropped with them.
+                    drop(stdout_reader);
+                    drop(stderr_reader);
+                    return Err(CargoRunError::Cancelled);
+                }
+                std::thread::sleep(CARGO_CANCEL_POLL);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(stdout_reader);
+                drop(stderr_reader);
+                return Err(CargoRunError::Spawn(e));
+            }
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
     })
 }
 
@@ -771,5 +893,114 @@ mod tests {
         .unwrap();
         assert_eq!(program, PathBuf::from("cargo"));
         assert!(prefix.is_empty());
+    }
+
+    /// Rank 5: a build cancelled before it starts does no work and rewrites
+    /// no pins; the refusal is typed, not a generic backend failure.
+    #[test]
+    fn a_pre_cancelled_build_does_no_work() {
+        let dir = temp("pre-cancelled");
+        write_manifest(&dir, "user.pack.table");
+        std::fs::write(
+            dir.join("pack.json"),
+            r#"{"data": {"user.pack.table": {"k": 1}}}"#,
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(dir.join(MANIFEST_NAME)).unwrap();
+        let cancel = blackbird_core::CancelToken::new();
+        cancel.cancel();
+        let err = build_extension_cancellable(&dir, &BuildOptions::default(), &cancel)
+            .expect_err("cancelled before start");
+        assert!(
+            matches!(err, ExtHostError::Cancelled { .. }),
+            "typed cancellation, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_NAME)).unwrap(),
+            before,
+            "no pin rewrite after a cancel"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Rank 5: cancelling during the cargo run kills the child instead of
+    /// waiting for it, and leaves the manifest untouched.
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_during_cargo_kills_the_child() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("cancel-cargo");
+        let manifest = ExtensionManifest {
+            schema_version: EXT_SCHEMA_VERSION.to_string(),
+            abi_version: EXT_ABI_VERSION,
+            id: "user.native".to_string(),
+            name: "Native".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            backend: BackendKind::Native,
+            entry: Some("libuser_native.so".to_string()),
+            capabilities: Vec::new(),
+            memory_budget_mb: None,
+            vram_budget_mb: None,
+            files: Vec::new(),
+            license: None,
+            authors: Vec::new(),
+        };
+        std::fs::write(
+            dir.join(MANIFEST_NAME),
+            format!("{}\n", manifest.to_json_string().unwrap()),
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(dir.join(MANIFEST_NAME)).unwrap();
+        // A fake cargo that announces itself, then sleeps far past the test.
+        let marker = dir.join("cargo-started");
+        let script = dir.join("fake-cargo.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\nsleep 60\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cancel = blackbird_core::CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let worker_dir = dir.clone();
+        let worker = std::thread::spawn(move || {
+            build_extension_cancellable(
+                &worker_dir,
+                &BuildOptions {
+                    cargo: Some(script),
+                    ..BuildOptions::default()
+                },
+                &worker_cancel,
+            )
+        });
+        for _ in 0..200 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "fake cargo started");
+        let started = std::time::Instant::now();
+        cancel.cancel();
+        let err = worker
+            .join()
+            .expect("build thread")
+            .expect_err("cancelled during cargo");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "child killed, not waited out: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(err, ExtHostError::Cancelled { .. }),
+            "typed cancellation, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(MANIFEST_NAME)).unwrap(),
+            before,
+            "no pin rewrite after a cancel"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

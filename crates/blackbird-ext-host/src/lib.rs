@@ -72,7 +72,7 @@ pub use blackbird_ext_abi::{
     EXT_ABI_VERSION, EXT_SCHEMA_VERSION, SEALED_TARGETS,
 };
 
-pub use builder::{build_extension, BuildOptions, BuildReport};
+pub use builder::{build_extension, build_extension_cancellable, BuildOptions, BuildReport};
 pub use declarative::{DeclarativePack, KernelRecord};
 pub use registry::{
     BootProfile, BootReport, DiscoveryRoot, ExtensionBackend, ExtensionDetail, ExtensionEntry,
@@ -204,6 +204,13 @@ pub enum ExtHostError {
 
     #[error("extension `{id}` is not known to this host: {remedy}")]
     UnknownExtension { id: String, remedy: String },
+
+    /// The caller cancelled the operation through its
+    /// [`blackbird_core::CancelToken`]. Typed so a UI can tell "the user
+    /// stopped this" from "this failed": a cancelled build must never be
+    /// reloaded or reported as a failure of the extension itself.
+    #[error("build of extension `{id}` was cancelled")]
+    Cancelled { id: String },
 
     #[error("extension `{id}` is `{state}`: {remedy}")]
     BadState {
