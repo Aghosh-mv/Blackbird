@@ -744,6 +744,67 @@ impl WorkflowResults {
                     .to_string(),
             ));
         }
+        // Bind face_bindings to the embedded scene: it is the only
+        // top-level results block covered by no hash, and the sole
+        // producer persists the BTreeMap values of the CAD-face
+        // mapping — non-empty (a fixed face must resolve), ascending
+        // unique kernel_face_id, unique claimed surface_group, and
+        // node_count exactly the embedded mesh node set for that
+        // group (non-empty nodes; the producer refuses a group with
+        // no nodes). Confidence/tolerance/errors are deliberately
+        // not bound here. Accept-or-fix (decision pending): the
+        // ascending-order pin — drop it if set semantics are
+        // preferred over producer order.
+        if self.face_bindings.is_empty() {
+            return Err(invalid(
+                "face_bindings is empty; a saved workflow result always \
+                 binds at least the fixed face to a surface group"
+                    .to_string(),
+            ));
+        }
+        let mut claimed_groups: Vec<&str> = Vec::new();
+        for (index, binding) in self.face_bindings.iter().enumerate() {
+            if index > 0 && binding.kernel_face_id <= self.face_bindings[index - 1].kernel_face_id {
+                return Err(invalid(format!(
+                    "face_bindings kernel_face_id {} at index {index} does not \
+                     strictly ascend past {}; the producer persists bindings \
+                     in ascending kernel_face_id order",
+                    binding.kernel_face_id,
+                    self.face_bindings[index - 1].kernel_face_id
+                )));
+            }
+            if claimed_groups.contains(&binding.surface_group.as_str()) {
+                return Err(invalid(format!(
+                    "face_bindings surface_group '{}' is claimed by more than \
+                     one kernel face; each surface group binds one face",
+                    binding.surface_group
+                )));
+            }
+            claimed_groups.push(binding.surface_group.as_str());
+            let nodes = self
+                .scene
+                .mesh
+                .node_sets
+                .get(&binding.surface_group)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "face_bindings surface_group '{}' (kernel face {}) has \
+                         no node set in the embedded scene mesh",
+                        binding.surface_group, binding.kernel_face_id
+                    ))
+                })?;
+            if nodes.is_empty() || binding.node_count != nodes.len() {
+                return Err(invalid(format!(
+                    "face_bindings node_count {} for surface_group '{}' \
+                     (kernel face {}) does not match the {} nodes in the \
+                     embedded scene mesh node set",
+                    binding.node_count,
+                    binding.surface_group,
+                    binding.kernel_face_id,
+                    nodes.len()
+                )));
+            }
+        }
         // Bind the failure block to its inputs: it is covered by no
         // hash, and the sole producer assesses the element stresses
         // under FailurePolicy::default() (VonMisesYield, no required
@@ -4323,6 +4384,42 @@ mod tests {
                 "provenance-yield-missing",
                 &(|v: &mut serde_json::Value| {
                     v["provenance"]["material"]["yield_strength_pa"] = serde_json::Value::Null;
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            // Face-bindings binding: the top-level face_bindings block
+            // is covered by no hash; the sole producer persists the
+            // BTreeMap values of the CAD-face mapping (non-empty,
+            // ascending unique kernel_face_id, unique surface_group,
+            // node_count == the embedded mesh node set for the group).
+            (
+                "face-bindings-emptied",
+                &(|v: &mut serde_json::Value| {
+                    v["face_bindings"] = serde_json::json!([]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-invented-group",
+                &(|v: &mut serde_json::Value| {
+                    v["face_bindings"][0]["surface_group"] = serde_json::json!("invented_group");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-node-count-999",
+                &(|v: &mut serde_json::Value| {
+                    v["face_bindings"][0]["node_count"] = serde_json::json!(999);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-duplicated",
+                &(|v: &mut serde_json::Value| {
+                    let first = v["face_bindings"][0].clone();
+                    v["face_bindings"].as_array_mut().unwrap().push(first);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-reordered",
+                &(|v: &mut serde_json::Value| {
+                    v["face_bindings"].as_array_mut().unwrap().reverse();
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
         ] {
