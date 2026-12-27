@@ -431,7 +431,7 @@ enum Commands {
         #[arg(long)]
         cases: Option<String>,
         /// List the verify groups and exit without running anything
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["group", "cases"])]
         list_groups: bool,
     },
     /// Step a live solver headlessly and print one JSON frame per step

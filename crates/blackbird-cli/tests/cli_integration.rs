@@ -4878,3 +4878,41 @@ fn vlm_refuses_ignored_flags_by_name() {
         "vlm full gust",
     );
 }
+
+#[test]
+fn verify_list_groups_refuses_ignored_group_and_cases_by_name() {
+    let dir = temp_dir("verify-list-groups-conflicts");
+    // --list-groups runs nothing, so --group/--cases selecting what runs
+    // must be refused by name (clap exit 2), not silently ignored while
+    // every group is printed.
+    for (args, named) in [
+        (
+            vec!["verify", "--list-groups", "--group", "banana"],
+            vec!["--list-groups", "--group"],
+        ),
+        (
+            vec!["verify", "--list-groups", "--cases", "banana"],
+            vec!["--list-groups", "--cases"],
+        ),
+        (
+            vec!["verify", "--group", "banana", "--list-groups"],
+            vec!["--list-groups", "--group"],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} should exit 2\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for name in named {
+            assert!(err.contains(name), "{args:?} stderr names {name}: {err}");
+        }
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Positive control: --list-groups alone still lists and exits 0.
+    assert_ok(&run(&dir, &["verify", "--list-groups"]), "verify --list-groups");
+}
