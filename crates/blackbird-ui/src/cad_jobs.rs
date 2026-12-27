@@ -65,9 +65,9 @@ impl std::fmt::Display for JobId {
     }
 }
 
-/// What a job does. Only `Analysis`/`MeshStudy` spawn from this module today;
-/// the other kinds exist so the registry class table is complete before the
-/// remaining heavy workers move under it (PR-36b follow-up).
+/// What a job does. `Analysis`/`MeshStudy` spawn from this module; the
+/// shell, workbench and extensions owners register their heavy workers
+/// under the same registry (PR-36b, docs/SHELL_REGISTRY.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
@@ -78,6 +78,8 @@ pub enum JobKind {
     SceneSolve,
     DemoSuite,
     VerifyGroups,
+    WorkbenchRun,
+    ExtensionBuild,
 }
 
 impl JobKind {
@@ -90,6 +92,8 @@ impl JobKind {
             Self::SceneSolve => "scene solve",
             Self::DemoSuite => "demo suite",
             Self::VerifyGroups => "verify groups",
+            Self::WorkbenchRun => "workbench run",
+            Self::ExtensionBuild => "extension build",
         }
     }
 
@@ -100,7 +104,11 @@ impl JobKind {
             Self::Analysis | Self::MeshStudy | Self::ExactRecompute | Self::BracketRefresh => {
                 JobClass::HeavyExternal
             }
-            Self::SceneSolve | Self::DemoSuite | Self::VerifyGroups => JobClass::HeavyCpu,
+            Self::SceneSolve
+            | Self::DemoSuite
+            | Self::VerifyGroups
+            | Self::WorkbenchRun
+            | Self::ExtensionBuild => JobClass::HeavyCpu,
         }
     }
 }
@@ -626,6 +634,8 @@ pub struct AdmissionPolicy {
     pub queue_cap: usize,
     /// `true`: excess submissions queue FIFO. `false`: refuse by name.
     pub queue_enabled: bool,
+    /// Bounded registry history (outcomes retained, oldest dropped).
+    pub history_cap: usize,
 }
 
 impl Default for AdmissionPolicy {
@@ -635,6 +645,7 @@ impl Default for AdmissionPolicy {
             heavy_cpu: 1,
             queue_cap: 8,
             queue_enabled: true,
+            history_cap: 20,
         }
     }
 }
@@ -653,6 +664,7 @@ pub struct JobRegistry {
     policy: AdmissionPolicy,
     running: Vec<(JobId, JobClass)>,
     queued: VecDeque<(JobId, JobClass)>,
+    history: VecDeque<JobRecord>,
 }
 
 impl JobRegistry {
@@ -661,6 +673,7 @@ impl JobRegistry {
             policy,
             running: Vec::new(),
             queued: VecDeque::new(),
+            history: VecDeque::new(),
         }
     }
 
@@ -677,6 +690,14 @@ impl JobRegistry {
     }
 
     pub fn admit(&mut self, id: JobId, class: JobClass) -> Admission {
+        if self.is_running(id) || self.is_queued(id) {
+            return Admission::Refused {
+                reason: format!(
+                    "job {id} refused: already admitted to the registry; \
+                     a job id takes exactly one slot"
+                ),
+            };
+        }
         if self.running_in_class(class) < self.class_limit(class) {
             self.running.push((id, class));
             return Admission::Running;
@@ -708,6 +729,11 @@ impl JobRegistry {
     /// Marks a running job finished; returns queued jobs promoted to Running
     /// (FIFO within each class whose slot freed).
     pub fn finish(&mut self, id: JobId) -> Vec<JobId> {
+        if !self.is_running(id) {
+            // Unknown/already-finished id: no slot freed, so no promotion
+            // may be manufactured from a bogus finish.
+            return Vec::new();
+        }
         self.running.retain(|(running_id, _)| *running_id != id);
         let mut promoted = Vec::new();
         let mut still_queued = VecDeque::new();
@@ -747,6 +773,104 @@ impl JobRegistry {
             .iter()
             .position(|(queued_id, _)| *queued_id == id)
             .map(|index| index + 1)
+    }
+
+    pub fn is_queued(&self, id: JobId) -> bool {
+        self.queued.iter().any(|(queued_id, _)| *queued_id == id)
+    }
+
+    pub fn running_ids(&self) -> Vec<JobId> {
+        self.running.iter().map(|(id, _)| *id).collect()
+    }
+
+    pub fn queued_ids(&self) -> Vec<JobId> {
+        self.queued.iter().map(|(id, _)| *id).collect()
+    }
+
+    /// Records one job outcome in the bounded registry history. Every
+    /// admitted job lands here exactly once (completed / stale / failed /
+    /// cancelled / refused); failures never overwrite freshness state,
+    /// which owners keep separately.
+    pub fn record(&mut self, record: JobRecord) {
+        push_job_record(&mut self.history, self.policy.history_cap, record);
+    }
+
+    pub fn history(&self) -> Vec<JobRecord> {
+        self.history.iter().cloned().collect()
+    }
+}
+
+/// The one shell-owned admission authority, shared by every heavy-job
+/// owner (CAD panel, scene solve, demo suite, verify groups, workbench,
+/// extension builds). Cloning shares the same registry — that is the
+/// point: a HeavyCpu slot taken by the workbench queues a scene solve,
+/// and a slot freed by any owner promotes the next queued job of that
+/// class, which its owner observes on poll (`is_running`).
+#[derive(Debug, Clone)]
+pub struct SharedJobRegistry {
+    inner: Arc<Mutex<JobRegistry>>,
+}
+
+impl Default for SharedJobRegistry {
+    fn default() -> Self {
+        Self::new(AdmissionPolicy::default())
+    }
+}
+
+impl SharedJobRegistry {
+    pub fn new(policy: AdmissionPolicy) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(JobRegistry::new(policy))),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, JobRegistry> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// True when both handles are the same registry instance.
+    pub fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub fn admit(&self, id: JobId, class: JobClass) -> Admission {
+        self.lock().admit(id, class)
+    }
+
+    pub fn finish(&self, id: JobId) -> Vec<JobId> {
+        self.lock().finish(id)
+    }
+
+    pub fn cancel_queued(&self, id: JobId) -> bool {
+        self.lock().cancel_queued(id)
+    }
+
+    pub fn is_running(&self, id: JobId) -> bool {
+        self.lock().is_running(id)
+    }
+
+    pub fn is_queued(&self, id: JobId) -> bool {
+        self.lock().is_queued(id)
+    }
+
+    pub fn queue_position(&self, id: JobId) -> Option<usize> {
+        self.lock().queue_position(id)
+    }
+
+    pub fn running_count(&self) -> usize {
+        self.lock().running_count()
+    }
+
+    pub fn queued_count(&self) -> usize {
+        self.lock().queued_count()
+    }
+
+    pub fn record(&self, record: JobRecord) {
+        self.lock().record(record);
+    }
+
+    pub fn history(&self) -> Vec<JobRecord> {
+        self.lock().history()
     }
 }
 
@@ -813,6 +937,23 @@ pub struct JobRecord {
 }
 
 impl JobRecord {
+    /// A record for owners without a CAD snapshot (shell/workbench/
+    /// extension jobs): hashes are empty, never invented.
+    pub fn new(id: JobId, kind: JobKind, outcome: &str, message: Option<String>) -> Self {
+        Self {
+            id,
+            kind,
+            geometry_hash_short: String::new(),
+            setup_hash_short: String::new(),
+            started_unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            outcome: outcome.to_string(),
+            message,
+        }
+    }
+
     pub fn from_snapshot(snapshot: &JobSnapshot, outcome: &str, message: Option<String>) -> Self {
         Self {
             id: snapshot.id,
@@ -973,6 +1114,7 @@ mod tests {
             heavy_cpu: 1,
             queue_cap: 2,
             queue_enabled: true,
+            history_cap: 20,
         });
         let a = JobId::next();
         let b = JobId::next();
@@ -1064,5 +1206,44 @@ mod tests {
             ),
             "expected honest failure when kernel/part missing, got {final_stage:?}"
         );
+    }
+
+    #[test]
+    fn shared_registry_is_one_admission_authority_across_owners() {
+        let shell = SharedJobRegistry::default();
+        let panel = shell.clone();
+        assert!(shell.same_instance(&panel));
+        let solve = JobId::next();
+        let workbench = JobId::next();
+        let build = JobId::next();
+        assert_eq!(shell.admit(solve, JobKind::SceneSolve.class()), Admission::Running);
+        // Same HeavyCpu class through a different owner handle queues FIFO.
+        assert_eq!(panel.admit(workbench, JobKind::WorkbenchRun.class()), Admission::Queued { position: 1 });
+        assert_eq!(panel.admit(build, JobKind::ExtensionBuild.class()), Admission::Queued { position: 2 });
+        assert!(panel.is_queued(workbench));
+        // Duplicate admission and unknown finish are named/no-op, never
+        // a second slot or a spurious promotion.
+        match panel.admit(solve, JobClass::HeavyCpu) {
+            Admission::Refused { reason } => assert!(reason.contains("already admitted"), "{reason}"),
+            other => panic!("expected duplicate refusal, got {other:?}"),
+        }
+        assert!(panel.finish(JobId::next()).is_empty());
+        assert!(panel.is_running(solve));
+        // Cancel-queued never runs; finishing promotes the next FIFO job.
+        assert!(panel.cancel_queued(workbench));
+        assert_eq!(shell.finish(solve), vec![build]);
+        assert!(shell.is_running(build));
+    }
+
+    #[test]
+    fn shared_registry_history_is_bounded_with_outcomes() {
+        let registry = SharedJobRegistry::new(AdmissionPolicy { history_cap: 3, ..AdmissionPolicy::default() });
+        for outcome in ["failed", "failed", "cancelled", "completed"] {
+            registry.record(JobRecord::new(JobId::next(), JobKind::SceneSolve, outcome, None));
+        }
+        let history = registry.history();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[2].outcome, "completed");
+        assert_eq!(history[2].kind, JobKind::SceneSolve);
     }
 }

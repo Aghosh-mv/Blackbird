@@ -38,8 +38,8 @@ use blackbird_structures::workflow::{
 use sha2::{Digest, Sha256};
 
 use crate::cad_jobs::{
-    push_job_record, Admission, AdmissionPolicy, CadJobHandle, CadJobOutput, CadJobStage,
-    JobKind, JobLimits, JobRecord, JobRegistry, JobSnapshot, SnapshotFreshness,
+    push_job_record, Admission, CadJobHandle, CadJobOutput, CadJobStage, JobKind,
+    JobLimits, JobRecord, JobSnapshot, SharedJobRegistry, SnapshotFreshness,
 };
 use crate::cad_workspace::{
     AnalysisStatus, CadTopologySelectionState, SelectionResolveStatus, TopologyEntityKind,
@@ -229,7 +229,10 @@ pub struct CadPanelState {
     pub analysis_status: AnalysisStatus,
     pub active_job: Option<CadJobHandle>,
     pub pending_jobs: VecDeque<PendingJob>,
-    pub job_registry: JobRegistry,
+    /// The shell-shared admission registry (PR-36b): CAD jobs queue
+    /// against every other heavy owner, not just this panel. The shell
+    /// injects its one instance via `set_job_registry`.
+    pub job_registry: SharedJobRegistry,
     pub job_limits: JobLimits,
     pub job_history: VecDeque<JobRecord>,
     pub mesh_study_status: AnalysisStatus,
@@ -626,7 +629,7 @@ impl CadPanelState {
             analysis_status: AnalysisStatus::NoAnalysis,
             active_job: None,
             pending_jobs: VecDeque::new(),
-            job_registry: JobRegistry::new(AdmissionPolicy::default()),
+            job_registry: SharedJobRegistry::default(),
             job_limits: JobLimits::default(),
             job_history: VecDeque::new(),
             mesh_study_status: AnalysisStatus::NoAnalysis,
@@ -641,6 +644,12 @@ impl CadPanelState {
             last_error: None,
             preflight_issues: Vec::new(),
         }
+    }
+
+    /// Adopts the shell's one job registry. Called once at shell
+    /// construction, before any job is submitted.
+    pub fn set_job_registry(&mut self, registry: SharedJobRegistry) {
+        self.job_registry = registry;
     }
 
     pub fn geometry_hash(&self) -> String {
@@ -810,6 +819,33 @@ impl CadPanelState {
             return Err(msg);
         }
         self.refresh_staleness();
+        // Admission (PR-36b): exact recompute is HeavyExternal work on
+        // the shell registry. It is synchronous, so it cannot queue
+        // honestly — a busy slot refuses by name instead of running a
+        // second external kernel beside an analysis/mesh study.
+        let exact_snapshot = self.capture_snapshot(JobKind::ExactRecompute);
+        match self
+            .job_registry
+            .admit(exact_snapshot.id, JobKind::ExactRecompute.class())
+        {
+            Admission::Running => {}
+            Admission::Queued { position } => {
+                self.job_registry.cancel_queued(exact_snapshot.id);
+                let msg = format!(
+                    "exact_recompute_refused: HeavyExternal slot busy (would queue at \
+                     position {position}); wait for the running job or cancel it"
+                );
+                self.record_job(&exact_snapshot, "refused", Some(msg.clone()));
+                self.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+            Admission::Refused { reason } => {
+                let msg = format!("exact_recompute_refused: {reason}");
+                self.record_job(&exact_snapshot, "refused", Some(msg.clone()));
+                self.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+        }
         let report =
             match self
                 .doc
@@ -817,11 +853,15 @@ impl CadPanelState {
             {
                 Ok(report) => report,
                 Err(e) => {
+                    self.job_registry.finish(exact_snapshot.id);
                     let msg = format!("exact_recompute_failed: {e}");
+                    self.record_job(&exact_snapshot, "failed", Some(msg.clone()));
                     self.last_error = Some(msg.clone());
                     return Err(msg);
                 }
             };
+        self.job_registry.finish(exact_snapshot.id);
+        self.record_job(&exact_snapshot, "completed", None);
         // The exact kernel evaluated the current document: active
         // features are current again (§8.2 step 7).
         let _ = self.doc.record_external_recompute_success(&self.part_id);
@@ -1017,6 +1057,21 @@ impl CadPanelState {
     /// ingest retained-but-Stale naming the axis. Failed/Cancelled never
     /// overwrite retained freshness. Promotes queued jobs FIFO.
     pub fn poll_active_job(&mut self) {
+        if self.active_job.is_none() {
+            // A queued CAD job may have been promoted by another owner
+            // freeing the HeavyExternal slot; spawn it on poll so
+            // poll-while-closed keeps the queue moving.
+            if let Some(index) = self
+                .pending_jobs
+                .iter()
+                .position(|pending| self.job_registry.is_running(pending.snapshot().id))
+            {
+                if let Some(pending) = self.pending_jobs.remove(index) {
+                    self.spawn_pending(pending);
+                }
+            }
+            return;
+        }
         let Some(job) = self.active_job.as_ref() else {
             return;
         };
@@ -1131,11 +1186,9 @@ impl CadPanelState {
 
     fn record_job(&mut self, snapshot: &JobSnapshot, outcome: &str, message: Option<String>) {
         let cap = self.job_limits.history_cap;
-        push_job_record(
-            &mut self.job_history,
-            cap,
-            JobRecord::from_snapshot(snapshot, outcome, message),
-        );
+        let record = JobRecord::from_snapshot(snapshot, outcome, message);
+        self.job_registry.record(record.clone());
+        push_job_record(&mut self.job_history, cap, record);
     }
 
     fn spawn_pending(&mut self, pending: PendingJob) {

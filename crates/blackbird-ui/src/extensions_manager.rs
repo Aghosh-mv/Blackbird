@@ -34,6 +34,7 @@
 //! receipt's `gate_note` is built from — there is no second notion of
 //! "modded" that could disagree with the receipt.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -46,6 +47,7 @@ use blackbird_ext_host::{
 };
 use eframe::egui;
 
+use crate::cad_jobs::{Admission, JobId, JobKind, JobRecord, SharedJobRegistry};
 use crate::design::Tokens;
 use crate::mesh_field::DisplaySnapshot;
 
@@ -145,6 +147,7 @@ enum BuildFailure {
 
 /// A build running on a worker thread.
 struct BuildJob {
+    id: JobId,
     dir: PathBuf,
     rx: Receiver<Result<String, BuildFailure>>,
     /// Cancelling kills the cargo child (see
@@ -190,6 +193,12 @@ pub struct ExtensionsManager {
     revision: u64,
     /// A build is running; the frame loop must not block on it.
     build: Option<BuildJob>,
+    /// Builds queued in the shell registry behind another HeavyCpu
+    /// owner, FIFO: (registry job id, extension dir).
+    pending_builds: VecDeque<(JobId, PathBuf)>,
+    /// The shell-shared admission registry (PR-36b); injected by the
+    /// shell via `set_job_registry`.
+    job_registry: SharedJobRegistry,
     /// One-line status under the buttons.
     status: String,
     /// The tab the window is showing.
@@ -226,6 +235,8 @@ impl ExtensionsManager {
             refresh_error: None,
             revision: 0,
             build: None,
+            pending_builds: VecDeque::new(),
+            job_registry: SharedJobRegistry::default(),
             status: String::new(),
             tab: ManagerTab::Extensions,
             live_steppers: Vec::new(),
@@ -557,23 +568,63 @@ impl ExtensionsManager {
         self.refresh();
     }
 
-    /// Starts `build_extension` on a worker thread.
-    ///
-    /// A build runs `cargo`, which takes seconds even for a cache hit and
-    /// minutes for a fresh mod. Doing it on the frame thread would freeze the
-    /// window, so the result arrives through a channel and `poll_build`
-    /// picks it up.
+    /// Adopts the shell's one job registry (PR-36b). Called once at
+    /// shell construction, before any build is submitted.
+    pub fn set_job_registry(&mut self, registry: SharedJobRegistry) {
+        self.job_registry = registry;
+    }
+
+    pub fn job_registry(&self) -> &SharedJobRegistry {
+        &self.job_registry
+    }
+
+    /// Starts a build through the shell registry (HeavyCpu): runs now,
+    /// queues FIFO behind another heavy owner, or refuses by name when
+    /// the queue is full. A second build of the same directory is
+    /// refused while one is running/queued — two cargos writing the
+    /// same artefact/pins is never safe.
     fn start_build(&mut self, dir: PathBuf) {
-        if self.build.is_some() {
-            self.status = "a build is already running".to_string();
+        if self.build.as_ref().is_some_and(|job| job.dir == dir)
+            || self.pending_builds.iter().any(|(_, queued)| *queued == dir)
+        {
+            self.status = format!(
+                "build of {} refused: a build of this directory is already \
+                 running or queued",
+                dir.display()
+            );
             return;
         }
+        let id = JobId::next();
+        match self.job_registry.admit(id, JobKind::ExtensionBuild.class()) {
+            Admission::Running => self.spawn_build(id, dir),
+            Admission::Queued { position } => {
+                self.status = format!(
+                    "build of {} queued at position {position} in the shell \
+                     registry (job {id})",
+                    dir.display()
+                );
+                self.log.push(self.status.clone());
+                self.pending_builds.push_back((id, dir));
+            }
+            Admission::Refused { reason } => {
+                self.job_registry.record(JobRecord::new(
+                    id,
+                    JobKind::ExtensionBuild,
+                    "refused",
+                    Some(reason.clone()),
+                ));
+                self.status = reason;
+            }
+        }
+    }
+
+    fn spawn_build(&mut self, id: JobId, dir: PathBuf) {
         let (tx, rx) = channel();
         let opts = blackbird_ext_host::BuildOptions::default();
         let cancel = CancelToken::new();
         let worker_cancel = cancel.clone();
         let thread_dir = dir.clone();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("bb-ext-build".to_string())
             .spawn(move || {
                 let result = blackbird_ext_host::build_extension_cancellable(
@@ -598,30 +649,86 @@ impl ExtensionsManager {
                         ExtHostError::Cancelled { .. } => BuildFailure::Cancelled,
                         other => BuildFailure::Failed(other.to_string()),
                     });
-                // The receiver may be gone if the window closed; that is not
-                // an error, the build already happened on disk.
                 let _ = tx.send(result);
-            })
-            .expect("spawning the extension build thread");
-        self.status = format!("building {}", dir.display());
+            });
+        if let Err(e) = spawned {
+            self.job_registry.finish(id);
+            let msg = format!("could not spawn the extension build thread: {e}");
+            self.job_registry.record(JobRecord::new(
+                id,
+                JobKind::ExtensionBuild,
+                "failed",
+                Some(msg.clone()),
+            ));
+            self.status = msg;
+            return;
+        }
+        self.status = format!("building {} (job {id})", dir.display());
         self.log.push(format!("build {}", dir.display()));
-        self.build = Some(BuildJob { dir, rx, cancel });
+        self.build = Some(BuildJob {
+            id,
+            dir,
+            rx,
+            cancel,
+        });
     }
 
-    /// Requests cancellation of the running build, if any. The cargo
-    /// child is killed by the worker; the job reads Cancelling until the
-    /// worker answers, and a cancelled build is never reloaded.
+    fn promote_pending_build(&mut self) {
+        if self.build.is_some() {
+            return;
+        }
+        if let Some(index) = self
+            .pending_builds
+            .iter()
+            .position(|(id, _)| self.job_registry.is_running(*id))
+        {
+            if let Some((id, dir)) = self.pending_builds.remove(index) {
+                self.spawn_build(id, dir);
+            }
+        }
+    }
+
+    fn finish_build(&mut self, id: JobId, outcome: &str, message: Option<String>) {
+        self.job_registry.finish(id);
+        self.job_registry
+            .record(JobRecord::new(id, JobKind::ExtensionBuild, outcome, message));
+    }
+
+    /// Requests cancellation. A queued build is removed without ever
+    /// spawning. A running build's cargo child is killed by the worker;
+    /// the job reads Cancelling until the worker answers, and a
+    /// cancelled build is never reloaded.
     pub fn cancel_build(&mut self) -> bool {
-        let Some(job) = &self.build else {
+        if let Some(job) = &self.build {
+            if job.cancel.is_cancelled() {
+                return false;
+            }
+            job.cancel.cancel();
+            self.status = format!("cancelling build of {}…", job.dir.display());
+            self.log
+                .push(format!("cancel build {}", job.dir.display()));
+            return true;
+        }
+        self.cancel_queued_build()
+    }
+
+    /// Cancels the front queued build without spawning it.
+    pub fn cancel_queued_build(&mut self) -> bool {
+        let Some((id, dir)) = self.pending_builds.pop_front() else {
             return false;
         };
-        if job.cancel.is_cancelled() {
-            return false;
-        }
-        job.cancel.cancel();
-        self.status = format!("cancelling build of {}…", job.dir.display());
-        self.log
-            .push(format!("cancel build {}", job.dir.display()));
+        self.job_registry.cancel_queued(id);
+        self.job_registry.record(JobRecord::new(
+            id,
+            JobKind::ExtensionBuild,
+            "cancelled",
+            Some("cancelled while queued".into()),
+        ));
+        self.status = format!(
+            "build of {} cancelled while queued; it never ran",
+            dir.display()
+        );
+        self.log.push(self.status.clone());
         true
     }
 
@@ -632,36 +739,44 @@ impl ExtensionsManager {
             .map(|job| (job.dir.clone(), job.cancel.is_cancelled()))
     }
 
-    /// Collects a finished build, reloading the extension when it succeeded.
-    fn poll_build(&mut self) {
+    /// `(dir, position)` for the front queued build, if any.
+    pub fn build_queued(&self) -> Option<(PathBuf, usize)> {
+        self.pending_builds.front().map(|(id, dir)| {
+            (
+                dir.clone(),
+                self.job_registry.queue_position(*id).unwrap_or(0),
+            )
+        })
+    }
+
+    /// Collects a finished build, reloading the extension when it
+    /// succeeded, and promotes a queued build whose slot has freed.
+    /// Public so the shell can poll while the window is closed.
+    pub fn poll_build(&mut self) {
+        self.promote_pending_build();
         let Some(job) = &self.build else {
             return;
         };
         match job.rx.try_recv() {
             Ok(Ok(_message)) if job.cancel.is_cancelled() => {
-                // The build finished just as the user cancelled: discard
-                // the outcome and do not reload. (The artefact/pins may
-                // already be on disk; the loaded extension is unchanged
-                // until an explicit reload, and the log says so.)
-                let dir = job.dir.clone();
-                self.build = None;
+                let job = self.build.take().expect("build present");
                 self.status = format!(
                     "build of {} cancelled; not reloaded",
-                    dir.display()
+                    job.dir.display()
                 );
                 self.log.push(format!(
                     "build cancelled {} (finished as cancel landed; not reloaded)",
-                    dir.display()
+                    job.dir.display()
                 ));
+                self.finish_build(job.id, "cancelled", Some(self.status.clone()));
+                self.promote_pending_build();
             }
             Ok(Ok(message)) => {
+                let job = self.build.take().expect("build present");
                 let dir = job.dir.clone();
-                self.build = None;
                 self.status = message.clone();
                 self.log.push(message);
-                // Reload by id when discovery knows the directory: a rebuild
-                // that rewrote pins must be re-read from disk, and `reload`
-                // is exactly that.
+                self.finish_build(job.id, "completed", None);
                 let id = self.registry.as_ref().and_then(|r| {
                     let registry = r.lock().ok()?;
                     registry
@@ -680,25 +795,31 @@ impl ExtensionsManager {
                         ))
                     }
                 }
+                self.promote_pending_build();
             }
             Ok(Err(BuildFailure::Cancelled)) => {
-                let dir = job.dir.clone();
-                self.build = None;
-                self.status = format!("build of {} cancelled", dir.display());
+                let job = self.build.take().expect("build present");
+                self.status = format!("build of {} cancelled", job.dir.display());
                 self.log
-                    .push(format!("build cancelled {}", dir.display()));
+                    .push(format!("build cancelled {}", job.dir.display()));
+                self.finish_build(job.id, "cancelled", Some(self.status.clone()));
+                self.promote_pending_build();
             }
             Ok(Err(BuildFailure::Failed(message))) => {
-                self.build = None;
+                let job = self.build.take().expect("build present");
                 self.status = message.clone();
                 self.log.push(format!("build failed: {message}"));
+                self.finish_build(job.id, "failed", Some(message));
+                self.promote_pending_build();
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.build = None;
+                let job = self.build.take().expect("build present");
                 self.status = "the build thread stopped without an answer".to_string();
                 self.log
                     .push("build failed: the build thread stopped without an answer".to_string());
+                self.finish_build(job.id, "failed", Some(self.status.clone()));
+                self.promote_pending_build();
             }
         }
     }
@@ -745,6 +866,17 @@ impl ExtensionsManager {
                             .clicked()
                         {
                             self.cancel_build();
+                        }
+                    });
+                }
+                if let Some((dir, position)) = self.build_queued() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "Queued build of {} at position {position} in the shell registry",
+                            dir.display()
+                        ));
+                        if ui.button("Cancel queued build").clicked() {
+                            self.cancel_queued_build();
                         }
                     });
                 }
@@ -2110,5 +2242,39 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PR-36b: a build queues behind another HeavyCpu owner, a duplicate
+    /// directory build refuses, and a queued build cancels without
+    /// spawning cargo.
+    #[test]
+    fn build_queues_in_shell_registry_and_cancels_queued() {
+        let mut manager = ExtensionsManager::new(".");
+        let blocker = JobId::next();
+        assert_eq!(
+            manager
+                .job_registry
+                .admit(blocker, JobKind::SceneSolve.class()),
+            Admission::Running
+        );
+        manager.start_build(PathBuf::from("extensions/example-mod"));
+        assert!(manager.build_running().is_none(), "queued build must not spawn");
+        let (dir, position) = manager.build_queued().expect("queued build labelled");
+        assert_eq!(dir, PathBuf::from("extensions/example-mod"));
+        assert_eq!(position, 1);
+        manager.start_build(PathBuf::from("extensions/example-mod"));
+        assert!(
+            manager.status.contains("already"),
+            "{}",
+            manager.status
+        );
+        assert!(manager.cancel_queued_build());
+        assert!(manager.build_queued().is_none());
+        assert!(manager
+            .job_registry
+            .history()
+            .iter()
+            .any(|r| r.kind == JobKind::ExtensionBuild && r.outcome == "cancelled"));
+        manager.job_registry.finish(blocker);
     }
 }

@@ -29,13 +29,13 @@ use crate::run_file::{saved_run_from_value, SavedRun};
 /// Truthful shell-solve lifecycle. `Cancelling` is distinct from
 /// `Cancelled`: long solvers poll the token; short solvers finish then discard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShellSolveState { Idle, Running, Cancelling, Completed, Stale, Cancelled, Failed }
+pub enum ShellSolveState { Idle, Queued, Running, Cancelling, Completed, Stale, Cancelled, Failed }
 impl ShellSolveState {
     pub fn label(self) -> &'static str { match self {
-        Self::Idle=>"IDLE", Self::Running=>"SOLVING", Self::Cancelling=>"CANCELLING",
+        Self::Idle=>"IDLE", Self::Queued=>"QUEUED", Self::Running=>"SOLVING", Self::Cancelling=>"CANCELLING",
         Self::Completed=>"COMPLETED", Self::Stale=>"STALE", Self::Cancelled=>"CANCELLED",
         Self::Failed=>"FAILED" } }
-    pub fn is_active(self) -> bool { matches!(self, Self::Running|Self::Cancelling) }
+    pub fn is_active(self) -> bool { matches!(self, Self::Queued|Self::Running|Self::Cancelling) }
 }
 
 /// Immutable spawn snapshot: the scene identity a shell solve was

@@ -26,7 +26,10 @@ use blackbird_solvers::acoustics::{solve_fwh_compact_dipole, solve_helmholtz_duc
 use blackbird_solvers::cht::{ChtConfig, solve_conjugate_heat_transfer};
 use blackbird_solvers::panel_2d::{Panel2dConfig, solve_airfoil_2d};
 use blackbird_core::{Airfoil, CancelToken};
+use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver};
+
+use crate::cad_jobs::{Admission, JobId, JobKind, JobRecord, SharedJobRegistry};
 use egui;
 
 
@@ -156,13 +159,33 @@ pub enum ReportFreshness {
 /// A workbench run executing on the worker thread.
 #[derive(Debug)]
 struct WorkbenchJob {
-    id: u64,
+    id: JobId,
     kind: WorkbenchJobKind,
     /// Fingerprint of the inputs at spawn; judged against the live inputs
     /// at ingest, so an edit during the run ingests labelled stale.
     spawn_fingerprint: String,
     cancel: CancelToken,
     rx: Receiver<Result<Box<WorkbenchState>, String>>,
+}
+
+/// A workbench run admitted to the shell registry queue, waiting for
+/// the HeavyCpu slot. Snapshot + fingerprint are captured at submit, so
+/// queued work describes the inputs as submitted.
+struct PendingWorkbenchJob {
+    id: JobId,
+    kind: WorkbenchJobKind,
+    spawn_fingerprint: String,
+    snapshot: Box<WorkbenchState>,
+    work: Box<dyn FnOnce(&mut WorkbenchState) + Send>,
+}
+
+impl std::fmt::Debug for PendingWorkbenchJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingWorkbenchJob")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -244,7 +267,12 @@ pub struct WorkbenchState {
     /// The one running workbench job, if any. Heavy runs execute on a
     /// worker thread from an input snapshot, never on the UI thread.
     job: Option<WorkbenchJob>,
-    next_job_id: u64,
+    /// Runs queued in the shell registry behind another HeavyCpu owner
+    /// (or behind this panel's own running job), FIFO.
+    pending_jobs: VecDeque<PendingWorkbenchJob>,
+    /// The shell-shared admission registry (PR-36b); injected by the
+    /// shell via `set_job_registry`.
+    job_registry: SharedJobRegistry,
     /// Last job outcome, in words: completed / STALE / cancelled / failed.
     pub job_status: String,
 }
@@ -436,7 +464,8 @@ impl Default for WorkbenchState {
             report_stamps: Default::default(),
             mesh_stamp: None,
             job: None,
-            next_job_id: 1,
+            pending_jobs: VecDeque::new(),
+            job_registry: SharedJobRegistry::default(),
             job_status: String::new(),
         }
     }
@@ -642,16 +671,26 @@ impl WorkbenchState {
             report_stamps: self.report_stamps.clone(),
             mesh_stamp: self.mesh_stamp.clone(),
             job: None,
-            next_job_id: self.next_job_id,
+            pending_jobs: VecDeque::new(),
+            job_registry: self.job_registry.clone(),
             job_status: self.job_status.clone(),
         }
     }
 
-    /// Starts `kind`'s run on the worker thread from an input snapshot.
-    ///
-    /// One job at a time: a second submit is refused by name rather than
-    /// queueing silently or running two heavy solves against the same
-    /// export folder. Returns the job id.
+    /// Adopts the shell's one job registry (PR-36b). Called once at
+    /// shell construction, before any job is submitted.
+    pub fn set_job_registry(&mut self, registry: SharedJobRegistry) {
+        self.job_registry = registry;
+    }
+
+    pub fn job_registry(&self) -> &SharedJobRegistry {
+        &self.job_registry
+    }
+
+    /// Starts `kind`'s run through the shell registry (HeavyCpu):
+    /// runs now, queues FIFO with a labelled position behind another
+    /// heavy owner, or refuses by name when the queue is full.
+    /// Returns the registry job id.
     pub fn start_job(&mut self, kind: WorkbenchJobKind) -> Result<u64, String> {
         self.start_job_with(kind, move |snapshot| snapshot.run_kind(kind))
     }
@@ -680,18 +719,50 @@ impl WorkbenchState {
     where
         F: FnOnce(&mut WorkbenchState) + Send + 'static,
     {
-        if let Some(job) = &self.job {
-            return Err(format!(
-                "a workbench job is already running ({} job #{});                  wait for it or cancel it before starting {}",
-                job.kind.label(),
-                job.id,
-                kind.label()
-            ));
+        let id = JobId::next();
+        let pending = PendingWorkbenchJob {
+            id,
+            kind,
+            spawn_fingerprint: self.input_fingerprint(kind),
+            snapshot: Box::new(self.snapshot_for_job()),
+            work: Box::new(work),
+        };
+        match self.job_registry.admit(id, JobKind::WorkbenchRun.class()) {
+            Admission::Running => {
+                self.spawn_pending(pending)?;
+                Ok(id.0)
+            }
+            Admission::Queued { position } => {
+                self.pending_jobs.push_back(pending);
+                self.job_status = format!(
+                    "{} (job {id}) queued at position {position} in the shell \
+                     registry; it starts when the HeavyCpu slot frees",
+                    kind.label()
+                );
+                Ok(id.0)
+            }
+            Admission::Refused { reason } => {
+                self.job_registry.record(JobRecord::new(
+                    id,
+                    JobKind::WorkbenchRun,
+                    "refused",
+                    Some(reason.clone()),
+                ));
+                self.job_status = reason.clone();
+                Err(reason)
+            }
         }
-        let id = self.next_job_id;
-        self.next_job_id += 1;
-        let spawn_fingerprint = self.input_fingerprint(kind);
-        let mut snapshot = self.snapshot_for_job();
+    }
+
+    fn spawn_pending(&mut self, pending: PendingWorkbenchJob) -> Result<(), String> {
+        let PendingWorkbenchJob {
+            id,
+            kind,
+            spawn_fingerprint,
+            snapshot,
+            work,
+        } = pending;
+        let mut snapshot = snapshot;
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new()
             .name("bb-workbench-job".to_string())
@@ -700,7 +771,6 @@ impl WorkbenchState {
                     work(&mut snapshot);
                     snapshot
                 }))
-                .map(Box::new)
                 .map_err(|payload| {
                     if let Some(text) = payload.downcast_ref::<&str>() {
                         (*text).to_string()
@@ -713,7 +783,16 @@ impl WorkbenchState {
                 let _ = tx.send(outcome);
             });
         if let Err(e) = spawned {
-            return Err(format!("could not spawn the workbench worker: {e}"));
+            self.job_registry.finish(id);
+            let msg = format!("could not spawn the workbench worker: {e}");
+            self.job_registry.record(JobRecord::new(
+                id,
+                JobKind::WorkbenchRun,
+                "failed",
+                Some(msg.clone()),
+            ));
+            self.job_status = msg.clone();
+            return Err(msg);
         }
         self.job = Some(WorkbenchJob {
             id,
@@ -722,39 +801,101 @@ impl WorkbenchState {
             cancel: CancelToken::new(),
             rx,
         });
-        self.job_status = format!("running {} (job #{id})…", kind.label());
-        Ok(id)
+        self.job_status = format!("running {} (job {id})…", kind.label());
+        Ok(())
+    }
+
+    /// Spawns the front queued job when the registry has promoted it
+    /// (slot freed by any owner). Called from `poll_job`, which the
+    /// shell calls every frame regardless of dialog visibility.
+    fn promote_pending(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        if let Some(index) = self
+            .pending_jobs
+            .iter()
+            .position(|pending| self.job_registry.is_running(pending.id))
+        {
+            if let Some(pending) = self.pending_jobs.remove(index) {
+                let _ = self.spawn_pending(pending);
+            }
+        }
     }
 
     /// `(id, kind, cancelling)` while a job runs.
     pub fn job_running(&self) -> Option<(u64, WorkbenchJobKind, bool)> {
         self.job
             .as_ref()
-            .map(|job| (job.id, job.kind, job.cancel.is_cancelled()))
+            .map(|job| (job.id.0, job.kind, job.cancel.is_cancelled()))
     }
 
-    /// Requests cancellation. The `run_*` bodies take no token, so this
-    /// is honest finish-then-discard: the job reads Cancelling until the
-    /// worker returns, and its result is then discarded — the previous
+    /// `(id, kind, position)` for the front queued job, if any.
+    pub fn job_queued(&self) -> Option<(u64, WorkbenchJobKind, usize)> {
+        self.pending_jobs.front().map(|pending| {
+            (
+                pending.id.0,
+                pending.kind,
+                self.job_registry.queue_position(pending.id).unwrap_or(0),
+            )
+        })
+    }
+
+    /// Requests cancellation. A queued job is removed without ever
+    /// spawning. A running job is honest finish-then-discard: the
+    /// `run_*` bodies take no token, so it reads Cancelling until the
+    /// worker returns and its result is then discarded — the previous
     /// report and its freshness are retained untouched.
     pub fn cancel_job(&mut self) -> bool {
-        let Some(job) = &self.job else {
+        if let Some(job) = &self.job {
+            if job.cancel.is_cancelled() {
+                return false;
+            }
+            job.cancel.cancel();
+            self.job_status = format!(
+                "cancelling {} (job {}): the current run finishes, then its \
+                 result is discarded",
+                job.kind.label(),
+                job.id
+            );
+            return true;
+        }
+        self.cancel_queued_job()
+    }
+
+    /// Cancels the front queued job without spawning it.
+    pub fn cancel_queued_job(&mut self) -> bool {
+        let Some(pending) = self.pending_jobs.pop_front() else {
             return false;
         };
-        if job.cancel.is_cancelled() {
-            return false;
-        }
-        job.cancel.cancel();
+        self.job_registry.cancel_queued(pending.id);
+        self.job_registry.record(JobRecord::new(
+            pending.id,
+            JobKind::WorkbenchRun,
+            "cancelled",
+            Some("cancelled while queued".into()),
+        ));
         self.job_status = format!(
-            "cancelling {} (job #{}): the current run finishes, then its              result is discarded",
-            job.kind.label(),
-            job.id
+            "{} (job {}) cancelled while queued; it never ran",
+            pending.kind.label(),
+            pending.id
         );
         true
     }
 
-    /// Collects a finished job, if one has finished. Returns true when a
-    /// job was ingested/discarded/failed on this call.
+    fn finish_job(&mut self, job: &WorkbenchJob, outcome: &str, message: Option<String>) {
+        self.job_registry.finish(job.id);
+        self.job_registry.record(JobRecord::new(
+            job.id,
+            JobKind::WorkbenchRun,
+            outcome,
+            message,
+        ));
+    }
+
+    /// Collects a finished job, if one has finished, and promotes a
+    /// queued job whose slot has freed. Returns true when a job was
+    /// ingested/discarded/failed on this call.
     ///
     /// Ingest merges only the finished kind's outputs and stamps them
     /// with the spawn fingerprint: if the inputs moved during the run
@@ -762,6 +903,7 @@ impl WorkbenchState {
     /// result is discarded; a panic or a disconnected worker is a named
     /// failure with the previous report retained.
     pub fn poll_job(&mut self) -> bool {
+        self.promote_pending();
         let Some(job) = &self.job else {
             return false;
         };
@@ -770,37 +912,54 @@ impl WorkbenchState {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 let job = self.job.take().expect("job present");
                 self.job_status = format!(
-                    "{} (job #{}) failed: the worker stopped without an answer;                      previous report retained",
+                    "{} (job {}) failed: the worker stopped without an answer; \
+                     previous report retained",
                     job.kind.label(),
                     job.id
                 );
+                let msg = self.job_status.clone();
+                self.finish_job(&job, "failed", Some(msg));
+                self.promote_pending();
                 true
             }
             Ok(Err(panic)) => {
                 let job = self.job.take().expect("job present");
-                self.job_status = if job.cancel.is_cancelled() {
+                let cancelled = job.cancel.is_cancelled();
+                self.job_status = if cancelled {
                     format!(
-                        "{} (job #{}) cancelled; previous report retained",
+                        "{} (job {}) cancelled; previous report retained",
                         job.kind.label(),
                         job.id
                     )
                 } else {
                     format!(
-                        "{} (job #{}) failed: worker panicked: {panic};                          previous report retained",
+                        "{} (job {}) failed: worker panicked: {panic}; \
+                         previous report retained",
                         job.kind.label(),
                         job.id
                     )
                 };
+                let msg = self.job_status.clone();
+                self.finish_job(
+                    &job,
+                    if cancelled { "cancelled" } else { "failed" },
+                    Some(msg),
+                );
+                self.promote_pending();
                 true
             }
             Ok(Ok(snapshot)) => {
                 let job = self.job.take().expect("job present");
                 if job.cancel.is_cancelled() {
                     self.job_status = format!(
-                        "{} (job #{}) cancelled; result discarded,                          previous report retained",
+                        "{} (job {}) cancelled; result discarded, \
+                         previous report retained",
                         job.kind.label(),
                         job.id
                     );
+                    let msg = self.job_status.clone();
+                    self.finish_job(&job, "cancelled", Some(msg));
+                    self.promote_pending();
                     return true;
                 }
                 self.merge_job_outputs(job.kind, *snapshot);
@@ -812,16 +971,24 @@ impl WorkbenchState {
                 if job.kind == WorkbenchJobKind::QWindow3d {
                     self.report_stamps[WorkbenchJobKind::QWindow.index()] = None;
                 }
-                self.job_status =
-                    if self.input_fingerprint(job.kind) == job.spawn_fingerprint {
-                        format!("{} (job #{}) completed", job.kind.label(), job.id)
-                    } else {
-                        format!(
-                            "{} (job #{}) completed STALE: inputs changed while it                              ran, so the report describes the spawn snapshot, not                              the inputs now shown",
-                            job.kind.label(),
-                            job.id
-                        )
-                    };
+                let stale = self.input_fingerprint(job.kind) != job.spawn_fingerprint;
+                self.job_status = if stale {
+                    format!(
+                        "{} (job {}) completed STALE: inputs changed while it \
+                         ran, so the report describes the spawn snapshot, not \
+                         the inputs now shown",
+                        job.kind.label(),
+                        job.id
+                    )
+                } else {
+                    format!("{} (job {}) completed", job.kind.label(), job.id)
+                };
+                self.finish_job(
+                    &job,
+                    if stale { "completed_stale" } else { "completed" },
+                    None,
+                );
+                self.promote_pending();
                 true
             }
         }
@@ -2212,6 +2379,17 @@ pub fn show_workbench_window(ctx: &egui::Context, open: &mut bool, state: &mut W
                     }
                 });
             }
+            if let Some((id, kind, position)) = state.job_queued() {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "Queued {} (job #{id}) at position {position} in the shell registry",
+                        kind.label()
+                    ));
+                    if ui.button("Cancel queued").clicked() {
+                        state.cancel_queued_job();
+                    }
+                });
+            }
             if !state.job_status.is_empty() {
                 ui.label(&state.job_status);
             }
@@ -3173,9 +3351,10 @@ mod tests {
         );
     }
 
-    /// Rank 5: runs happen on a worker from a snapshot. An edit during the
-    /// run ingests the result labelled stale; a second submit while one is
-    /// running is refused by name.
+    /// Rank 5 + PR-36b: runs happen on a worker from a snapshot. An edit
+    /// during the run ingests the result labelled stale; a second submit
+    /// while one is running queues in the shell registry (HeavyCpu) and
+    /// can be cancelled while queued without ever running.
     #[test]
     fn a_job_runs_off_thread_and_an_edit_during_it_ingests_stale() {
         let mut st = WorkbenchState::default();
@@ -3187,10 +3366,23 @@ mod tests {
             })
             .expect("first submit starts");
         assert!(st.job_running().is_some());
-        let refused = st
+        let queued_id = st
             .start_job(WorkbenchJobKind::Doe)
-            .expect_err("one workbench job at a time");
-        assert!(refused.contains("already running"), "{refused}");
+            .expect("second submit queues in the shell registry");
+        let (front_id, front_kind, position) = st.job_queued().expect("queued job labelled");
+        assert_eq!(front_id, queued_id);
+        assert_eq!(front_kind, WorkbenchJobKind::Doe);
+        assert_eq!(position, 1);
+        assert!(st.job_status.contains("queued"), "{}", st.job_status);
+        assert!(st.cancel_queued_job(), "queued job cancellable");
+        assert!(st.job_queued().is_none());
+        assert!(
+            st.job_registry
+                .history()
+                .iter()
+                .any(|r| r.id.0 == queued_id && r.outcome == "cancelled"),
+            "queued cancel lands in registry history"
+        );
         st.sketch_leg_b += 1.0;
         release_tx.send(()).unwrap();
         for _ in 0..200 {

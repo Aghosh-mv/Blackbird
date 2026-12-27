@@ -16,6 +16,7 @@
 //! same path as `blackbird run`) on a worker thread and shows the
 //! receipt it returns; a refused scene shows the named refusal.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,6 +43,7 @@ use blackbird_solvers::{
 use blackbird_structures::{
     list_materials, run_structures_verification, MaterialRecord, StressStrainCurve,
 };
+use blackbird_ui::cad_jobs::{Admission, JobId, JobKind, JobRecord, SharedJobRegistry};
 use blackbird_ui::camera::OrbitCamera;
 use blackbird_ui::gizmo::{
     GIZMO_PICK_RADIUS, GIZMO_SIZE, StandardView, apply_snap, pick_view, project_to_gizmo,
@@ -984,6 +986,41 @@ fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
 const DEFAULT_TEST_SELECTED: [bool; 10] =
     [true, true, true, true, false, true, true, true, true, true];
 
+/// A shell heavy job admitted to the registry queue, waiting for the
+/// HeavyCpu slot. Payloads are captured at submit (scene snapshot,
+/// verify selection/root), so queued work describes what was submitted.
+enum PendingShellJob {
+    Solve {
+        id: JobId,
+        scene: Box<CaseScene>,
+        base_dir: PathBuf,
+    },
+    Demo {
+        id: JobId,
+    },
+    Verify {
+        id: JobId,
+        selected: [bool; 10],
+        stop_on_first_failure: bool,
+        root: PathBuf,
+    },
+}
+
+impl PendingShellJob {
+    fn id(&self) -> JobId {
+        match self {
+            Self::Solve { id, .. } | Self::Demo { id } | Self::Verify { id, .. } => *id,
+        }
+    }
+    fn kind(&self) -> JobKind {
+        match self {
+            Self::Solve { .. } => JobKind::SceneSolve,
+            Self::Demo { .. } => JobKind::DemoSuite,
+            Self::Verify { .. } => JobKind::VerifyGroups,
+        }
+    }
+}
+
 struct BlackbirdApp {
     /// The open saved run, if any. Drives the case tree and views.
     run: Option<SavedRun>,
@@ -1212,6 +1249,16 @@ struct BlackbirdApp {
     last_solve: Option<blackbird_ui::solve_panel::SolveOutcome>,
     /// Every dispatched registry action, for the Agent tab.
     action_log: blackbird_ui::solve_panel::ActionLog,
+    /// The one shell job registry (PR-36b): CAD, scene solve, demo,
+    /// verify, workbench and extension builds all admit through it.
+    job_registry: SharedJobRegistry,
+    /// Shell jobs queued in the registry, FIFO.
+    pending_shell_jobs: VecDeque<PendingShellJob>,
+    solve_job_id: Option<JobId>,
+    demo_job_id: Option<JobId>,
+    demo_cancel: blackbird_core::CancelToken,
+    tests_job_id: Option<JobId>,
+    tests_cancel: blackbird_core::CancelToken,
 }
 
 /// State of the Phase-3 acceptance harness (`--phase3-probe <file>`).
@@ -1613,7 +1660,19 @@ impl BlackbirdApp {
             solve_status: String::new(),
             last_solve: None,
             action_log: blackbird_ui::solve_panel::ActionLog::new(),
+            job_registry: SharedJobRegistry::default(),
+            pending_shell_jobs: VecDeque::new(),
+            solve_job_id: None,
+            demo_job_id: None,
+            demo_cancel: blackbird_core::CancelToken::new(),
+            tests_job_id: None,
+            tests_cancel: blackbird_core::CancelToken::new(),
         };
+        // One registry for every heavy owner (PR-36b).
+        app.cad_panel.set_job_registry(app.job_registry.clone());
+        app.workbench_state
+            .set_job_registry(app.job_registry.clone());
+        app.extensions.set_job_registry(app.job_registry.clone());
         if let Some(warning) = prefs_warning {
             app.logs.push(warning);
         }
@@ -1989,12 +2048,65 @@ impl BlackbirdApp {
         Ok((self.demo_scene.clone(), base_dir))
     }
 
-    /// Solve Current Scene: run the current scene's own solver through
-    /// `blackbird_solvers::run_scene` on a worker thread (the demo-suite
-    /// pattern), so a long RANS/LBM scene cannot freeze the frame loop.
-    /// The outcome lands in `poll_solve`.
+    /// Records a finished shell job in the registry, frees its slot,
+    /// and promotes the next queued shell job (other owners observe
+    /// their own promotion on poll).
+    fn finish_shell_job(
+        &mut self,
+        id: Option<JobId>,
+        kind: JobKind,
+        outcome: &str,
+        message: Option<String>,
+    ) {
+        if let Some(id) = id {
+            self.job_registry.finish(id);
+            self.job_registry
+                .record(JobRecord::new(id, kind, outcome, message));
+        }
+        self.promote_pending_shell_jobs();
+    }
+
+    fn promote_pending_shell_jobs(&mut self) {
+        loop {
+            let Some(index) = self
+                .pending_shell_jobs
+                .iter()
+                .position(|pending| self.job_registry.is_running(pending.id()))
+            else {
+                return;
+            };
+            let Some(pending) = self.pending_shell_jobs.remove(index) else {
+                return;
+            };
+            match pending {
+                PendingShellJob::Solve {
+                    id,
+                    scene,
+                    base_dir,
+                } => self.spawn_solve(id, *scene, base_dir),
+                PendingShellJob::Demo { id } => self.spawn_demo(id),
+                PendingShellJob::Verify {
+                    id,
+                    selected,
+                    stop_on_first_failure,
+                    root,
+                } => self.spawn_verify(id, selected, stop_on_first_failure, root),
+            }
+        }
+    }
+
+    fn shell_job_queued(&self, kind: JobKind) -> Option<usize> {
+        self.pending_shell_jobs
+            .iter()
+            .find(|pending| pending.kind() == kind)
+            .and_then(|pending| self.job_registry.queue_position(pending.id()))
+    }
+
+    /// Solve Current Scene through the shell registry (HeavyCpu): runs
+    /// now, queues FIFO behind another heavy owner, or refuses by name
+    /// when the queue is full. The outcome lands in `poll_solve`.
     fn start_solve_current_scene(&mut self) {
-        if self.solve_running {
+        if self.solve_running || self.shell_job_queued(JobKind::SceneSolve).is_some() {
             let msg = "Solve refused: solve_already_running — wait for the current solve."
                 .to_string();
             self.solve_status = msg.clone();
@@ -2020,6 +2132,41 @@ impl BlackbirdApp {
         };
         self.solve_snapshot = Some(snapshot);
         self.solve_cancel = blackbird_core::CancelToken::new();
+        self.show_bottom_panel = true;
+        self.bottom_tab = BottomTab::Residuals;
+        let id = JobId::next();
+        match self.job_registry.admit(id, JobKind::SceneSolve.class()) {
+            Admission::Running => self.spawn_solve(id, scene, base_dir),
+            Admission::Queued { position } => {
+                self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Queued;
+                self.solve_status = format!(
+                    "Solve queued at position {position} in the shell registry (job {id}); \
+                     it starts when the HeavyCpu slot frees."
+                );
+                self.logs.push(self.solve_status.clone());
+                self.pending_shell_jobs.push_back(PendingShellJob::Solve {
+                    id,
+                    scene: Box::new(scene),
+                    base_dir,
+                });
+            }
+            Admission::Refused { reason } => {
+                self.job_registry.record(JobRecord::new(
+                    id,
+                    JobKind::SceneSolve,
+                    "refused",
+                    Some(reason.clone()),
+                ));
+                self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Failed;
+                self.solve_status = reason.clone();
+                self.logs.push(reason.clone());
+                self.set_status_notice(reason);
+            }
+        }
+    }
+
+    fn spawn_solve(&mut self, id: JobId, scene: CaseScene, base_dir: PathBuf) {
+        self.solve_job_id = Some(id);
         self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Running;
         self.solve_status = format!(
             "Solving '{}' ({})…",
@@ -2027,40 +2174,64 @@ impl BlackbirdApp {
             scene.solver.name()
         );
         self.logs.push(self.solve_status.clone());
-        self.show_bottom_panel = true;
-        self.bottom_tab = BottomTab::Residuals;
         let (tx, rx) = std::sync::mpsc::channel();
         self.solve_rx = Some(rx);
         self.solve_running = true;
         let cancel = self.solve_cancel.clone();
-        std::thread::spawn(move || {
-            // run_scene has no cancel token: a pre-start cancel skips
-            // the solve; a mid-solve cancel discards the outcome at
-            // ingest (Cancelling until the worker returns).
-            let res = if cancel.is_cancelled() {
-                Err("solve_cancelled_before_start".to_string())
-            } else {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    blackbird_ui::solve_panel::solve_current_scene_cancellable(&scene, &base_dir, &cancel)
-                })) {
-                    Ok(res) => res,
-                    Err(payload) => Err(format!("solve_worker_panicked: {}",
-                        payload.downcast_ref::<&str>().copied()
-                            .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
-                            .unwrap_or("unknown panic payload"))),
-                }
-            };
-            let _ = tx.send(res);
-        });
+        let spawned = std::thread::Builder::new()
+            .name("bb-shell-solve".to_string())
+            .spawn(move || {
+                let res = if cancel.is_cancelled() {
+                    Err("solve_cancelled_before_start".to_string())
+                } else {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        blackbird_ui::solve_panel::solve_current_scene_cancellable(&scene, &base_dir, &cancel)
+                    })) {
+                        Ok(res) => res,
+                        Err(payload) => Err(format!("solve_worker_panicked: {}",
+                            payload.downcast_ref::<&str>().copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+                                .unwrap_or("unknown panic payload"))),
+                    }
+                };
+                let _ = tx.send(res);
+            });
+        if let Err(e) = spawned {
+            self.solve_rx = None;
+            self.solve_running = false;
+            self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Failed;
+            self.solve_status = format!("Solve failed: could not spawn worker: {e}");
+            self.logs.push(self.solve_status.clone());
+            let job_id = self.solve_job_id.take();
+            let msg = self.solve_status.clone();
+            self.finish_shell_job(job_id, JobKind::SceneSolve, "failed", Some(msg));
+        }
     }
 
-    /// Drain the solve worker channel (called every frame; also the
-    /// headless test's way to finish a dispatched solve). On success the
-    /// receipt becomes the open run — Results & Gates, the Cp plot and
-    /// the contour all read it — and the viewport rebuilds from the
-    /// solved scene with its Cp/cl. On refusal only the status/log
-    /// change: the previous receipt, if any, stays labelled as itself.
+    /// Cancels a queued solve without spawning it, or requests
+    /// cancellation of the running solve (typed Cancelling until the
+    /// worker returns; Ok-after-cancel is discarded).
     fn cancel_solve(&mut self) {
+        if let Some(index) = self
+            .pending_shell_jobs
+            .iter()
+            .position(|pending| pending.kind() == JobKind::SceneSolve)
+        {
+            if let Some(pending) = self.pending_shell_jobs.remove(index) {
+                self.job_registry.cancel_queued(pending.id());
+                self.job_registry.record(JobRecord::new(
+                    pending.id(),
+                    JobKind::SceneSolve,
+                    "cancelled",
+                    Some("cancelled while queued".into()),
+                ));
+                self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Cancelled;
+                self.solve_status =
+                    "Solve cancelled while queued; it never ran.".to_string();
+                self.logs.push(self.solve_status.clone());
+            }
+            return;
+        }
         if !self.solve_running { return; }
         self.solve_cancel.cancel();
         self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Cancelling;
@@ -2069,6 +2240,7 @@ impl BlackbirdApp {
     }
 
     fn poll_solve(&mut self) {
+        self.promote_pending_shell_jobs();
         let Some(rx) = &self.solve_rx else { return };
         let res = match rx.try_recv() {
             Ok(res) => res,
@@ -2080,6 +2252,9 @@ impl BlackbirdApp {
                 self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Failed;
                 self.solve_status = "Solve failed: solve_worker_disconnected — worker ended without a result.".to_string();
                 self.logs.push(self.solve_status.clone());
+                let job_id = self.solve_job_id.take();
+                let msg = self.solve_status.clone();
+                self.finish_shell_job(job_id, JobKind::SceneSolve, "failed", Some(msg));
                 return;
             }
         };
@@ -2101,6 +2276,8 @@ impl BlackbirdApp {
                         self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Cancelled;
                         self.solve_status = "Solve cancelled; outcome discarded, previous results unchanged.".to_string();
                         self.logs.push(self.solve_status.clone());
+                        let job_id = self.solve_job_id.take();
+                        self.finish_shell_job(job_id, JobKind::SceneSolve, "cancelled", None);
                         return;
                     }
                     Some(blackbird_ui::solve_panel::ShellIngestVerdict::Stale) => {
@@ -2112,6 +2289,8 @@ impl BlackbirdApp {
                         for line in &lines { self.logs.push(line.clone()); }
                         self.solve_status = lines.join(" | ");
                         self.last_solve = Some(outcome);
+                        let job_id = self.solve_job_id.take();
+                        self.finish_shell_job(job_id, JobKind::SceneSolve, "completed_stale", None);
                         return;
                     }
                     _ => { self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Completed; }
@@ -2151,6 +2330,8 @@ impl BlackbirdApp {
                     )
                 });
                 self.rebuild_snapshot_from_current_scene(&cp_pairs, cl, flow_note);
+                let job_id = self.solve_job_id.take();
+                self.finish_shell_job(job_id, JobKind::SceneSolve, "completed", None);
             }
             Err(msg) => {
                 self.solve_state = if cancel_requested {
@@ -2159,7 +2340,14 @@ impl BlackbirdApp {
                 self.solve_status = msg.clone();
                 self.logs.push(msg.clone());
                 self.set_status_notice(msg.clone());
-                self.action_log.record("Solve refused", msg);
+                self.action_log.record("Solve refused", msg.clone());
+                let job_id = self.solve_job_id.take();
+                self.finish_shell_job(
+                    job_id,
+                    JobKind::SceneSolve,
+                    if cancel_requested { "cancelled" } else { "failed" },
+                    Some(msg),
+                );
             }
         }
     }
@@ -2675,7 +2863,9 @@ impl BlackbirdApp {
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
-                                !self.tests_running && any_selected,
+                                !self.tests_running
+                                    && self.shell_job_queued(JobKind::VerifyGroups).is_none()
+                                    && any_selected,
                                 egui::Button::new("Run now"),
                             )
                             .clicked()
@@ -2683,13 +2873,23 @@ impl BlackbirdApp {
                             self.start_test_run();
                             ui.ctx().request_repaint();
                         }
+                        if ui
+                            .add_enabled(
+                                self.tests_running
+                                    || self.shell_job_queued(JobKind::VerifyGroups).is_some(),
+                                egui::Button::new("Cancel"),
+                            )
+                            .clicked()
+                        {
+                            self.cancel_test_run();
+                        }
                     });
                     ui.label(
                         "Scheduled and on-change runs come from the daemon queue in a later slice.",
                     );
                 }
             }
-            if self.tests_running || !self.tests_results.is_empty() {
+            if self.tests_running || self.shell_job_queued(JobKind::VerifyGroups).is_some() || !self.tests_results.is_empty() {
                 ui.separator();
                 ui.label(&self.tests_status);
                 for result in &self.tests_results {
@@ -2905,11 +3105,12 @@ impl BlackbirdApp {
         }
     }
 
-    /// Starts the selected verify groups on a worker thread (same mpsc
-    /// pattern as the demo suite). Results arrive as `TestUiMsg`s; the
-    /// UI never blocks on the run.
+    /// Starts the selected verify groups through the shell registry
+    /// (HeavyCpu): runs now, queues FIFO, or refuses by name.
     fn start_test_run(&mut self) {
-        if self.tests_running {
+        if self.tests_running || self.shell_job_queued(JobKind::VerifyGroups).is_some() {
+            self.tests_status =
+                "Verify refused: a verify run is already running or queued.".to_string();
             return;
         }
         let selected = self.test_selected;
@@ -2918,64 +3119,362 @@ impl BlackbirdApp {
             &self.project_path_text,
             self.preferences.default_project_dir.as_deref(),
         );
+        let id = JobId::next();
+        match self.job_registry.admit(id, JobKind::VerifyGroups.class()) {
+            Admission::Running => self.spawn_verify(id, selected, stop_on_first_failure, root),
+            Admission::Queued { position } => {
+                self.tests_status = format!(
+                    "Verify queued at position {position} in the shell registry (job {id})."
+                );
+                self.pending_shell_jobs.push_back(PendingShellJob::Verify {
+                    id,
+                    selected,
+                    stop_on_first_failure,
+                    root,
+                });
+            }
+            Admission::Refused { reason } => {
+                self.job_registry.record(JobRecord::new(
+                    id,
+                    JobKind::VerifyGroups,
+                    "refused",
+                    Some(reason.clone()),
+                ));
+                self.tests_status = reason;
+            }
+        }
+    }
+
+    fn spawn_verify(
+        &mut self,
+        id: JobId,
+        selected: [bool; 10],
+        stop_on_first_failure: bool,
+        root: PathBuf,
+    ) {
+        self.tests_job_id = Some(id);
+        self.tests_cancel = blackbird_core::CancelToken::new();
+        let cancel = self.tests_cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.tests_rx = Some(rx);
         self.tests_running = true;
         self.tests_results.clear();
         self.tests_status = "Starting selected verify groups...".to_string();
-        std::thread::spawn(move || {
-            let mut all_passed = true;
-            let mut stopped = false;
-            for (idx, group) in VerifyGroup::all().iter().enumerate() {
-                if !selected[idx] {
-                    continue;
-                }
-                if stopped {
-                    let _ = tx.send(TestUiMsg::GroupFinished(TestGroupResult {
-                        group: *group,
-                        status: TestStatus::Skipped,
-                        summary: "stopped after first failure".to_string(),
-                        duration_ms: 0.0,
-                    }));
-                    continue;
-                }
-                let t0 = Instant::now();
-                let (status, summary) = run_test_group(*group, &root);
-                let result = TestGroupResult {
-                    group: *group,
-                    status,
-                    summary,
-                    duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                };
-                if result.status == TestStatus::Failed {
-                    all_passed = false;
-                    if stop_on_first_failure {
-                        stopped = true;
+        let spawned = std::thread::Builder::new()
+            .name("bb-shell-verify".to_string())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut all_passed = true;
+                    let mut stopped = false;
+                    for (idx, group) in VerifyGroup::all().iter().enumerate() {
+                        if !selected[idx] {
+                            continue;
+                        }
+                        if stopped || cancel.is_cancelled() {
+                            let _ = tx.send(TestUiMsg::GroupFinished(TestGroupResult {
+                                group: *group,
+                                status: TestStatus::Skipped,
+                                summary: if cancel.is_cancelled() {
+                                    "cancelled".to_string()
+                                } else {
+                                    "stopped after first failure".to_string()
+                                },
+                                duration_ms: 0.0,
+                            }));
+                            continue;
+                        }
+                        let t0 = Instant::now();
+                        let (status, summary) = run_test_group(*group, &root);
+                        let result = TestGroupResult {
+                            group: *group,
+                            status,
+                            summary,
+                            duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        };
+                        if result.status == TestStatus::Failed {
+                            all_passed = false;
+                            if stop_on_first_failure {
+                                stopped = true;
+                            }
+                        }
+                        let _ = tx.send(TestUiMsg::GroupFinished(result));
                     }
+                    all_passed
+                }));
+                // Panic: drop tx without Done; poll names the disconnect.
+                if let Ok(all_passed) = outcome {
+                    let _ = tx.send(TestUiMsg::Done(all_passed));
                 }
-                let _ = tx.send(TestUiMsg::GroupFinished(result));
-            }
-            let _ = tx.send(TestUiMsg::Done(all_passed));
-        });
+            });
+        if let Err(e) = spawned {
+            self.tests_rx = None;
+            self.tests_running = false;
+            self.tests_status = format!("Verify failed: could not spawn worker: {e}");
+            let job_id = self.tests_job_id.take();
+            let msg = self.tests_status.clone();
+            self.finish_shell_job(job_id, JobKind::VerifyGroups, "failed", Some(msg));
+        }
     }
 
-    fn start_demo_suite(&mut self) {
-        if self.demo_running {
+    fn cancel_test_run(&mut self) {
+        if let Some(index) = self
+            .pending_shell_jobs
+            .iter()
+            .position(|pending| pending.kind() == JobKind::VerifyGroups)
+        {
+            if let Some(pending) = self.pending_shell_jobs.remove(index) {
+                self.job_registry.cancel_queued(pending.id());
+                self.job_registry.record(JobRecord::new(
+                    pending.id(),
+                    JobKind::VerifyGroups,
+                    "cancelled",
+                    Some("cancelled while queued".into()),
+                ));
+                self.tests_status = "Verify cancelled while queued; it never ran.".to_string();
+            }
             return;
         }
+        if self.tests_running && !self.tests_cancel.is_cancelled() {
+            self.tests_cancel.cancel();
+            self.tests_status =
+                "Cancelling verify… remaining groups will be skipped.".to_string();
+        }
+    }
+
+    fn poll_tests(&mut self) {
+        self.promote_pending_shell_jobs();
+        let Some(rx) = &self.tests_rx else { return };
+        let mut finished: Option<bool> = None;
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(TestUiMsg::GroupFinished(result)) => {
+                    self.tests_results.push(result);
+                    let done = self.tests_results.len();
+                    let total = self.test_selected.iter().filter(|s| **s).count();
+                    let next_name: Option<&'static str> = VerifyGroup::all()
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, g)| {
+                            self.test_selected[*idx]
+                                && !self.tests_results.iter().any(|r| r.group == **g)
+                        })
+                        .map(|(_, g)| g.name());
+                    self.tests_status = match next_name {
+                        Some(name) => format!("Running {name}... ({done}/{total})"),
+                        None => format!("Finishing... ({done}/{total})"),
+                    };
+                }
+                Ok(TestUiMsg::Done(all_passed)) => {
+                    finished = Some(all_passed);
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected && finished.is_none() {
+            self.tests_rx = None;
+            self.tests_running = false;
+            self.tests_status =
+                "Verify failed: worker stopped without an answer.".to_string();
+            let job_id = self.tests_job_id.take();
+            let msg = self.tests_status.clone();
+            self.finish_shell_job(job_id, JobKind::VerifyGroups, "failed", Some(msg));
+        } else if let Some(all_passed) = finished {
+            self.tests_rx = None;
+            self.tests_running = false;
+            let cancelled = self.tests_cancel.is_cancelled();
+            self.tests_status = if cancelled {
+                "Verify cancelled; remaining groups skipped.".to_string()
+            } else if all_passed {
+                "All selected groups passed".to_string()
+            } else {
+                "One or more selected groups failed".to_string()
+            };
+            let job_id = self.tests_job_id.take();
+            self.finish_shell_job(
+                job_id,
+                JobKind::VerifyGroups,
+                if cancelled {
+                    "cancelled"
+                } else if all_passed {
+                    "completed"
+                } else {
+                    "failed"
+                },
+                None,
+            );
+        }
+    }
+
+    /// Starts the demo suite through the shell registry (HeavyCpu).
+    fn start_demo_suite(&mut self) {
+        if self.demo_running || self.shell_job_queued(JobKind::DemoSuite).is_some() {
+            self.demo_status =
+                "Demo refused: a demo suite is already running or queued.".to_string();
+            return;
+        }
+        let id = JobId::next();
+        match self.job_registry.admit(id, JobKind::DemoSuite.class()) {
+            Admission::Running => self.spawn_demo(id),
+            Admission::Queued { position } => {
+                self.demo_status = format!(
+                    "Demo queued at position {position} in the shell registry (job {id})."
+                );
+                self.pending_shell_jobs
+                    .push_back(PendingShellJob::Demo { id });
+            }
+            Admission::Refused { reason } => {
+                self.job_registry.record(JobRecord::new(
+                    id,
+                    JobKind::DemoSuite,
+                    "refused",
+                    Some(reason.clone()),
+                ));
+                self.demo_status = reason;
+            }
+        }
+    }
+
+    fn spawn_demo(&mut self, id: JobId) {
+        self.demo_job_id = Some(id);
+        self.demo_cancel = blackbird_core::CancelToken::new();
         let (tx, rx) = std::sync::mpsc::channel();
         self.demo_rx = Some(rx);
         self.demo_running = true;
         self.demo_completed_solvers = 0;
         self.demo_status = "Starting 6-solver CPU demo...".to_string();
         self.demo_result = None;
-        std::thread::spawn(move || {
-            let res = run_demo_suite(std::path::Path::new("."), |ev| {
-                let _ = tx.send(DemoUiMsg::Event(ev));
-            })
-            .map_err(|e| e.to_string());
-            let _ = tx.send(DemoUiMsg::Done(res));
-        });
+        let spawned = std::thread::Builder::new()
+            .name("bb-shell-demo".to_string())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_demo_suite(std::path::Path::new("."), |ev| {
+                        let _ = tx.send(DemoUiMsg::Event(ev));
+                    })
+                    .map_err(|e| e.to_string())
+                }));
+                if let Ok(res) = outcome {
+                    let _ = tx.send(DemoUiMsg::Done(res));
+                }
+            });
+        if let Err(e) = spawned {
+            self.demo_rx = None;
+            self.demo_running = false;
+            self.demo_status = format!("Demo failed: could not spawn worker: {e}");
+            let job_id = self.demo_job_id.take();
+            let msg = self.demo_status.clone();
+            self.finish_shell_job(job_id, JobKind::DemoSuite, "failed", Some(msg));
+        }
+    }
+
+    fn cancel_demo_suite(&mut self) {
+        if let Some(index) = self
+            .pending_shell_jobs
+            .iter()
+            .position(|pending| pending.kind() == JobKind::DemoSuite)
+        {
+            if let Some(pending) = self.pending_shell_jobs.remove(index) {
+                self.job_registry.cancel_queued(pending.id());
+                self.job_registry.record(JobRecord::new(
+                    pending.id(),
+                    JobKind::DemoSuite,
+                    "cancelled",
+                    Some("cancelled while queued".into()),
+                ));
+                self.demo_status = "Demo cancelled while queued; it never ran.".to_string();
+            }
+            return;
+        }
+        if self.demo_running && !self.demo_cancel.is_cancelled() {
+            // run_demo_suite takes no token: honest finish-then-discard.
+            self.demo_cancel.cancel();
+            self.demo_status =
+                "Cancelling demo… the suite finishes, then its result is discarded."
+                    .to_string();
+        }
+    }
+
+    fn poll_demo(&mut self) {
+        self.promote_pending_shell_jobs();
+        let Some(rx) = &self.demo_rx else { return };
+        let mut finished: Option<Result<DemoSuiteResult, String>> = None;
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(DemoUiMsg::Event(ev)) => match ev {
+                    ProgressEvent::TierChosen { solver, tier } => {
+                        self.demo_status = format!("Running {solver} ({tier})");
+                    }
+                    ProgressEvent::RunningCoefficients { solver, cl, cd, .. } => {
+                        self.demo_status = format!("{solver}: Cl={cl:.4}, Cd={cd:.5}");
+                    }
+                    ProgressEvent::Done { solver, .. } => {
+                        self.demo_completed_solvers =
+                            (self.demo_completed_solvers + 1).min(6);
+                        self.demo_status = format!(
+                            "Finished {solver} ({}/6)",
+                            self.demo_completed_solvers
+                        );
+                    }
+                    ProgressEvent::IterationResidual { .. } => {}
+                },
+                Ok(DemoUiMsg::Done(res)) => {
+                    finished = Some(res);
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected && finished.is_none() {
+            self.demo_rx = None;
+            self.demo_running = false;
+            self.demo_status = "Demo failed: worker stopped without an answer.".to_string();
+            self.logs.push(self.demo_status.clone());
+            let job_id = self.demo_job_id.take();
+            let msg = self.demo_status.clone();
+            self.finish_shell_job(job_id, JobKind::DemoSuite, "failed", Some(msg));
+        } else if let Some(res) = finished {
+            self.demo_rx = None;
+            self.demo_running = false;
+            let cancelled = self.demo_cancel.is_cancelled();
+            let job_id = self.demo_job_id.take();
+            if cancelled {
+                self.demo_status =
+                    "Demo cancelled; result discarded.".to_string();
+                self.finish_shell_job(job_id, JobKind::DemoSuite, "cancelled", None);
+                return;
+            }
+            match res {
+                Ok(suite) => {
+                    self.demo_completed_solvers = suite.solvers.len();
+                    self.demo_status = format!(
+                        "Demo complete in {:.1} ms (all_passed={})",
+                        suite.total_wall_ms, suite.all_passed
+                    );
+                    self.demo_result = Some(suite);
+                    self.finish_shell_job(job_id, JobKind::DemoSuite, "completed", None);
+                }
+                Err(e) => {
+                    self.demo_status = format!("Demo failed: {e}");
+                    self.logs.push(format!("Demo suite failed: {e}"));
+                    self.finish_shell_job(
+                        job_id,
+                        JobKind::DemoSuite,
+                        "failed",
+                        Some(e),
+                    );
+                }
+            }
+        }
     }
 
     /// Dispatch one registry action. The single execution path:
@@ -5527,94 +6026,17 @@ impl eframe::App for BlackbirdApp {
             }
         }
 
+        // Poll every heavy owner every frame, dialog open or closed
+        // (PR-36b poll-while-closed): slots free and queued jobs
+        // promote without reopening a window.
+        self.cad_panel.poll_active_job();
+        self.workbench_state.poll_job();
+        self.extensions.poll_build();
         self.poll_solve();
-        if self.solve_running {
+        self.poll_demo();
+        self.poll_tests();
+        if self.job_registry.running_count() > 0 || self.job_registry.queued_count() > 0 {
             ctx.request_repaint();
-        }
-
-        if let Some(rx) = &self.demo_rx {
-            let mut finished = false;
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    DemoUiMsg::Event(ev) => match ev {
-                        ProgressEvent::TierChosen { solver, tier } => {
-                            self.demo_status = format!("Running {solver} ({tier})");
-                        }
-                        ProgressEvent::RunningCoefficients { solver, cl, cd, .. } => {
-                            self.demo_status = format!("{solver}: Cl={cl:.4}, Cd={cd:.5}");
-                        }
-                        ProgressEvent::Done { solver, .. } => {
-                            self.demo_completed_solvers = (self.demo_completed_solvers + 1).min(6);
-                            self.demo_status = format!("Finished {solver} ({}/6)", self.demo_completed_solvers);
-                        }
-                        ProgressEvent::IterationResidual { .. } => {}
-                    },
-                    DemoUiMsg::Done(res) => {
-                        self.demo_running = false;
-                        finished = true;
-                        match res {
-                            Ok(suite) => {
-                                self.demo_completed_solvers = suite.solvers.len();
-                                self.demo_status = format!(
-                                    "Demo complete in {:.1} ms (all_passed={})",
-                                    suite.total_wall_ms, suite.all_passed
-                                );
-                                self.demo_result = Some(suite);
-                            }
-                            Err(e) => {
-                                self.demo_status = format!("Demo failed: {e}");
-                                self.logs.push(format!("Demo suite failed: {e}"));
-                            }
-                        }
-                    }
-                }
-            }
-            if finished {
-                self.demo_rx = None;
-            } else if self.demo_running {
-                ctx.request_repaint();
-            }
-        }
-
-        // Drain the Tests worker channel (non-blocking, same pattern as
-        // the demo drain). The status line names the group now running.
-        if let Some(rx) = &self.tests_rx {
-            let mut finished = false;
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    TestUiMsg::GroupFinished(result) => {
-                        self.tests_results.push(result);
-                        let done = self.tests_results.len();
-                        let total = self.test_selected.iter().filter(|s| **s).count();
-                        let next_name: Option<&'static str> = VerifyGroup::all()
-                            .iter()
-                            .enumerate()
-                            .find(|(idx, g)| {
-                                self.test_selected[*idx]
-                                    && !self.tests_results.iter().any(|r| r.group == **g)
-                            })
-                            .map(|(_, g)| g.name());
-                        self.tests_status = match next_name {
-                            Some(name) => format!("Running {name}... ({done}/{total})"),
-                            None => format!("Finishing... ({done}/{total})"),
-                        };
-                    }
-                    TestUiMsg::Done(all_passed) => {
-                        self.tests_running = false;
-                        finished = true;
-                        self.tests_status = if all_passed {
-                            "All selected groups passed".to_string()
-                        } else {
-                            "One or more selected groups failed".to_string()
-                        };
-                    }
-                }
-            }
-            if finished {
-                self.tests_rx = None;
-            } else if self.tests_running {
-                ctx.request_repaint();
-            }
         }
 
         // 1. Fixed bottom status bar (24px) — always visible so chrome stays grounded.
@@ -5652,12 +6074,22 @@ impl eframe::App for BlackbirdApp {
                         "LIVE"
                     } else if self.solve_state.is_active() {
                         self.solve_state.label()
-                    } else if self.demo_running {
+                    } else if self.demo_running || self.tests_running {
                         "SOLVING"
+                    } else if self.job_registry.running_count() > 0 {
+                        "RUNNING"
+                    } else if self.job_registry.queued_count() > 0 {
+                        "QUEUED"
                     } else {
                         "IDLE"
                     };
-                    let solver_tone = if self.live_running || self.demo_running || self.solve_state.is_active() {
+                    let solver_tone = if self.live_running
+                        || self.demo_running
+                        || self.tests_running
+                        || self.solve_state.is_active()
+                        || self.job_registry.running_count() > 0
+                        || self.job_registry.queued_count() > 0
+                    {
                         BadgeTone::Accent
                     } else {
                         BadgeTone::Neutral
@@ -6053,16 +6485,19 @@ impl eframe::App for BlackbirdApp {
                                 });
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
-                                    if ui.add_enabled(!self.solve_running, egui::Button::new(if self.solve_running { "Solving…" } else { "Solve Current Scene" }).fill(t.bg_raised)).clicked() {
+                                    if ui.add_enabled(!self.solve_state.is_active(), egui::Button::new(if self.solve_running { "Solving…" } else if self.solve_state == blackbird_ui::solve_panel::ShellSolveState::Queued { "Solve Queued" } else { "Solve Current Scene" }).fill(t.bg_raised)).clicked() {
                                         self.dispatch_action(ActionId::SolveCurrentScene);
                                         ctx.request_repaint();
                                     }
-                                    if ui.add_enabled(self.solve_running && self.solve_state != blackbird_ui::solve_panel::ShellSolveState::Cancelling, egui::Button::new("Cancel Solve").fill(t.bg_raised)).clicked() {
+                                    if ui.add_enabled(self.solve_state.is_active() && self.solve_state != blackbird_ui::solve_panel::ShellSolveState::Cancelling, egui::Button::new("Cancel Solve").fill(t.bg_raised)).clicked() {
                                         self.dispatch_action(ActionId::CancelSolve);
                                     }
-                                    if ui.add_enabled(!self.demo_running, egui::Button::new("Run Demo Suite").fill(t.bg_raised)).clicked() {
+                                    if ui.add_enabled(!self.demo_running && self.shell_job_queued(JobKind::DemoSuite).is_none(), egui::Button::new("Run Demo Suite").fill(t.bg_raised)).clicked() {
                                         self.start_demo_suite();
                                         ctx.request_repaint();
+                                    }
+                                    if ui.add_enabled(self.demo_running || self.shell_job_queued(JobKind::DemoSuite).is_some(), egui::Button::new("Cancel Demo").fill(t.bg_raised)).clicked() {
+                                        self.cancel_demo_suite();
                                     }
                                 });
                                 if !self.solve_status.is_empty() {
@@ -6171,7 +6606,7 @@ impl eframe::App for BlackbirdApp {
                                     });
                                 } else {
                                     ui.small("No run open. Solve the current scene, or open a saved run to inspect its receipt.");
-                                    if ui.add_enabled(!self.solve_running, egui::Button::new(if self.solve_running { "Solving…" } else { "Solve Current Scene" })).clicked() {
+                                    if ui.add_enabled(!self.solve_state.is_active(), egui::Button::new(if self.solve_running { "Solving…" } else if self.solve_state == blackbird_ui::solve_panel::ShellSolveState::Queued { "Solve Queued" } else { "Solve Current Scene" })).clicked() {
                                         self.dispatch_action(ActionId::SolveCurrentScene);
                                     }
                                     if !self.solve_status.is_empty() {
@@ -6395,10 +6830,10 @@ impl eframe::App for BlackbirdApp {
                     match self.bottom_tab {
                         BottomTab::Residuals => {
                             ui.horizontal(|ui| {
-                                if ui.add_enabled(!self.solve_running, egui::Button::new(if self.solve_running { "Solving…" } else { "Solve Current Scene" })).clicked() {
+                                if ui.add_enabled(!self.solve_state.is_active(), egui::Button::new(if self.solve_running { "Solving…" } else if self.solve_state == blackbird_ui::solve_panel::ShellSolveState::Queued { "Solve Queued" } else { "Solve Current Scene" })).clicked() {
                                     self.dispatch_action(ActionId::SolveCurrentScene);
                                 }
-                                if ui.add_enabled(self.solve_running && self.solve_state != blackbird_ui::solve_panel::ShellSolveState::Cancelling, egui::Button::new("Cancel Solve")).clicked() {
+                                if ui.add_enabled(self.solve_state.is_active() && self.solve_state != blackbird_ui::solve_panel::ShellSolveState::Cancelling, egui::Button::new("Cancel Solve")).clicked() {
                                     self.dispatch_action(ActionId::CancelSolve);
                                 }
                                 ui.label(egui::RichText::new(format!(
@@ -7526,7 +7961,19 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         solve_status: String::new(),
         last_solve: None,
         action_log: blackbird_ui::solve_panel::ActionLog::new(),
+        job_registry: SharedJobRegistry::default(),
+        pending_shell_jobs: VecDeque::new(),
+        solve_job_id: None,
+        demo_job_id: None,
+        demo_cancel: blackbird_core::CancelToken::new(),
+        tests_job_id: None,
+        tests_cancel: blackbird_core::CancelToken::new(),
     };
+    // One registry for every heavy owner (PR-36b).
+    app.cad_panel.set_job_registry(app.job_registry.clone());
+    app.workbench_state
+        .set_job_registry(app.job_registry.clone());
+    app.extensions.set_job_registry(app.job_registry.clone());
     if let Some(path) = &run_path {
         app.open_run_file(path);
     }
@@ -7670,6 +8117,67 @@ fn solve_with_unmatched_run_refuses_by_name() {
         app.solve_status
     );
     assert!(app.last_solve.is_none(), "no invented outcome");
+}
+
+/// PR-36b: one shell registry admits every heavy owner. With the
+/// HeavyCpu slot occupied, scene solve / demo / verify / workbench
+/// queue FIFO with labelled positions, queued jobs cancel without
+/// spawning, and outcomes land in bounded registry history.
+#[test]
+fn shell_registry_queues_across_owners_and_cancels_queued() {
+    use blackbird_ui::solve_panel::ShellSolveState;
+    use blackbird_ui::workspace::ActionId;
+    let mut app = test_app(None, None);
+    assert!(app.cad_panel.job_registry.same_instance(&app.job_registry));
+    assert!(app
+        .workbench_state
+        .job_registry()
+        .same_instance(&app.job_registry));
+    assert!(app
+        .extensions
+        .job_registry()
+        .same_instance(&app.job_registry));
+
+    // Occupy the single HeavyCpu slot as another owner would.
+    let blocker = JobId::next();
+    assert_eq!(
+        app.job_registry.admit(blocker, JobKind::WorkbenchRun.class()),
+        Admission::Running
+    );
+
+    app.dispatch_action(ActionId::SolveCurrentScene);
+    assert_eq!(app.solve_state, ShellSolveState::Queued);
+    assert!(!app.solve_running, "queued solve must not spawn");
+    assert_eq!(app.shell_job_queued(JobKind::SceneSolve), Some(1));
+    app.cancel_solve();
+    assert_eq!(app.solve_state, ShellSolveState::Cancelled);
+    assert!(app.shell_job_queued(JobKind::SceneSolve).is_none());
+    assert!(app
+        .job_registry
+        .history()
+        .iter()
+        .any(|r| r.kind == JobKind::SceneSolve && r.outcome == "cancelled"));
+
+    app.start_demo_suite();
+    assert!(!app.demo_running);
+    assert_eq!(app.shell_job_queued(JobKind::DemoSuite), Some(1));
+    app.start_test_run();
+    assert!(!app.tests_running);
+    assert_eq!(app.shell_job_queued(JobKind::VerifyGroups), Some(2));
+    app.cancel_demo_suite();
+    app.cancel_test_run();
+    assert_eq!(app.job_registry.queued_count(), 0);
+
+    // Workbench queues behind the same slot through its own owner path.
+    app.workbench_state
+        .start_job(blackbird_ui::workbench::WorkbenchJobKind::Cad)
+        .expect("workbench submit queues");
+    assert!(app.workbench_state.job_running().is_none());
+    assert!(app.workbench_state.job_queued().is_some());
+    assert!(app.workbench_state.cancel_queued_job());
+
+    app.job_registry.finish(blocker);
+    assert_eq!(app.job_registry.running_count(), 0);
 }
 
 /// The exclusivity of saved-run mode and live mode, proved without
