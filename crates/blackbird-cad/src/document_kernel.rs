@@ -30,6 +30,7 @@ use crate::kernel::{
     KernelTopology, OutputSpec, TessellationOptions, TessellationProvenance,
 };
 use crate::picking::PickableTessellation;
+use crate::topological_rebind::{rebind_faces_edges_after_rebuild, RebuildNamingReport};
 
 pub const ENGINEERING_SCHEMA_VERSION: &str = "bb-engineering/1";
 
@@ -1314,6 +1315,74 @@ impl CadDocument {
             })?;
         self.anchor_kernel_edge(name, edge, feature_id)
     }
+
+    /// Production rebind caller (PLAN_55 rank 4): refreshes persistent
+    /// face/edge anchors against an exact-recompute report's kernel
+    /// topology. `recompute_exact` itself is read-only, so the caller that
+    /// installs the report (UI panel, workflow) invokes this to make the
+    /// rebind real instead of leaving `topological_rebind` as dead code.
+    ///
+    /// Fail-closed, all checked **before any anchor mutates**: a report
+    /// with no topology, a report for a part not in this document, or
+    /// duplicate kernel face/edge ids (corrupt identity) refuse by name.
+    /// Resolved anchors refresh geometry and bump `generation`;
+    /// Ambiguous (including bijection violations: two names claiming one
+    /// entity) and Lost anchors are left unchanged and named in the
+    /// returned report — downstream preflight/workflow must block on
+    /// `report.blocking_names()`, never guess. Vertex anchors are not
+    /// assessed: exact-kernel topology reports no vertices.
+    pub fn rebind_names_from_exact_report(
+        &mut self,
+        report: &ExactRecomputeReport,
+    ) -> Result<RebuildNamingReport, DocumentError> {
+        let topology = report.topology.as_ref().ok_or_else(|| {
+            DocumentError::Evaluation {
+                feature: "topological_rebind".into(),
+                message: format!(
+                    "exact recompute report for part '{}' carries no kernel topology;                      persistent names cannot be rebound and are left unchanged",
+                    report.part_id
+                ),
+            }
+        })?;
+        if !self.parts.iter().any(|part| part.id == report.part_id) {
+            return Err(DocumentError::Evaluation {
+                feature: "topological_rebind".into(),
+                message: format!(
+                    "exact recompute report is for part '{}', which is not in this document;                      refusing to rebind names against another part's topology",
+                    report.part_id
+                ),
+            });
+        }
+        let mut face_ids: Vec<usize> = topology.faces.iter().map(|f| f.kernel_id).collect();
+        face_ids.sort_unstable();
+        if let Some(dup) = face_ids.windows(2).find(|w| w[0] == w[1]) {
+            return Err(DocumentError::Evaluation {
+                feature: "topological_rebind".into(),
+                message: format!(
+                    "kernel topology reports duplicate face id {}; face identity is corrupt,                      refusing to rebind persistent names",
+                    dup[0]
+                ),
+            });
+        }
+        let mut edge_ids: Vec<usize> = topology.edges.iter().map(|e| e.kernel_id).collect();
+        edge_ids.sort_unstable();
+        if let Some(dup) = edge_ids.windows(2).find(|w| w[0] == w[1]) {
+            return Err(DocumentError::Evaluation {
+                feature: "topological_rebind".into(),
+                message: format!(
+                    "kernel topology reports duplicate edge id {}; edge identity is corrupt,                      refusing to rebind persistent names",
+                    dup[0]
+                ),
+            });
+        }
+        let faces = Self::kernel_faces_as_topology(topology);
+        let edges = Self::kernel_edges_as_topology(topology);
+        Ok(rebind_faces_edges_after_rebuild(
+            &mut self.topological_names,
+            &faces,
+            &edges,
+        ))
+    }
 }
 
 fn kernel_wire_segments(
@@ -1383,6 +1452,96 @@ mod tests {
             force_magnitude_n: 0.0,
             face_loads,
         }
+    }
+
+    fn rebind_fixture() -> (CadDocument, String, ExactRecomputeReport) {
+        let mut doc = CadDocument::new("rebind-doc");
+        let part = doc.add_part("Part1");
+        let face = KernelFace {
+            kernel_id: 7,
+            surface_type: "plane".into(),
+            area_m2: 1.0,
+            centroid_m: [0.0, 0.0, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            edge_ids: vec![],
+            adjacent_face_ids: vec![1, 2, 3, 4],
+        };
+        let topology = KernelTopology {
+            valid: true,
+            solid_count: 1,
+            volume_m3: 0.5,
+            area_m2: 6.0,
+            bbox_min_m: [0.0; 3],
+            bbox_max_m: [1.0; 3],
+            faces: vec![face.clone()],
+            edges: vec![],
+        };
+        doc.anchor_exact_face_by_id("support", &topology, 7, None)
+            .unwrap();
+        // A second anchor whose face is absent from the rebuild: Lost.
+        let gone = KernelFace {
+            kernel_id: 8,
+            centroid_m: [0.0, 0.0, -0.5],
+            normal: [0.0, 0.0, -1.0],
+            ..face
+        };
+        let gone_topo = KernelTopology {
+            faces: vec![gone],
+            ..topology.clone()
+        };
+        doc.anchor_exact_face_by_id("gone", &gone_topo, 8, None)
+            .unwrap();
+        let report = ExactRecomputeReport {
+            part_id: part.clone(),
+            statuses: vec![],
+            active_feature_count: 0,
+            shape: None,
+            topology: Some(topology),
+            step_path: None,
+            body_hash: Some("hash".into()),
+            tessellation_provenance: None,
+            names: vec![],
+            backend: "test".into(),
+        };
+        (doc, part, report)
+    }
+
+    #[test]
+    fn rebind_from_exact_report_refreshes_resolved_and_reports_lost() {
+        let (mut doc, _part, mut report) = rebind_fixture();
+        // Small in-tolerance edit so a resolved rebind refreshes geometry.
+        report.topology.as_mut().unwrap().faces[0].area_m2 = 1.02;
+        let naming = doc.rebind_names_from_exact_report(&report).unwrap();
+        assert_eq!((naming.resolved, naming.lost, naming.rebound), (1, 1, 1));
+        assert_eq!(naming.lost_names, vec!["gone".to_string()]);
+        assert_eq!(naming.rebuild_id_for("support"), Some("F7"));
+        assert_eq!(doc.topological_names.anchors["support"].area_m2, 1.02);
+        assert_eq!(doc.topological_names.anchors["support"].generation, 1);
+        // Lost anchor is untouched, ready for a later matching rebuild.
+        assert_eq!(doc.topological_names.anchors["gone"].generation, 0);
+    }
+
+    #[test]
+    fn rebind_from_exact_report_refuses_before_mutating() {
+        let (mut doc, _part, report) = rebind_fixture();
+        let before = doc.topological_names.clone();
+        // No topology: nothing to rebind against.
+        let mut no_topo = report.clone();
+        no_topo.topology = None;
+        let err = doc.rebind_names_from_exact_report(&no_topo).unwrap_err();
+        assert!(format!("{err}").contains("topology"), "{err}");
+        // Report for another part.
+        let mut wrong_part = report.clone();
+        wrong_part.part_id = "part-9999".into();
+        let err = doc.rebind_names_from_exact_report(&wrong_part).unwrap_err();
+        assert!(format!("{err}").contains("part-9999"), "{err}");
+        // Duplicate kernel face ids: identity is corrupt, refuse by id.
+        let mut dup = report.clone();
+        let face = dup.topology.as_ref().unwrap().faces[0].clone();
+        dup.topology.as_mut().unwrap().faces.push(face);
+        let err = doc.rebind_names_from_exact_report(&dup).unwrap_err();
+        assert!(format!("{err}").contains("duplicate"), "{err}");
+        assert_eq!(doc.topological_names, before);
     }
 
     #[test]

@@ -29,6 +29,7 @@ use blackbird_cad::kernel::discover_external_kernel;
 use blackbird_cad::picking::{pick_face, FacePick, PickRay};
 use blackbird_cad::selection::SelectionKind;
 use blackbird_cad::sketch_feature::add_sketch_extrude_feature;
+use blackbird_cad::topological_rebind::RebuildNamingReport;
 use blackbird_core::cancel::CancelToken;
 use blackbird_structures::mesh_study::{MeshStudyConfig, MeshStudyReport};
 use blackbird_structures::workflow::{
@@ -712,7 +713,34 @@ impl CadPanelState {
     /// Installs an exact recompute report as the pickable geometry,
     /// stamping it with the current document geometry hash and framing
     /// the pick camera on its tessellation bounds.
-    pub fn install_exact_report(&mut self, report: ExactRecomputeReport) {
+    ///
+    /// Production rebind caller (PLAN_55 rank 4): installing a report first
+    /// rebinds persistent face/edge anchors against its kernel topology
+    /// and applies the outcome to named selections, so Ambiguous/Lost
+    /// (including bijection violations) surface as selection status and
+    /// block preflight instead of silently keeping stale kernel ids.
+    /// Returns the naming report, or `None` when rebinding refused (no
+    /// topology / wrong part / duplicate kernel ids) — anchors are then
+    /// unchanged and the refusal is in `last_error`. A rebound anchor
+    /// dirties the document so the refreshed geometry is saved.
+    pub fn install_exact_report(
+        &mut self,
+        report: ExactRecomputeReport,
+    ) -> Option<RebuildNamingReport> {
+        let naming = match self.doc.rebind_names_from_exact_report(&report) {
+            Ok(naming) => {
+                self.selection
+                    .apply_rebind_resolutions(&naming.resolutions, &naming.edge_resolutions);
+                if naming.rebound + naming.edge_rebound > 0 {
+                    self.is_dirty = true;
+                }
+                Some(naming)
+            }
+            Err(e) => {
+                self.last_error = Some(format!("topological_rebind_refused: {e}"));
+                None
+            }
+        };
         if let Some(shape) = &report.shape {
             let mut min = [f64::INFINITY; 3];
             let mut max = [f64::NEG_INFINITY; 3];
@@ -736,6 +764,7 @@ impl CadPanelState {
         self.exact_report_geometry_hash = Some(self.geometry_hash());
         self.exact_report = Some(report);
         self.last_pick = None;
+        naming
     }
 
     /// Drops the exact report after a document mutation: its triangles
@@ -804,11 +833,31 @@ impl CadPanelState {
             "picking_provenance_unavailable: kernel reported no triangle-to-face \
              provenance; triangles are shown but face identity will not be guessed"
         };
-        self.install_exact_report(report);
-        self.last_error = None;
-        self.last_message = format!(
-            "Exact recompute complete via {backend}: {face_count} kernel faces; {provenance}."
-        );
+        let naming = self.install_exact_report(report);
+        let blocking = naming
+            .as_ref()
+            .map(|n| n.blocking_names())
+            .unwrap_or_default();
+        if blocking.is_empty() {
+            // Preserve a rebind refusal recorded by install; only clear the
+            // error when names actually rebound cleanly.
+            if naming.is_some() {
+                self.last_error = None;
+            }
+            self.last_message = format!(
+                "Exact recompute complete via {backend}: {face_count} kernel faces; {provenance}."
+            );
+        } else {
+            self.last_error = Some(format!(
+                "topological_names_blocking: {} named selection(s) Ambiguous/Lost after recompute ({}); analysis is blocked until re-picked, no face is guessed",
+                blocking.len(),
+                blocking.join(", ")
+            ));
+            self.last_message = format!(
+                "Exact recompute complete via {backend}: {face_count} kernel faces; {provenance}. {} named selection(s) need re-picking.",
+                blocking.len()
+            );
+        }
         Ok(())
     }
 
@@ -2739,7 +2788,7 @@ mod tests {
     fn pick_panel(provenance: bool) -> CadPanelState {
         let mut panel = CadPanelState::new();
         let report = synthetic_exact_report(&panel, provenance);
-        panel.install_exact_report(report);
+        let _ = panel.install_exact_report(report);
         panel.pick_camera.azimuth_rad = std::f32::consts::FRAC_PI_2;
         panel.pick_camera.elevation_rad = 0.0;
         panel
@@ -2749,6 +2798,58 @@ mod tests {
         let clip = panel.pick_camera.view_proj(1.0) * glam::Vec3::from(point).extend(1.0);
         let ndc = clip.truncate() / clip.w;
         ((ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5)
+    }
+
+    #[test]
+    fn install_exact_report_rebinds_anchors_and_selection_status() {
+        let mut panel = CadPanelState::new();
+        // Anchors: support matches synthetic face 7 (area edited in
+        // tolerance), load matches no face in the report.
+        let anchor = |name: &str, area_m2: f64, centroid_m: [f64; 3]| FaceAnchor {
+            name: name.into(),
+            area_m2,
+            centroid_m,
+            normal: [0.0, 0.0, 1.0],
+            adjacent_faces: 0,
+            feature_id: None,
+            generation: 0,
+        };
+        panel.doc.topological_names.anchors.insert(
+            "support".into(),
+            anchor("support", 0.59, [0.3, 0.5, 0.0]),
+        );
+        panel.doc.topological_names.anchors.insert(
+            "load".into(),
+            anchor("load", 0.6, [0.3, 0.5, -0.5]),
+        );
+        for (name, id) in [("support", "F1"), ("load", "F2")] {
+            panel.selection.named_selections.push(PersistentSelection {
+                name: name.into(),
+                kind: TopologyEntityKind::Face,
+                kernel_id: Some(id.into()),
+                status: SelectionResolveStatus::Resolved,
+            });
+        }
+        let report = synthetic_exact_report(&panel, true);
+        let naming = panel
+            .install_exact_report(report)
+            .expect("rebind report from install");
+        assert_eq!((naming.resolved, naming.lost), (1, 1));
+        assert_eq!(panel.doc.topological_names.anchors["support"].area_m2, 0.6);
+        assert_eq!(panel.doc.topological_names.anchors["support"].generation, 1);
+        let by_name = |n: &str| {
+            panel
+                .selection
+                .named_selections
+                .iter()
+                .find(|s| s.name == n)
+                .unwrap()
+        };
+        assert_eq!(by_name("support").status, SelectionResolveStatus::Resolved);
+        assert_eq!(by_name("support").kernel_id.as_deref(), Some("F7"));
+        assert_eq!(by_name("load").status, SelectionResolveStatus::Lost);
+        assert!(by_name("load").kernel_id.is_none());
+        assert!(panel.is_dirty, "rebound anchor geometry must dirty the doc");
     }
 
     #[test]

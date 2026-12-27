@@ -1715,6 +1715,54 @@ fn resolve_scored(
     }
 }
 
+/// Bijection enforcement (PLAN_55 rank 4): resolution is per-name, so two
+/// stored names with similar anchors could both resolve onto the same
+/// rebuilt entity and downstream code would bind two boundary conditions to
+/// one face believing they are distinct. Any rebuild id claimed by more
+/// than one Resolved name demotes every claimant to `Ambiguous` (candidates
+/// carries the contested id); no claimant is refreshed or bound. Overlapping
+/// selections on one entity must be modelled as one name until the model
+/// grows explicit aliasing.
+fn enforce_name_bijection(results: &mut [NameResolution]) {
+    let mut claims: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, resolution) in results.iter().enumerate() {
+        if let NameResolution::Resolved { rebuild_id, .. } = resolution {
+            claims.entry(rebuild_id.clone()).or_default().push(index);
+        }
+    }
+    for (rebuild_id, indices) in claims {
+        if indices.len() < 2 {
+            continue;
+        }
+        for index in indices {
+            let name = match &results[index] {
+                NameResolution::Resolved { name, .. } => name.clone(),
+                _ => continue,
+            };
+            results[index] = NameResolution::Ambiguous {
+                name,
+                candidates: vec![rebuild_id.clone()],
+            };
+        }
+    }
+}
+
+/// A stored anchor whose embedded name disagrees with its store key (or is
+/// empty) is hand-edited/corrupt: resolution reports it Lost by key name
+/// instead of trusting either spelling.
+fn anchor_integrity_lost(key: &str, anchor_name: &str) -> Option<NameResolution> {
+    if key.trim().is_empty() || anchor_name != key {
+        Some(NameResolution::Lost {
+            name: key.to_string(),
+            reason: format!(
+                "stored anchor name '{anchor_name}' does not match its store key '{key}'; refusing to resolve a hand-edited anchor"
+            ),
+        })
+    } else {
+        None
+    }
+}
+
 /// Resolves every stored face anchor against a rebuild's faces. Resolution
 /// uses multiple candidates and refuses ambiguous matches; an unmatched
 /// anchor is `Lost`, never silently rebound by list position.
@@ -1725,6 +1773,10 @@ pub fn resolve_topological_names(
     let rebuild_ids: Vec<String> = faces.iter().map(|f| f.rebuild_id.clone()).collect();
     let mut results = Vec::with_capacity(store.anchors.len());
     for (name, anchor) in &store.anchors {
+        if let Some(lost) = anchor_integrity_lost(name, &anchor.name) {
+            results.push(lost);
+            continue;
+        }
         let mut scored: Vec<(usize, f64)> = faces
             .iter()
             .enumerate()
@@ -1741,6 +1793,7 @@ pub fn resolve_topological_names(
             (other, _) => other,
         });
     }
+    enforce_name_bijection(&mut results);
     results
 }
 
@@ -1754,6 +1807,10 @@ pub fn resolve_edge_names(
     let rebuild_ids: Vec<String> = edges.iter().map(|e| e.rebuild_id.clone()).collect();
     let mut results = Vec::with_capacity(store.edge_anchors.len());
     for (name, anchor) in &store.edge_anchors {
+        if let Some(lost) = anchor_integrity_lost(name, &anchor.name) {
+            results.push(lost);
+            continue;
+        }
         let mut scored: Vec<(usize, f64)> = edges
             .iter()
             .enumerate()
@@ -1770,6 +1827,7 @@ pub fn resolve_edge_names(
             (other, _) => other,
         });
     }
+    enforce_name_bijection(&mut results);
     results
 }
 
@@ -1782,6 +1840,10 @@ pub fn resolve_vertex_names(
     let rebuild_ids: Vec<String> = vertices.iter().map(|v| v.rebuild_id.clone()).collect();
     let mut results = Vec::with_capacity(store.vertex_anchors.len());
     for (name, anchor) in &store.vertex_anchors {
+        if let Some(lost) = anchor_integrity_lost(name, &anchor.name) {
+            results.push(lost);
+            continue;
+        }
         let mut scored: Vec<(usize, f64)> = vertices
             .iter()
             .enumerate()
@@ -1797,6 +1859,7 @@ pub fn resolve_vertex_names(
             (other, _) => other,
         });
     }
+    enforce_name_bijection(&mut results);
     results
 }
 
@@ -3522,6 +3585,73 @@ mod tests {
         assert!(results
             .iter()
             .any(|r| matches!(r, NameResolution::Ambiguous { name, .. } if name == "bottom")));
+    }
+
+    #[test]
+    fn two_names_claiming_one_entity_are_both_ambiguous_bijection() {
+        // Face: two anchors with (near-)identical signatures both match the
+        // single rebuilt face. Neither may resolve onto it.
+        let f = face("Face1", 1.0, [0.0, 0.0, 0.5], [0.0, 0.0, 1.0], 4);
+        let mut store = TopologicalNameStore::default();
+        store.anchor_face("support", &f).unwrap();
+        store.anchor_face("pressure", &f).unwrap();
+        let results = resolve_topological_names(&store, std::slice::from_ref(&f));
+        assert_eq!(results.len(), 2);
+        for r in &results {
+            assert!(
+                matches!(r, NameResolution::Ambiguous { candidates, .. } if candidates == &vec!["Face1".to_string()]),
+                "{r:?}"
+            );
+        }
+        // Edge and vertex kinds enforce the same bijection.
+        let edge = TopologyEdge {
+            rebuild_id: "E1".into(),
+            curve_type: "line".into(),
+            length_m: 2.0,
+            midpoint_m: [1.0, 0.0, 0.0],
+            tangent: [1.0, 0.0, 0.0],
+            adjacent_faces: 2,
+            feature_id: Some("feat-1".into()),
+        };
+        let mut store = TopologicalNameStore::default();
+        store.anchor_edge("edge_a", &edge).unwrap();
+        store.anchor_edge("edge_b", &edge).unwrap();
+        let results = resolve_edge_names(&store, &[edge]);
+        assert!(results
+            .iter()
+            .all(|r| matches!(r, NameResolution::Ambiguous { .. })));
+        let vertex = TopologyVertex {
+            rebuild_id: "V1".into(),
+            position_m: [0.0, 0.0, 0.0],
+            adjacent_edges: 3,
+            adjacent_faces: 3,
+            feature_id: Some("feat-1".into()),
+        };
+        let mut store = TopologicalNameStore::default();
+        store.anchor_vertex("corner_a", &vertex).unwrap();
+        store.anchor_vertex("corner_b", &vertex).unwrap();
+        let results = resolve_vertex_names(&store, &[vertex]);
+        assert!(results
+            .iter()
+            .all(|r| matches!(r, NameResolution::Ambiguous { .. })));
+    }
+
+    #[test]
+    fn anchor_key_name_mismatch_resolves_lost_by_name() {
+        // Hand-edited store: map key and embedded anchor name disagree.
+        let f = face("Face1", 1.0, [0.0, 0.0, 0.5], [0.0, 0.0, 1.0], 4);
+        let mut store = TopologicalNameStore::default();
+        store.anchor_face("support", &f).unwrap();
+        store.anchors.get_mut("support").unwrap().name = "tampered".into();
+        let results = resolve_topological_names(&store, std::slice::from_ref(&f));
+        assert_eq!(results.len(), 1);
+        match &results[0] {
+            NameResolution::Lost { name, reason } => {
+                assert_eq!(name, "support");
+                assert!(reason.contains("tampered"), "{reason}");
+            }
+            other => panic!("expected Lost, got {other:?}"),
+        }
     }
 
     #[test]

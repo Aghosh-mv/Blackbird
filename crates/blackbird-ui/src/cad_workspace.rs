@@ -11,6 +11,7 @@
 //! shell to dispatch. The pre-existing shell workspace/action-registry model
 //! lives unchanged in `crate::workspace`.
 
+use blackbird_cad::document::NameResolution;
 use serde::{Deserialize, Serialize};
 
 pub const WORKSPACE_STATE_SCHEMA: &str = "bb-ui-workspace/1";
@@ -268,6 +269,52 @@ impl CadTopologySelectionState {
             });
         }
         Ok(())
+    }
+
+    /// Applies a topological rebind outcome to named selections (PLAN_55
+    /// rank 4): Resolved updates status + kernel id to the rebuilt entity,
+    /// Ambiguous/Lost set the status and clear the kernel id so preflight
+    /// blocks by name instead of binding a stale id. Face resolutions only
+    /// touch Face selections and edge resolutions only Edge selections, so
+    /// a hand-edited cross-kind name collision cannot cross-wire kinds.
+    /// Selections with no resolution (no persisted anchor) are untouched —
+    /// UI naming reaching the anchor store is a separate gap, and inventing
+    /// a status for them here would be a guess.
+    pub fn apply_rebind_resolutions(
+        &mut self,
+        face_resolutions: &[NameResolution],
+        edge_resolutions: &[NameResolution],
+    ) {
+        for (kind, resolutions) in [
+            (TopologyEntityKind::Face, face_resolutions),
+            (TopologyEntityKind::Edge, edge_resolutions),
+        ] {
+            for resolution in resolutions {
+                let (name, status, kernel_id) = match resolution {
+                    NameResolution::Resolved {
+                        name, rebuild_id, ..
+                    } => (
+                        name,
+                        SelectionResolveStatus::Resolved,
+                        Some(rebuild_id.clone()),
+                    ),
+                    NameResolution::Ambiguous { name, .. } => {
+                        (name, SelectionResolveStatus::Ambiguous, None)
+                    }
+                    NameResolution::Lost { name, .. } => {
+                        (name, SelectionResolveStatus::Lost, None)
+                    }
+                };
+                if let Some(sel) = self
+                    .named_selections
+                    .iter_mut()
+                    .find(|sel| sel.kind == kind && &sel.name == name)
+                {
+                    sel.status = status;
+                    sel.kernel_id = kernel_id;
+                }
+            }
+        }
     }
 
     pub fn mark_resolution(&mut self, name: &str, status: SelectionResolveStatus) -> bool {
@@ -601,6 +648,48 @@ mod tests {
         assert!(sel.named_selections[0].kernel_id.is_none());
         sel.clear();
         assert!(sel.active_items.is_empty());
+    }
+
+    #[test]
+    fn apply_rebind_resolutions_updates_status_and_kernel_id() {
+        use blackbird_cad::document::NameResolution;
+        let mut sel = CadTopologySelectionState::default();
+        sel.select(TopologyEntityKind::Face, "F1", false);
+        sel.assign_name("support").unwrap();
+        sel.select(TopologyEntityKind::Face, "F2", false);
+        sel.assign_name("load").unwrap();
+        sel.select(TopologyEntityKind::Edge, "E1", false);
+        sel.assign_name("tip_edge").unwrap();
+        let face_resolutions = vec![
+            NameResolution::Resolved {
+                name: "support".into(),
+                rebuild_id: "F7".into(),
+                score: 0.0,
+            },
+            NameResolution::Ambiguous {
+                name: "load".into(),
+                candidates: vec!["F7".into()],
+            },
+            // A face resolution must not touch the edge selection of a
+            // different kind even if names collide in a hand-edited store.
+            NameResolution::Lost {
+                name: "tip_edge".into(),
+                reason: "gone".into(),
+            },
+        ];
+        let edge_resolutions = vec![NameResolution::Resolved {
+            name: "tip_edge".into(),
+            rebuild_id: "E9".into(),
+            score: 0.0,
+        }];
+        sel.apply_rebind_resolutions(&face_resolutions, &edge_resolutions);
+        let by_name = |n: &str| sel.named_selections.iter().find(|s| s.name == n).unwrap();
+        assert_eq!(by_name("support").status, SelectionResolveStatus::Resolved);
+        assert_eq!(by_name("support").kernel_id.as_deref(), Some("F7"));
+        assert_eq!(by_name("load").status, SelectionResolveStatus::Ambiguous);
+        assert!(by_name("load").kernel_id.is_none());
+        assert_eq!(by_name("tip_edge").status, SelectionResolveStatus::Resolved);
+        assert_eq!(by_name("tip_edge").kernel_id.as_deref(), Some("E9"));
     }
 
     #[test]

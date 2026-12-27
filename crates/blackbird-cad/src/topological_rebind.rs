@@ -121,6 +121,24 @@ impl RebuildNamingReport {
     pub fn vertex_outcome_for(&self, name: &str) -> Option<&NameResolution> {
         find_outcome(&self.vertex_resolutions, name)
     }
+
+    /// Every name that blocks downstream analysis after this rebuild:
+    /// ambiguous (including bijection violations) and lost, across faces,
+    /// edges and vertices. Empty iff `all_resolved()`.
+    pub fn blocking_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for list in [
+            &self.ambiguous_names,
+            &self.lost_names,
+            &self.edge_ambiguous_names,
+            &self.edge_lost_names,
+            &self.vertex_ambiguous_names,
+            &self.vertex_lost_names,
+        ] {
+            names.extend(list.iter().cloned());
+        }
+        names
+    }
 }
 
 /// Resolves every face name in `store` against a rebuild's faces and refreshes
@@ -134,7 +152,20 @@ pub fn rebind_names_after_rebuild(
     store: &mut TopologicalNameStore,
     faces: &[TopologyFace],
 ) -> RebuildNamingReport {
-    rebind_topology_after_rebuild(store, faces, &[], &[])
+    rebind_impl(store, faces, Some(&[]), Some(&[]))
+}
+
+/// Faces+edges rebind for exact-kernel reports, whose topology carries no
+/// vertices: vertex anchors are **not assessed** (left untouched, absent
+/// from the report) rather than falsely reported Lost against an empty
+/// vertex list. This is the production entry point used by
+/// `CadDocument::rebind_names_from_exact_report`.
+pub fn rebind_faces_edges_after_rebuild(
+    store: &mut TopologicalNameStore,
+    faces: &[TopologyFace],
+    edges: &[TopologyEdge],
+) -> RebuildNamingReport {
+    rebind_impl(store, faces, Some(edges), None)
 }
 
 /// Resolves every stored face, edge and vertex name against a rebuild and
@@ -146,6 +177,15 @@ pub fn rebind_topology_after_rebuild(
     faces: &[TopologyFace],
     edges: &[TopologyEdge],
     vertices: &[TopologyVertex],
+) -> RebuildNamingReport {
+    rebind_impl(store, faces, Some(edges), Some(vertices))
+}
+
+fn rebind_impl(
+    store: &mut TopologicalNameStore,
+    faces: &[TopologyFace],
+    edges: Option<&[TopologyEdge]>,
+    vertices: Option<&[TopologyVertex]>,
 ) -> RebuildNamingReport {
     let resolutions = resolve_topological_names(store, faces);
     let (mut resolved, mut ambiguous, mut lost, mut rebound) = (0usize, 0usize, 0usize, 0usize);
@@ -190,7 +230,8 @@ pub fn rebind_topology_after_rebuild(
         }
     }
 
-    let edge_resolutions = resolve_edge_names(store, edges);
+    let edge_resolutions = edges.map_or_else(Vec::new, |edges| resolve_edge_names(store, edges));
+    let edges = edges.unwrap_or(&[]);
     let (mut edge_resolved, mut edge_ambiguous, mut edge_lost, mut edge_rebound) =
         (0usize, 0usize, 0usize, 0usize);
     let mut edge_lost_names = Vec::new();
@@ -235,7 +276,9 @@ pub fn rebind_topology_after_rebuild(
         }
     }
 
-    let vertex_resolutions = resolve_vertex_names(store, vertices);
+    let vertex_resolutions =
+        vertices.map_or_else(Vec::new, |vertices| resolve_vertex_names(store, vertices));
+    let vertices = vertices.unwrap_or(&[]);
     let (mut vertex_resolved, mut vertex_ambiguous, mut vertex_lost, mut vertex_rebound) =
         (0usize, 0usize, 0usize, 0usize);
     let mut vertex_lost_names = Vec::new();
@@ -577,6 +620,25 @@ mod tests {
         assert!(store.anchors.is_empty());
         assert!(store.edge_anchors.is_empty());
         assert!(store.vertex_anchors.is_empty());
+    }
+
+    #[test]
+    fn bijection_violation_rebinds_neither_name_and_keeps_anchors() {
+        let mut store = store_with_top_face();
+        let top = face("Face1", 1.0, [0.0, 0.0, 0.5]);
+        store.anchor_face("pressure", &top).unwrap();
+        // Slightly edited geometry: a (wrong) resolution would refresh both
+        // anchors and bump generations; bijection refusal must not.
+        let edited = face("Face9", 1.02, [0.0005, 0.0, 0.5]);
+        let report = rebind_names_after_rebuild(&mut store, &[edited]);
+        assert!(!report.all_resolved());
+        assert_eq!((report.resolved, report.ambiguous, report.rebound), (0, 2, 0));
+        assert_eq!(report.ambiguous_names, vec!["pressure".to_string(), "top".to_string()]);
+        for name in ["top", "pressure"] {
+            let anchor = store.anchors.get(name).unwrap();
+            assert_eq!(anchor.area_m2, 1.0);
+            assert_eq!(anchor.generation, 0);
+        }
     }
 
     fn store_with_legacy_inward_normal_anchor() -> TopologicalNameStore {
