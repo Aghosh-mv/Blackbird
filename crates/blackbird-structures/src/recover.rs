@@ -46,6 +46,15 @@ pub enum RecoverError {
     Element(#[from] ElementError),
     #[error(transparent)]
     Solve(#[from] SolveError),
+    #[error("non-finite structural result field: {0}")]
+    NonFiniteResult(String),
+    #[error(
+        "structural result is not in equilibrium: force residual {force_residual_n:?} N, moment residual {moment_residual_nm:?} N*m"
+    )]
+    EquilibriumResidual {
+        force_residual_n: [f64; 3],
+        moment_residual_nm: [f64; 3],
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -163,6 +172,18 @@ pub struct StructResults {
 pub struct StructReceipt {
     pub run_id: String,
     pub scene_hash: String,
+    /// Material record actually solved with. The scene stores only the
+    /// material name, so without this an edited material file changed
+    /// the physics under an identical scene hash/run id. Additive:
+    /// legacy receipts load with empty strings (unverified material).
+    #[serde(default)]
+    pub material_name: String,
+    #[serde(default)]
+    pub material_hash: String,
+    /// `sha256(scene_hash || material_hash)` — the full input identity
+    /// `run_id` is derived from. Empty on legacy receipts.
+    #[serde(default)]
+    pub input_hash: String,
     pub solver: String,
     pub solver_version: String,
     pub seed: u64,
@@ -177,6 +198,93 @@ pub struct StructReceipt {
 pub struct StructRunOutput {
     pub receipt: StructReceipt,
     pub results: StructResults,
+}
+
+/// PLAN_55 P3 result-integrity gate for the direct scene path, mirroring
+/// the CAD workflow's equilibrium check: every reported quantity must be
+/// finite (NaN/Inf would serialise as JSON `null` under a "completed"
+/// receipt, and `f64::max` folds NaN away in the headline maxima), and
+/// reaction resultants must cancel the applied resultants within the
+/// same scale-aware relative tolerance the workflow uses
+/// (`workflow::EQUILIBRIUM_REL_TOL`, force scale `max(|applied|, 1 N)`,
+/// moment scale `max(|applied moment|, |applied force|, 1)`).
+pub fn validate_struct_results(results: &StructResults) -> Result<(), RecoverError> {
+    fn finite(field: &str, value: f64) -> Result<(), RecoverError> {
+        if value.is_finite() {
+            Ok(())
+        } else {
+            Err(RecoverError::NonFiniteResult(format!("{field} = {value}")))
+        }
+    }
+    finite("max_displacement_m", results.max_displacement_m)?;
+    finite("max_abs_axial_stress_pa", results.max_abs_axial_stress_pa)?;
+    finite("max_von_mises_pa", results.max_von_mises_pa)?;
+    if let Some(fos) = results.min_safety_factor_yield {
+        finite("min_safety_factor_yield", fos)?;
+    }
+    for (name, v) in [
+        ("reaction_sum_n", results.reaction_sum_n),
+        ("applied_load_sum_n", results.applied_load_sum_n),
+        ("reaction_moment_sum_nm", results.reaction_moment_sum_nm),
+        (
+            "applied_load_moment_sum_nm",
+            results.applied_load_moment_sum_nm,
+        ),
+    ] {
+        for (d, x) in v.iter().enumerate() {
+            finite(&format!("{name}[{d}]"), *x)?;
+        }
+    }
+    for (i, u) in results.nodal_displacements_m.iter().enumerate() {
+        for (d, x) in u.iter().enumerate() {
+            finite(&format!("nodal_displacements_m[{i}][{d}]"), *x)?;
+        }
+    }
+    for e in &results.element_stresses {
+        finite(
+            &format!("element {} axial_strain", e.element_id),
+            e.axial_strain,
+        )?;
+        finite(
+            &format!("element {} axial_stress_pa", e.element_id),
+            e.axial_stress_pa,
+        )?;
+        finite(
+            &format!("element {} von_mises_pa", e.element_id),
+            e.von_mises_pa,
+        )?;
+        finite(&format!("element {} tresca_pa", e.element_id), e.tresca_pa)?;
+        for (d, x) in e.principal_stresses_pa.iter().enumerate() {
+            finite(
+                &format!("element {} principal_stresses_pa[{d}]", e.element_id),
+                *x,
+            )?;
+        }
+        for (d, x) in e.voigt_stress_pa.iter().enumerate() {
+            finite(
+                &format!("element {} voigt_stress_pa[{d}]", e.element_id),
+                *x,
+            )?;
+        }
+    }
+    finite(
+        "load_path.peak_von_mises_pa",
+        results.load_path.peak_von_mises_pa,
+    )?;
+
+    let report = crate::workflow::EquilibriumReport::new(
+        results.applied_load_sum_n,
+        results.reaction_sum_n,
+        results.applied_load_moment_sum_nm,
+        results.reaction_moment_sum_nm,
+    );
+    if !report.passed {
+        return Err(RecoverError::EquilibriumResidual {
+            force_residual_n: report.force_residual_n,
+            moment_residual_nm: report.moment_residual_nm,
+        });
+    }
+    Ok(())
 }
 
 pub fn run_struct_scene(
@@ -473,9 +581,14 @@ pub fn run_struct_scene(
         load_path,
     };
 
+    // No "completed" receipt for non-finite or unbalanced results.
+    validate_struct_results(&results)?;
+
     let scene_hash = scene.canonical_hash()?;
+    let material_hash = sha256_hex(&serde_json::to_vec(&mat)?);
+    let input_hash = sha256_hex(format!("{scene_hash}{material_hash}").as_bytes());
     let results_hash = sha256_hex(&serde_json::to_vec(&results)?);
-    let run_id = format!("struct-{}", &scene_hash[..12]);
+    let run_id = format!("struct-{}", &input_hash[..12]);
     let solver_name = match scene.analysis {
         StructAnalysisKind::TrussLinearStatic => "truss_linear_static",
         StructAnalysisKind::LinearStatic => "linear_static",
@@ -483,6 +596,9 @@ pub fn run_struct_scene(
     let receipt = StructReceipt {
         run_id,
         scene_hash,
+        material_name: scene.material.clone(),
+        material_hash,
+        input_hash,
         solver: solver_name.to_string(),
         solver_version: env!("CARGO_PKG_VERSION").to_string(),
         seed: scene.seed,
@@ -650,5 +766,84 @@ mod tests {
             }
             other => panic!("expected preflight refusal, got {other:?}"),
         }
+    }
+
+    /// PLAN_55 P3: a finite but overflowing load must not produce a
+    /// "completed" receipt whose NaN/Inf fields serialise as JSON null
+    /// and whose maxima fold the non-finite values away.
+    #[test]
+    fn overflowing_load_is_refused_not_completed_with_non_finite_results() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let raw = std::fs::read_to_string(root.join("cases/structures_cantilever/scene.json"))
+            .expect("checked-in cantilever case");
+        let mut scene = StructScene::from_json_str(&raw).unwrap();
+        // Finite prescribed tip displacement; recovered stress/reactions
+        // overflow past f64 while displacements stay finite, so the
+        // solver's own finite check does not catch this path.
+        scene.dirichlet_bcs.push(crate::assemble::DirichletBc {
+            node: 10,
+            dof: 2,
+            value: 1.0e298,
+        });
+        let err = run_struct_scene(&scene, Some(&root.join("materials"))).unwrap_err();
+        assert!(
+            matches!(err, RecoverError::NonFiniteResult(_)),
+            "expected non-finite refusal, got {err:?}"
+        );
+    }
+
+    /// PLAN_55 P3: the direct path gates equilibrium with the same
+    /// scale-aware 1e-6 report as the CAD workflow, and the finite
+    /// validator names the offending field.
+    #[test]
+    fn validate_struct_results_refuses_non_finite_and_unbalanced() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let raw = std::fs::read_to_string(root.join("cases/structures_cantilever/scene.json"))
+            .expect("checked-in cantilever case");
+        let scene = StructScene::from_json_str(&raw).unwrap();
+        let out = run_struct_scene(&scene, Some(&root.join("materials"))).unwrap();
+        validate_struct_results(&out.results).expect("balanced finite results pass");
+
+        let mut bad = out.results.clone();
+        bad.nodal_displacements_m[1][0] = f64::NAN;
+        assert!(matches!(
+            validate_struct_results(&bad),
+            Err(RecoverError::NonFiniteResult(_))
+        ));
+
+        let mut bad = out.results.clone();
+        bad.reaction_sum_n[2] = 0.0;
+        assert!(matches!(
+            validate_struct_results(&bad),
+            Err(RecoverError::EquilibriumResidual { .. })
+        ));
+    }
+
+    /// PLAN_55 P3: editing the material record must change the run
+    /// identity even though the scene (name only) is byte-identical.
+    #[test]
+    fn material_edit_changes_input_hash_and_run_id() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let raw = std::fs::read_to_string(root.join("cases/structures_cantilever/scene.json"))
+            .expect("checked-in cantilever case");
+        let scene = StructScene::from_json_str(&raw).unwrap();
+        let base = run_struct_scene(&scene, Some(&root.join("materials"))).unwrap();
+        assert_eq!(base.receipt.material_name, "Steel 4340");
+        assert_eq!(base.receipt.material_hash.len(), 64);
+        assert_eq!(base.receipt.input_hash.len(), 64);
+
+        let dir = std::env::temp_dir().join(format!("bb-p3-material-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mat_raw = std::fs::read_to_string(root.join("materials/steel_4340.json")).unwrap();
+        let modified = mat_raw.replace("200000000000.0", "100000000000.0");
+        assert_ne!(modified, mat_raw);
+        std::fs::write(dir.join("steel_4340.json"), modified).unwrap();
+        let other = run_struct_scene(&scene, Some(&dir)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(base.receipt.scene_hash, other.receipt.scene_hash);
+        assert_ne!(base.receipt.material_hash, other.receipt.material_hash);
+        assert_ne!(base.receipt.input_hash, other.receipt.input_hash);
+        assert_ne!(base.receipt.run_id, other.receipt.run_id);
     }
 }

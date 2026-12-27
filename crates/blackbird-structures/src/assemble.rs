@@ -760,6 +760,78 @@ mod tests {
         assert!(disp[TIP + 1].abs() < 1e-15);
     }
 
+    /// PLAN_55 P3 analytical torsion benchmark: tip couple about the beam
+    /// axis, theta = T L / (G J). J is hardcoded from the rectangular
+    /// torsion formula for 0.05x0.10 (not read back from the section, so
+    /// the J formula itself is pinned); root reaction couple must cancel.
+    #[test]
+    fn tip_torsion_matches_theta_equals_tl_over_gj() {
+        let mesh = StructMesh {
+            nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Beam2,
+                nodes: vec![0, 1],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let sections = SectionConfig {
+            bar_area_m2: None,
+            beam_section: Some(BeamSection::rectangular(0.05, 0.10)),
+            shell_thickness_m: None,
+        };
+        let bcs: Vec<DirichletBc> = (0..6)
+            .map(|dof| DirichletBc {
+                node: 0,
+                dof,
+                value: 0.0,
+            })
+            .collect();
+        let torque = 1000.0_f64;
+        let loads = vec![PointLoad {
+            node: 1,
+            force: [0.0; 3],
+            moment: [torque, 0.0, 0.0],
+        }];
+        let sys = assemble_static_system(
+            &mesh,
+            &material(),
+            &sections,
+            &bcs,
+            &[],
+            &loads,
+            &[],
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let sol = solve_linear_system(&sys).unwrap();
+        let el = material().require_isotropic_elastic().unwrap();
+        let g_pa = el.e_pa / (2.0 * (1.0 + el.nu));
+        let j_m4 = 2.8610e-6_f64;
+        let expected = torque / (g_pa * j_m4);
+        let got = sol.displacements[TIP + 3];
+        assert!(
+            (got - expected).abs() / expected < 1e-4,
+            "tip twist {got:e} rad vs TL/(GJ) {expected:e}"
+        );
+        for d in [0, 1, 2, 4, 5] {
+            assert!(sol.displacements[TIP + d].abs() < 1e-15, "dof {d}");
+        }
+        assert!(
+            (sol.reactions[3] + torque).abs() < 1e-6,
+            "root reaction couple {} vs -{torque}",
+            sol.reactions[3]
+        );
+        for d in 0..3 {
+            assert!(sol.reactions[d].abs() < 1e-9, "force reaction dof {d}");
+        }
+    }
+
     /// A uniform mapped aero pressure puts `p * A` on the shell, along the
     /// element normal, split equally between the three corners. This is the
     /// one-way CFD-to-structure coupling used for panel/VLM loads, so a
