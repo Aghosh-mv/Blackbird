@@ -64,16 +64,20 @@ fn mesh_diagonal(mesh: &StructMesh) -> f64 {
         }
     }
     let d = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
-    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+    d[0].hypot(d[1]).hypot(d[2])
 }
 
-/// Applies a deformation scale to saved nodal displacements. Scaling is a
-/// display aid only; the unscaled displacement stays the physical result.
-pub fn apply_deformation_scale(
+/// Validates the mesh/displacement pairing shared by deformation scaling
+/// and node probing, returning the peak displacement magnitude. Counts must
+/// match and every mesh node and displacement component must be finite
+/// (named by node index and axis); a NaN would otherwise fold away in the
+/// peak-magnitude max and surface as a plausible wrong view. Magnitudes
+/// use `hypot` so large-but-finite components do not overflow spuriously,
+/// and a magnitude that still overflows is refused by node.
+fn validate_displacements(
     mesh: &StructMesh,
     results: &StructResults,
-    requested: DeformationScale,
-) -> Result<DeformationView, PostprocessError> {
+) -> Result<f64, PostprocessError> {
     if results.nodal_displacements_m.len() != mesh.nodes.len() {
         return Err(PostprocessError::InvalidInput {
             field: "nodal_displacements_m",
@@ -84,11 +88,52 @@ pub fn apply_deformation_scale(
             ),
         });
     }
-    let max_disp = results
-        .nodal_displacements_m
-        .iter()
-        .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
-        .fold(0.0_f64, f64::max);
+    for (i, node) in mesh.nodes.iter().enumerate() {
+        for (axis, &value) in node.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(PostprocessError::InvalidInput {
+                    field: "mesh.nodes",
+                    reason: format!(
+                        "mesh node {i} axis {axis} must be finite, got {}",
+                        value
+                    ),
+                });
+            }
+        }
+    }
+    let mut max_disp = 0.0_f64;
+    for (i, u) in results.nodal_displacements_m.iter().enumerate() {
+        for (axis, &value) in u.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(PostprocessError::InvalidInput {
+                    field: "nodal_displacements_m",
+                    reason: format!(
+                        "displacement node {i} axis {axis} must be finite, got {}",
+                        value
+                    ),
+                });
+            }
+        }
+        let magnitude = u[0].hypot(u[1]).hypot(u[2]);
+        if !magnitude.is_finite() {
+            return Err(PostprocessError::InvalidInput {
+                field: "nodal_displacements_m",
+                reason: format!("displacement magnitude at node {i} is not finite for {u:?}"),
+            });
+        }
+        max_disp = max_disp.max(magnitude);
+    }
+    Ok(max_disp)
+}
+
+/// Applies a deformation scale to saved nodal displacements. Scaling is a
+/// display aid only; the unscaled displacement stays the physical result.
+pub fn apply_deformation_scale(
+    mesh: &StructMesh,
+    results: &StructResults,
+    requested: DeformationScale,
+) -> Result<DeformationView, PostprocessError> {
+    let max_disp = validate_displacements(mesh, results)?;
     let (applied_factor, note) = match requested {
         DeformationScale::Real => (1.0, "true scale (factor 1.0)".to_string()),
         DeformationScale::Scale { factor } => {
@@ -125,22 +170,43 @@ pub fn apply_deformation_scale(
             }
         }
     };
-    let nodal_displacements_m = results
-        .nodal_displacements_m
-        .iter()
-        .map(|u| {
-            [
-                u[0] * applied_factor,
-                u[1] * applied_factor,
-                u[2] * applied_factor,
-            ]
-        })
-        .collect();
+    // A finite factor can still overflow a large finite displacement;
+    // refuse by node/axis instead of emitting an infinite view.
+    let mut nodal_displacements_m = Vec::with_capacity(results.nodal_displacements_m.len());
+    for (i, u) in results.nodal_displacements_m.iter().enumerate() {
+        let scaled = [
+            u[0] * applied_factor,
+            u[1] * applied_factor,
+            u[2] * applied_factor,
+        ];
+        for (axis, &scaled_value) in scaled.iter().enumerate() {
+            if !scaled_value.is_finite() {
+                return Err(PostprocessError::InvalidInput {
+                    field: "nodal_displacements_m",
+                    reason: format!(
+                        "scaled displacement at node {i} axis {axis} is not finite \
+                         ({} x factor {applied_factor})",
+                        u[axis]
+                    ),
+                });
+            }
+        }
+        nodal_displacements_m.push(scaled);
+    }
+    let scaled_max_displacement_m = max_disp * applied_factor;
+    if !scaled_max_displacement_m.is_finite() {
+        return Err(PostprocessError::InvalidInput {
+            field: "nodal_displacements_m",
+            reason: format!(
+                "scaled max displacement is not finite ({max_disp} x factor {applied_factor})"
+            ),
+        });
+    }
     Ok(DeformationView {
         requested,
         applied_factor,
         max_displacement_m: max_disp,
-        scaled_max_displacement_m: max_disp * applied_factor,
+        scaled_max_displacement_m,
         nodal_displacements_m,
         note,
     })
@@ -206,6 +272,85 @@ fn validate_bands(bands: &[StressDisplayBand]) -> Result<(), PostprocessError> {
     Ok(())
 }
 
+/// Binds element results to mesh elements exactly, returning them keyed by
+/// element id. Ids must be unique on both sides and the two id sets exactly
+/// equal (order-insensitive): an unknown result id, a mesh element with no
+/// result (partial results), an out-of-range node reference, or a repeated
+/// node inside one element is refused by name under either averaging
+/// policy, instead of silently dropping, double-counting, or mis-binding
+/// a value. Element von Mises values must be finite and non-negative.
+fn validate_element_binding<'a>(
+    mesh: &StructMesh,
+    results: &'a StructResults,
+) -> Result<BTreeMap<usize, &'a ElementStressResult>, PostprocessError> {
+    let mut mesh_ids = BTreeSet::new();
+    for element in &mesh.elements {
+        if !mesh_ids.insert(element.id) {
+            return Err(PostprocessError::InvalidInput {
+                field: "mesh.elements",
+                reason: format!("duplicate mesh element id {}", element.id),
+            });
+        }
+        let mut seen_nodes = BTreeSet::new();
+        for &node in &element.nodes {
+            if node >= mesh.nodes.len() {
+                return Err(PostprocessError::InvalidInput {
+                    field: "mesh.elements",
+                    reason: format!(
+                        "element {} references out-of-range node {node} (mesh has {} nodes)",
+                        element.id,
+                        mesh.nodes.len()
+                    ),
+                });
+            }
+            if !seen_nodes.insert(node) {
+                return Err(PostprocessError::InvalidInput {
+                    field: "mesh.elements",
+                    reason: format!(
+                        "element {} has repeated node {node} in its connectivity",
+                        element.id
+                    ),
+                });
+            }
+        }
+    }
+    let mut by_id: BTreeMap<usize, &ElementStressResult> = BTreeMap::new();
+    for result in &results.element_stresses {
+        if by_id.insert(result.element_id, result).is_some() {
+            return Err(PostprocessError::InvalidInput {
+                field: "element_stresses",
+                reason: format!("duplicate result element id {}", result.element_id),
+            });
+        }
+        if !result.von_mises_pa.is_finite() || result.von_mises_pa < 0.0 {
+            return Err(PostprocessError::InvalidInput {
+                field: "element_stresses",
+                reason: format!(
+                    "element {} von Mises value must be finite and non-negative, got {}",
+                    result.element_id, result.von_mises_pa
+                ),
+            });
+        }
+    }
+    for &id in by_id.keys() {
+        if !mesh_ids.contains(&id) {
+            return Err(PostprocessError::InvalidInput {
+                field: "element_stresses",
+                reason: format!("unknown result element id {id} has no mesh element"),
+            });
+        }
+    }
+    for &id in &mesh_ids {
+        if !by_id.contains_key(&id) {
+            return Err(PostprocessError::InvalidInput {
+                field: "element_stresses",
+                reason: format!("missing result for mesh element id {id}"),
+            });
+        }
+    }
+    Ok(by_id)
+}
+
 /// Builds the structural post-processing view from the solver result, mesh and
 /// display controls. No stress values are invented: element values come from
 /// saved `element_stresses`, nodal averages only from shared-element values.
@@ -218,20 +363,14 @@ pub fn build_postprocess_view(
 ) -> Result<PostprocessView, PostprocessError> {
     validate_bands(&stress_bands)?;
     let deformation = apply_deformation_scale(mesh, results, requested_scale)?;
+    // Exact id binding is enforced under both policies, before any value
+    // is displayed or averaged.
+    let results_by_id = validate_element_binding(mesh, results)?;
     let element_von_mises_pa: Vec<(usize, f64)> = results
         .element_stresses
         .iter()
         .map(|e| (e.element_id, e.von_mises_pa))
         .collect();
-    if element_von_mises_pa
-        .iter()
-        .any(|(_, v)| !v.is_finite() || *v < 0.0)
-    {
-        return Err(PostprocessError::InvalidInput {
-            field: "element_stresses",
-            reason: "element von Mises values must be finite and non-negative".into(),
-        });
-    }
     let (nodal_averaged_von_mises_pa, averaging_note) = match averaging {
         AveragingPolicy::Elemental => (
             None,
@@ -241,32 +380,31 @@ pub fn build_postprocess_view(
             let mut sums = BTreeMap::<usize, (f64, usize)>::new();
             let mut known_nodes = BTreeSet::new();
             for element in &mesh.elements {
-                if let Some(result) = results
-                    .element_stresses
-                    .iter()
-                    .find(|r| r.element_id == element.id)
-                {
-                    for &node in &element.nodes {
-                        if node >= mesh.nodes.len() {
-                            return Err(PostprocessError::InvalidInput {
-                                field: "mesh.elements",
-                                reason: format!(
-                                    "element {} references out-of-range node {node}",
-                                    element.id
-                                ),
-                            });
-                        }
-                        let entry = sums.entry(node).or_insert((0.0, 0));
-                        entry.0 += result.von_mises_pa;
-                        entry.1 += 1;
-                        known_nodes.insert(node);
-                    }
+                // Binding was validated exact above, so every mesh element
+                // has precisely one result; node refs are in range and
+                // unrepeated within the element.
+                let result = results_by_id[&element.id];
+                for &node in &element.nodes {
+                    let entry = sums.entry(node).or_insert((0.0, 0));
+                    entry.0 += result.von_mises_pa;
+                    entry.1 += 1;
+                    known_nodes.insert(node);
                 }
             }
             let mut nodal = vec![None; mesh.nodes.len()];
             for (node, (sum, count)) in sums {
                 if count > 0 {
-                    nodal[node] = Some(sum / count as f64);
+                    let average = sum / count as f64;
+                    if !average.is_finite() || average < 0.0 {
+                        return Err(PostprocessError::InvalidInput {
+                            field: "element_stresses",
+                            reason: format!(
+                                "nodal average von Mises at node {node} is not finite \
+                                 and non-negative (sum {sum} over {count} elements)"
+                            ),
+                        });
+                    }
+                    nodal[node] = Some(average);
                 }
             }
             let note = format!(
@@ -315,22 +453,45 @@ pub fn probe_node(
     if node_id >= mesh.nodes.len() {
         return Err(PostprocessError::NodeOutOfRange(node_id, mesh.nodes.len()));
     }
-    if results.nodal_displacements_m.len() != mesh.nodes.len() {
-        return Err(PostprocessError::InvalidInput {
-            field: "nodal_displacements_m",
-            reason: "displacement count does not match mesh node count".into(),
-        });
-    }
+    validate_displacements(mesh, results)?;
+    // A supplied averaged field must belong to this mesh: exact length,
+    // and every present value finite and non-negative. A truncated or
+    // NaN-carrying view is refused instead of probing as `None`/plausible.
+    let nodal = match &view.nodal_averaged_von_mises_pa {
+        None => None,
+        Some(values) => {
+            if values.len() != mesh.nodes.len() {
+                return Err(PostprocessError::InvalidInput {
+                    field: "nodal_averaged_von_mises_pa",
+                    reason: format!(
+                        "nodal_averaged field has {} entries for {} mesh nodes",
+                        values.len(),
+                        mesh.nodes.len()
+                    ),
+                });
+            }
+            for (i, value) in values.iter().enumerate() {
+                if let Some(v) = value {
+                    if !v.is_finite() || *v < 0.0 {
+                        return Err(PostprocessError::InvalidInput {
+                            field: "nodal_averaged_von_mises_pa",
+                            reason: format!(
+                                "nodal_averaged von Mises at node {i} must be finite \
+                                 and non-negative, got {v}"
+                            ),
+                        });
+                    }
+                }
+            }
+            values[node_id]
+        }
+    };
     let u = results.nodal_displacements_m[node_id];
-    let nodal = view
-        .nodal_averaged_von_mises_pa
-        .as_ref()
-        .and_then(|values| values.get(node_id).copied().flatten());
     Ok(NodeProbe {
         node_id,
         position_m: mesh.nodes[node_id],
         displacement_m: u,
-        displacement_magnitude_m: (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt(),
+        displacement_magnitude_m: u[0].hypot(u[1]).hypot(u[2]),
         nodal_averaged_von_mises_pa: nodal,
     })
 }
@@ -340,14 +501,56 @@ pub fn probe_element(
     results: &StructResults,
     element_id: usize,
 ) -> Result<ElementProbe, PostprocessError> {
-    let result: &ElementStressResult = results
+    let mut matches = results
         .element_stresses
         .iter()
-        .find(|e| e.element_id == element_id)
-        .ok_or(PostprocessError::ElementNotFound(
-            element_id,
-            results.element_stresses.len(),
-        ))?;
+        .filter(|e| e.element_id == element_id);
+    let result: &ElementStressResult = matches.next().ok_or(PostprocessError::ElementNotFound(
+        element_id,
+        results.element_stresses.len(),
+    ))?;
+    if matches.next().is_some() {
+        return Err(PostprocessError::InvalidInput {
+            field: "element_stresses",
+            reason: format!("duplicate result element id {element_id}"),
+        });
+    }
+    // Every reported value must be physically readable: axial/principal
+    // finite, von Mises/Tresca finite and non-negative.
+    if !result.axial_stress_pa.is_finite() {
+        return Err(PostprocessError::InvalidInput {
+            field: "element_stresses",
+            reason: format!(
+                "element {element_id} axial stress must be finite, got {}",
+                result.axial_stress_pa
+            ),
+        });
+    }
+    for (axis, principal) in result.principal_stresses_pa.iter().enumerate() {
+        if !principal.is_finite() {
+            return Err(PostprocessError::InvalidInput {
+                field: "element_stresses",
+                reason: format!(
+                    "element {element_id} principal stress {axis} must be finite, \
+                     got {principal}"
+                ),
+            });
+        }
+    }
+    for (name, value) in [
+        ("von Mises", result.von_mises_pa),
+        ("Tresca", result.tresca_pa),
+    ] {
+        if !value.is_finite() || value < 0.0 {
+            return Err(PostprocessError::InvalidInput {
+                field: "element_stresses",
+                reason: format!(
+                    "element {element_id} {name} value must be finite and \
+                     non-negative, got {value}"
+                ),
+            });
+        }
+    }
     Ok(ElementProbe {
         element_id,
         axial_stress_pa: result.axial_stress_pa,
@@ -522,5 +725,254 @@ mod tests {
             probe_element(&results, 99),
             Err(PostprocessError::ElementNotFound(99, 2))
         ));
+    }
+
+    #[test]
+    fn deformation_and_node_probe_refuse_nonfinite_nodes_and_displacements() {
+        let (mesh, mut results) = mesh_and_results();
+        results.nodal_displacements_m[1] = [0.0, f64::NAN, 0.0];
+        let err = apply_deformation_scale(&mesh, &results, DeformationScale::Real).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("displacement node 1 axis 1"), "{msg}");
+        // Probing a different, clean node still refuses: the whole field is
+        // validated, not just the probed row.
+        let view = PostprocessView {
+            averaging: AveragingPolicy::Elemental,
+            averaging_note: String::new(),
+            deformation: DeformationView {
+                requested: DeformationScale::Real,
+                applied_factor: 1.0,
+                max_displacement_m: 0.0,
+                scaled_max_displacement_m: 0.0,
+                nodal_displacements_m: vec![],
+                note: String::new(),
+            },
+            element_von_mises_pa: vec![],
+            nodal_averaged_von_mises_pa: None,
+            stress_bands: vec![],
+        };
+        let err = probe_node(&mesh, &results, &view, 0).unwrap_err();
+        assert!(format!("{err}").contains("displacement node 1"), "{err}");
+
+        let (mut mesh, results) = mesh_and_results();
+        mesh.nodes[2] = [f64::INFINITY, 0.0, 0.0];
+        let err = apply_deformation_scale(&mesh, &results, DeformationScale::Real).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("mesh node 2 axis 0"), "{msg}");
+
+        // Finite components whose magnitude overflows.
+        let (mesh, mut results) = mesh_and_results();
+        results.nodal_displacements_m[0] = [1.5e308, 1.5e308, 0.0];
+        let err = apply_deformation_scale(&mesh, &results, DeformationScale::Real).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("magnitude"), "{msg}");
+        assert!(msg.contains("node 0"), "{msg}");
+
+        // Scaling that overflows to infinity is refused, not displayed.
+        let (mesh, mut results) = mesh_and_results();
+        results.nodal_displacements_m[2] = [1.0e308, 0.0, 0.0];
+        let err =
+            apply_deformation_scale(&mesh, &results, DeformationScale::Scale { factor: 10.0 })
+                .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("scaled"), "{msg}");
+        assert!(msg.contains("node 2"), "{msg}");
+    }
+
+    #[test]
+    fn element_binding_is_exact_under_both_policies() {
+        for policy in [AveragingPolicy::Elemental, AveragingPolicy::NodalAveraged] {
+            // Duplicate mesh element id.
+            let (mut mesh, results) = mesh_and_results();
+            mesh.elements[1].id = 10;
+            let err =
+                build_postprocess_view(&mesh, &results, DeformationScale::Real, policy, vec![])
+                    .unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("duplicate") && msg.contains("10"),
+                "{policy:?}: {msg}"
+            );
+
+            // Duplicate result element id.
+            let (mesh, mut results) = mesh_and_results();
+            results.element_stresses[1].element_id = 10;
+            let err =
+                build_postprocess_view(&mesh, &results, DeformationScale::Real, policy, vec![])
+                    .unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("duplicate") && msg.contains("10"),
+                "{policy:?}: {msg}"
+            );
+
+            // Unknown result id (no such mesh element).
+            let (mesh, mut results) = mesh_and_results();
+            results.element_stresses[1].element_id = 99;
+            let err =
+                build_postprocess_view(&mesh, &results, DeformationScale::Real, policy, vec![])
+                    .unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("unknown") && msg.contains("99"),
+                "{policy:?}: {msg}"
+            );
+
+            // Missing result for a mesh element (partial results refused).
+            let (mesh, mut results) = mesh_and_results();
+            results.element_stresses.pop();
+            let err =
+                build_postprocess_view(&mesh, &results, DeformationScale::Real, policy, vec![])
+                    .unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("missing") && msg.contains("11"),
+                "{policy:?}: {msg}"
+            );
+
+            // Out-of-range node reference.
+            let (mut mesh, results) = mesh_and_results();
+            mesh.elements[1].nodes = vec![1, 99];
+            let err =
+                build_postprocess_view(&mesh, &results, DeformationScale::Real, policy, vec![])
+                    .unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("out-of-range") && msg.contains("99") && msg.contains("11"),
+                "{policy:?}: {msg}"
+            );
+
+            // Repeated node inside one element.
+            let (mut mesh, results) = mesh_and_results();
+            mesh.elements[0].nodes = vec![0, 0];
+            let err =
+                build_postprocess_view(&mesh, &results, DeformationScale::Real, policy, vec![])
+                    .unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("repeated") && msg.contains("10"),
+                "{policy:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn shuffled_results_and_isolated_node_are_accepted() {
+        let (mut mesh, mut results) = mesh_and_results();
+        // Isolated node touched by no element.
+        mesh.nodes.push([3.0, 0.0, 0.0]);
+        results.nodal_displacements_m.push([0.0, 0.0, 0.0]);
+        // Result order shuffled against mesh order: binding is by id.
+        results.element_stresses.reverse();
+        let view = build_postprocess_view(
+            &mesh,
+            &results,
+            DeformationScale::Real,
+            AveragingPolicy::NodalAveraged,
+            vec![],
+        )
+        .unwrap();
+        let nodal = view.nodal_averaged_von_mises_pa.as_ref().unwrap();
+        assert_eq!(nodal, &vec![Some(100.0), Some(120.0), Some(140.0), None]);
+        let probe = probe_node(&mesh, &results, &view, 3).unwrap();
+        assert_eq!(probe.displacement_magnitude_m, 0.0);
+        assert_eq!(probe.nodal_averaged_von_mises_pa, None);
+        // Elemental policy accepts the same shuffled/isolated input.
+        build_postprocess_view(
+            &mesh,
+            &results,
+            DeformationScale::Real,
+            AveragingPolicy::Elemental,
+            vec![],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn nonfinite_nodal_average_is_refused() {
+        let (mesh, mut results) = mesh_and_results();
+        for e in &mut results.element_stresses {
+            e.von_mises_pa = 1.7e308;
+        }
+        // Each value is finite, but the shared node's sum overflows.
+        let err = build_postprocess_view(
+            &mesh,
+            &results,
+            DeformationScale::Real,
+            AveragingPolicy::NodalAveraged,
+            vec![],
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("average") && msg.contains("node 1"), "{msg}");
+        // Elemental view carries the finite values without averaging.
+        build_postprocess_view(
+            &mesh,
+            &results,
+            DeformationScale::Real,
+            AveragingPolicy::Elemental,
+            vec![],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn node_probe_refuses_mismatched_or_invalid_averaged_view() {
+        let (mesh, results) = mesh_and_results();
+        let mut view = build_postprocess_view(
+            &mesh,
+            &results,
+            DeformationScale::Real,
+            AveragingPolicy::NodalAveraged,
+            vec![],
+        )
+        .unwrap();
+        view.nodal_averaged_von_mises_pa.as_mut().unwrap().pop();
+        let err = probe_node(&mesh, &results, &view, 0).unwrap_err();
+        assert!(format!("{err}").contains("nodal_averaged"), "{err}");
+
+        for bad in [f64::NAN, -1.0] {
+            let mut view = build_postprocess_view(
+                &mesh,
+                &results,
+                DeformationScale::Real,
+                AveragingPolicy::NodalAveraged,
+                vec![],
+            )
+            .unwrap();
+            view.nodal_averaged_von_mises_pa.as_mut().unwrap()[1] = Some(bad);
+            let err = probe_node(&mesh, &results, &view, 0).unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("nodal_averaged") && msg.contains("node 1"),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn element_probe_refuses_duplicates_and_invalid_values() {
+        let (_, mut results) = mesh_and_results();
+        let dup = results.element_stresses[1].clone();
+        results.element_stresses.push(dup);
+        let err = probe_element(&results, 11).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("duplicate") && msg.contains("11"), "{msg}");
+
+        type Mutate = Box<dyn Fn(&mut ElementStressResult)>;
+        let cases: Vec<Mutate> = vec![
+            Box::new(|e| e.axial_stress_pa = f64::NAN),
+            Box::new(|e| e.principal_stresses_pa[1] = f64::INFINITY),
+            Box::new(|e| e.von_mises_pa = f64::NAN),
+            Box::new(|e| e.von_mises_pa = -1.0),
+            Box::new(|e| e.tresca_pa = f64::INFINITY),
+            Box::new(|e| e.tresca_pa = -1.0),
+        ];
+        for mutate in cases {
+            let (_, mut results) = mesh_and_results();
+            mutate(&mut results.element_stresses[1]);
+            let err = probe_element(&results, 11).unwrap_err();
+            assert!(format!("{err}").contains("11"), "{err}");
+        }
     }
 }
