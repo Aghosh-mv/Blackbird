@@ -20,6 +20,19 @@ use crate::mesh::{ElementKind, StructMesh};
 pub enum AssembleError {
     #[error(transparent)]
     Element(#[from] ElementError),
+    /// An element formulation refused its own geometry (inverted or
+    /// degenerate Tet4/Hex8). The element id is named because the bare
+    /// formulation error ("Hex8 Jacobian determinant must be positive")
+    /// does not say which of a mesh's elements to fix; a locally
+    /// inverted Hex8 can pass `StructMesh::validate`'s approximate
+    /// signed-volume measure and only be caught here, at assembly.
+    #[error("element {element_id} ({kind:?}): {source}")]
+    ElementGeometry {
+        element_id: usize,
+        kind: ElementKind,
+        #[source]
+        source: ElementError,
+    },
     #[error(transparent)]
     Material(#[from] MaterialError),
     #[error("unsupported element kind in assembly: {0:?}")]
@@ -468,7 +481,14 @@ pub fn assemble_static_system(
                     mesh.nodes[elem.nodes[2]],
                     mesh.nodes[elem.nodes[3]],
                 ];
-                let (ke, _b, _vol) = tet4_stiffness_and_b(pts, el.e_pa, el.nu)?;
+                let (ke, _b, _vol) =
+                    tet4_stiffness_and_b(pts, el.e_pa, el.nu).map_err(|source| {
+                        AssembleError::ElementGeometry {
+                            element_id: elem.id,
+                            kind: elem.kind,
+                            source,
+                        }
+                    })?;
                 let mut map = [0_usize; 12];
                 for (a, &nid) in elem.nodes.iter().enumerate() {
                     for d in 0..3 {
@@ -482,7 +502,13 @@ pub fn assemble_static_system(
                 for (a, &nid) in elem.nodes.iter().enumerate() {
                     pts[a] = mesh.nodes[nid];
                 }
-                let (ke, _vol) = hex8_stiffness_3d(pts, el.e_pa, el.nu)?;
+                let (ke, _vol) = hex8_stiffness_3d(pts, el.e_pa, el.nu).map_err(|source| {
+                    AssembleError::ElementGeometry {
+                        element_id: elem.id,
+                        kind: elem.kind,
+                        source,
+                    }
+                })?;
                 let mut map = [0_usize; 24];
                 for (a, &nid) in elem.nodes.iter().enumerate() {
                     for d in 0..3 {

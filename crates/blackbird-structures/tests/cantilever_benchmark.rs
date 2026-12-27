@@ -9,6 +9,37 @@
 //! static solver (`run_struct_scene`) — no mocks or external tools required.
 //! Compares computed tip deflection against Euler-Bernoulli beam theory
 //! (`delta = P L^3 / (3 E I)`) and checks both force and moment equilibrium.
+//!
+//! This is a sanity/convergence check, not proof that the 3D solid solver
+//! is exact: Euler-Bernoulli theory and this model differ by construction.
+//! - Shear deformation: EB neglects it; a Timoshenko estimate for this
+//!   section (L/h = 20, rectangular shear coefficient 5/6) puts the shear
+//!   contribution at roughly 1% of the bending deflection, so the solid
+//!   result should sit slightly *above* the EB value once discretisation
+//!   error is small, not on it.
+//! - Boundary representation: the whole x = 0 face is clamped node-wise,
+//!   which also restrains cross-section warping and Poisson contraction
+//!   there; the EB built-in end is an idealisation of that, and the
+//!   clamped corners carry a stress singularity the beam model lacks.
+//! - Load representation: the tip force is split equally over the tip
+//!   face nodes, not applied as a traction-consistent distribution, so
+//!   the tip cross-section warps differently from beam theory's
+//!   resultant-only load.
+//! - Mesh discretisation: full-integration Hex8 elements shear-lock in
+//!   bending, stiffening the coarse mesh; only 4 elements span the
+//!   height and 2 the width, so the approach to the EB value under axial
+//!   refinement (asserted below) is the meaningful signal, within a
+//!   deliberately loose 20% band rather than a tight tolerance.
+//! - 3D / cross-section effects: `I = width * height^3 / 12` assumes a
+//!   prismatic rectangular section bending about the width axis with
+//!   plane sections remaining plane; the solid model additionally has
+//!   anticlastic (Poisson) curvature and through-width stress variation
+//!   that EB does not represent. `max_displacement_m` is also the
+//!   largest nodal displacement magnitude, not the tip-centroid
+//!   transverse displacement EB predicts.
+//!
+//! A tighter claim would need a shear-corrected (Timoshenko) or
+//! mesh-converged 3D reference, not a tuned tolerance against EB.
 
 use std::path::Path;
 

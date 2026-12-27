@@ -311,6 +311,24 @@ optional and default to the classic law and the origin.
   `vol_frac = 0.50 +- 0.01`, scored on the returned density field),
   cantilever sizing (+ `b_min_m` bound) + Legacy VTK export.
 
+### Structures — PLAN_12H §13 numerical benchmarks (2026-12-28)
+
+Status labels per §13 (Implemented / Locally tested / Analytically checked /
+Externally validated / Not run / Blocked). This table changes no gate
+verdict; S2/S3/S4 above remain as measured.
+
+| §13 check | Status | Evidence |
+|---|---|---|
+| Constant-strain response | Implemented, locally tested, analytically checked | `verify::verify_solid_patch_test` (perturbed-interior Hex8 + Tet4 patch, `1e-10` relative), run by `phase0_and_phase1_gates_pass` |
+| Rigid-body modes | Implemented, locally tested, analytically checked | `numerical_benchmarks::rigid_body_modes_are_zero_energy_for_tet4_and_hex8` (all six modes, distorted elements, `1e-10` relative to row scale, straining positive control); restraint rank separately in preflight |
+| Element Jacobian validity | Implemented, locally tested | `numerical_benchmarks::inverted_and_degenerate_solid_elements_are_refused_by_name` (inverted/coplanar Tet4, mirrored/collapsed/locally-inverted Hex8; assembly names the element id via `AssembleError::ElementGeometry`). Known limit: `StructMesh::validate`'s Hex8 measure is a 5-tet approximate signed volume and does not catch a locally inverted Hex8 — assembly does, fail-closed |
+| Symmetry | Implemented, locally tested, analytically checked | `numerical_benchmarks::symmetric_cantilever_response_is_symmetric_about_the_load_plane` (full model, displacement parity + element von Mises parity, `1e-9` relative) and `solid_stiffness_is_symmetric_and_positive_on_straining_modes` |
+| Reaction equilibrium | Implemented, locally tested, analytically checked | `cantilever_benchmark.rs` force/moment residuals, `recover::validate_struct_results`, `workflow::EquilibriumReport` |
+| Surface traction integration | Implemented, locally tested, analytically checked | Workflow integrator: `step_mesh.rs` uniform-pressure/traction resultant + moment tests. Assembly path: `numerical_benchmarks::tri3_face_pressure_resultant_and_moment_are_exact` (resultant `p*A*n`, equal thirds, centroid moment, winding sign pinned) |
+| Simple cantilever | Implemented, locally tested, analytically checked | `cantilever_benchmark.rs` vs Euler–Bernoulli with documented limitations (shear, clamped-face and load representation, Hex8 locking/discretisation, 3D effects); a sanity/convergence check, not exactness proof |
+| Result field mapping | Implemented, locally tested | `postprocess.rs` exact element binding under both averaging policies (duplicate/unknown/missing refused by id, shuffled order accepted), workflow tampered-results refusals, `validate_struct_results` derived-field recomputation |
+| External comparison (CalculiX / Gmsh / OCCT) | Not run (this slice) | `calculix_hex8.rs` fixture exists and skips explicitly without `ccx`; no `ccx`/`gmsh` was on PATH for this slice, so no external validation is claimed from it |
+
 ### Structures — honesty notes added in this cycle
 - **Modal mass basis**: `hex8_mass_3d`, `tri3_shell_mass` and
   `quad4_shell_mass` build real consistent mass matrices (CST
