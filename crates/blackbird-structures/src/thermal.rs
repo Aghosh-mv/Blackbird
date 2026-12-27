@@ -452,19 +452,63 @@ pub fn run_thermal_analysis(
     }
     require_positive("area_m2", scene.area_m2)?;
     require_positive("initial_temperature_k", scene.initial_temperature_k)?;
-    if let Some(dt) = scene.transient_dt_s {
-        require_positive("transient_dt_s", dt)?;
-        if scene.transient_steps == 0 {
-            return Err(ThermalError::InvalidConfig(
-                "transient_dt_s is set but transient_steps is 0; a transient needs at least one step"
-                    .into(),
-            ));
+    match (scene.transient_dt_s, scene.transient_steps) {
+        (Some(dt), steps) => {
+            require_positive("transient_dt_s", dt)?;
+            if steps == 0 {
+                return Err(ThermalError::InvalidConfig(
+                    "transient_dt_s is set but transient_steps is 0; a transient needs at least one step"
+                        .into(),
+                ));
+            }
         }
+        (None, steps) if steps > 0 => {
+            return Err(ThermalError::InvalidConfig(format!(
+                "transient_steps is {steps} but transient_dt_s is not set; refusing to silently run steady-state"
+            )));
+        }
+        _ => {}
     }
 
+    let mut fixed_by_node: Vec<Option<f64>> = vec![None; n];
     for t in &scene.fixed_temperatures {
         require_node("fixed_temperatures.node", t.node, n)?;
         require_positive("fixed_temperatures.temperature_k", t.temperature_k)?;
+        if let Some(prev) = fixed_by_node[t.node] {
+            if prev != t.temperature_k {
+                return Err(ThermalError::InvalidConfig(format!(
+                    "conflicting fixed_temperatures on node {}: {prev} K and {} K; last-wins would silently drop one",
+                    t.node, t.temperature_k
+                )));
+            }
+        } else {
+            fixed_by_node[t.node] = Some(t.temperature_k);
+        }
+    }
+    // Heat/convection/radiation on a fixed-T node affects only the discarded
+    // reaction, so it would be a silent no-op in the reported field.
+    for &(node, _) in &scene.nodal_heat_w {
+        if node < n && fixed_by_node[node].is_some() {
+            return Err(ThermalError::InvalidConfig(format!(
+                "nodal_heat_w on fixed-temperature node {node} has no effect on the reported temperatures; remove one"
+            )));
+        }
+    }
+    for conv in &scene.convection_bcs {
+        if conv.node < n && fixed_by_node[conv.node].is_some() {
+            return Err(ThermalError::InvalidConfig(format!(
+                "convection_bcs on fixed-temperature node {} has no effect on the reported temperatures; remove one",
+                conv.node
+            )));
+        }
+    }
+    for rad in &scene.radiation_bcs {
+        if rad.node < n && fixed_by_node[rad.node].is_some() {
+            return Err(ThermalError::InvalidConfig(format!(
+                "radiation_bcs on fixed-temperature node {} has no effect on the reported temperatures; remove one",
+                rad.node
+            )));
+        }
     }
     for &(node, q) in &scene.nodal_heat_w {
         require_node("nodal_heat_w.node", node, n)?;
@@ -496,6 +540,12 @@ pub fn run_thermal_analysis(
     for elem in &scene.mesh.elements {
         match elem.kind {
             ElementKind::Bar2 | ElementKind::Beam2 => {
+                if elem.nodes.len() != 2 || elem.nodes.iter().any(|&id| id >= n) {
+                    return Err(ThermalError::InvalidConfig(format!(
+                        "thermal element {} must reference exactly 2 nodes in range, got {:?} for {n} nodes",
+                        elem.id, elem.nodes
+                    )));
+                }
                 let n0 = elem.nodes[0];
                 let n1 = elem.nodes[1];
                 let (ke, ce, _len) = bar2_thermal_2x2(
@@ -652,6 +702,40 @@ pub fn run_bar_thermal_stress(
     let el = mat.require_isotropic_elastic()?;
     let therm = mat.require_thermal()?;
     require_finite("delta_t_k", delta_t_k)?;
+    for elem in &scene.mesh.elements {
+        if elem.kind != ElementKind::Bar2 {
+            return Err(ThermalError::InvalidConfig(format!(
+                "bar thermal stress supports Bar2 only; element {} is {:?} and would contribute stiffness with no thermal expansion or reported stress",
+                elem.id, elem.kind
+            )));
+        }
+    }
+    if !scene.beam_loads.is_empty() {
+        return Err(ThermalError::InvalidConfig(
+            "bar thermal stress does not apply beam_loads; refusing to silently drop them".into(),
+        ));
+    }
+    if !scene.face_pressures.is_empty() {
+        return Err(ThermalError::InvalidConfig(
+            "bar thermal stress does not apply face_pressures; refusing to silently drop them"
+                .into(),
+        ));
+    }
+    if scene.aero_field.is_some() {
+        return Err(ThermalError::InvalidConfig(
+            "bar thermal stress does not apply aero_field; refusing to silently drop it".into(),
+        ));
+    }
+    if scene.gravity_mps2.is_some() {
+        return Err(ThermalError::InvalidConfig(
+            "bar thermal stress does not apply gravity_mps2; refusing to silently drop it".into(),
+        ));
+    }
+    if scene.centrifugal.is_some() {
+        return Err(ThermalError::InvalidConfig(
+            "bar thermal stress does not apply centrifugal; refusing to silently drop it".into(),
+        ));
+    }
     let sec = scene.effective_sections();
     let area = sec
         .bar_area_m2
@@ -1164,6 +1248,39 @@ mod tests {
             err.to_string().contains("transient_steps"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn thermal_guards_refuse_silent_drops() {
+        // steps without dt silently ran steady
+        let mut scene = conduction_scene(2);
+        scene.transient_steps = 3;
+        assert!(run_thermal_analysis(&scene, Some(&materials_dir())).is_err());
+        // conflicting fixed-T last-wins
+        let mut scene = conduction_scene(2);
+        scene.fixed_temperatures.push(TemperatureBc {
+            node: 0,
+            temperature_k: 300.0,
+        });
+        assert!(run_thermal_analysis(&scene, Some(&materials_dir())).is_err());
+        // modal n_modes=0 empty success
+        assert!(run_modal_analysis(&strip_scene(0.005), 0, Some(&materials_dir())).is_err());
+        // identical fixed-T duplicate still solves
+        let mut scene = conduction_scene(2);
+        scene.fixed_temperatures.push(TemperatureBc {
+            node: 0,
+            temperature_k: 600.0,
+        });
+        assert!(run_thermal_analysis(&scene, Some(&materials_dir())).is_ok());
+        // convection on fixed node silent no-op
+        let mut scene = conduction_scene(2);
+        scene.convection_bcs = vec![ConvectionBc {
+            node: 0,
+            h_w_m2k: 25.0,
+            area_m2: 0.01,
+            t_inf_k: 300.0,
+        }];
+        assert!(run_thermal_analysis(&scene, Some(&materials_dir())).is_err());
     }
 
     #[test]

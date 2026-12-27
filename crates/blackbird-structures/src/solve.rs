@@ -17,6 +17,8 @@ pub const DENSE_EIGEN_MAX_DOF: usize = 600;
 pub enum SolveError {
     #[error("system has zero free DOFs")]
     NoFreeDofs,
+    #[error("invalid eigensolver configuration: {0}")]
+    InvalidEigenConfig(String),
     #[error("singular or ill-conditioned stiffness matrix (rigid-body mode or unconstrained DOF)")]
     SingularMatrix,
     #[error("non-finite solution detected")]
@@ -166,6 +168,11 @@ pub fn solve_generalized_eigen(
     dirichlet: &[DirichletBc],
     n_modes: usize,
 ) -> Result<EigenOutput, SolveError> {
+    if n_modes == 0 {
+        return Err(SolveError::InvalidEigenConfig(
+            "n_modes is 0; an eigen analysis needs at least one mode".into(),
+        ));
+    }
     let mut is_constrained = vec![false; n_dof];
     for bc in dirichlet {
         let gdof = bc.node * dof_per_node + bc.dof;
@@ -424,6 +431,26 @@ pub fn solve_iterative_lowest_eigen(
     n_modes: usize,
     max_iter: usize,
 ) -> Result<EigenOutput, SolveError> {
+    if n_modes == 0 {
+        return Err(SolveError::InvalidEigenConfig(
+            "n_modes is 0; an eigen analysis needs at least one mode".into(),
+        ));
+    }
+    if max_iter == 0 {
+        return Err(SolveError::InvalidEigenConfig(
+            "max_iter is 0; inverse iteration needs at least one iteration, otherwise the initial guess would be reported as a mode".into(),
+        ));
+    }
+    if n == 0 {
+        return Err(SolveError::NoFreeDofs);
+    }
+    if k.len() != n * n || m.len() != n * n {
+        return Err(SolveError::LengthMismatch {
+            name: "k/m",
+            n: n * n,
+            got: k.len().min(m.len()),
+        });
+    }
     let keep = n_modes.min(n);
     let mut eigenvalues = Vec::with_capacity(keep);
     let mut frequencies_hz = Vec::with_capacity(keep);
@@ -526,6 +553,13 @@ mod tests {
             }
             other => panic!("expected NotConverged, got {other}"),
         }
+    }
+
+    #[test]
+    fn eigen_zero_modes_and_zero_iterations_are_refused() {
+        assert!(solve_generalized_eigen(&[1.0], &[1.0], 1, 1, &[], 0).is_err());
+        assert!(solve_iterative_lowest_eigen(&[1.0], &[1.0], 1, 0, 10).is_err());
+        assert!(solve_iterative_lowest_eigen(&[1.0], &[1.0], 1, 1, 0).is_err());
     }
 
     #[test]

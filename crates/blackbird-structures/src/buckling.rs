@@ -148,6 +148,11 @@ pub fn run_linear_buckling(
     n_modes: usize,
     materials_dir: Option<&Path>,
 ) -> Result<BucklingResult, BucklingError> {
+    if n_modes == 0 {
+        return Err(BucklingError::Failed(
+            "n_modes is 0; a buckling analysis needs at least one mode".into(),
+        ));
+    }
     let mat = load_material(&scene.material, materials_dir)?;
     let el = mat.require_isotropic_elastic()?;
     let sec = scene.effective_sections();
