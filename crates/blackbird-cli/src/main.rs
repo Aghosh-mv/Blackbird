@@ -5285,6 +5285,7 @@ fn document_freshness(
                 "status": "no_analysis",
                 "document_hash": doc.document_hash(),
                 "record": null,
+                "record_freshness": {"status": "no_analysis", "details": []},
                 "results_file": null,
                 "reasons": ["no_analysis_record"],
             }),
@@ -5305,13 +5306,55 @@ fn document_freshness(
                 .unwrap_or_else(|| PathBuf::from(rel))
         }),
     };
+    // Record consultation (analysis-record binding): the persisted
+    // record is judged against the live document before the results
+    // file is even opened. Legacy/unverified can never read fresh;
+    // a stale record is stale regardless of what the file claims.
+    use blackbird_cad::document_kernel::AnalysisFreshness;
+    let record_freshness = doc.analysis_freshness();
+    let (record_status, record_details): (&str, Vec<String>) = match &record_freshness {
+        AnalysisFreshness::NoAnalysis => ("no_analysis", Vec::new()),
+        AnalysisFreshness::Current => ("current", Vec::new()),
+        AnalysisFreshness::Stale { reasons } => ("stale", reasons.clone()),
+        AnalysisFreshness::Unverified { missing } => ("unverified", missing.clone()),
+    };
     let mut reasons: Vec<&str> = Vec::new();
     let mut diagnostics = Vec::new();
+    match &record_freshness {
+        AnalysisFreshness::Stale { reasons: detail } => {
+            reasons.push("record_stale");
+            diagnostics.push(diagnostic(
+                "record_stale",
+                "blocker",
+                format!("analysis record is stale for this document: {}", detail.join("; ")),
+                Some("engineering.last_analysis.binding"),
+            ));
+        }
+        AnalysisFreshness::Unverified { missing } => {
+            let code = if record.binding.is_none() {
+                "legacy_record_no_binding"
+            } else {
+                "record_unverified"
+            };
+            reasons.push(code);
+            diagnostics.push(diagnostic(
+                code,
+                "blocker",
+                format!(
+                    "analysis record cannot be verified against this document ({}); freshness is unknown, never fresh",
+                    missing.join("; ")
+                ),
+                Some("engineering.last_analysis.binding"),
+            ));
+        }
+        _ => {}
+    }
     let mut results_file = serde_json::json!({
         "path": results_path.as_ref().map(|p| p.display().to_string()),
         "exists": false,
         "sha256": null,
         "results_hash_matches_record": null,
+        "binding_matches_provenance": null,
     });
     let mut status = "unknown";
     match &results_path {
@@ -5392,7 +5435,57 @@ fn document_freshness(
                                 Some("engineering.last_analysis.results_hash"),
                             ));
                         }
-                        if doc_matches && hash_matches {
+                        // Cross-check the record binding against the
+                        // results provenance field by field (the Value
+                        // twin of record_binding_matches_provenance;
+                        // absent optional hashes read as None). A
+                        // legacy record has no binding to match.
+                        let binding_matches = record.binding.as_ref().map(|binding| {
+                            let text = |key: &str| {
+                                prov.get(key).and_then(|v| v.as_str()).map(str::to_string)
+                            };
+                            let opt_text = |key: &str| match prov.get(key) {
+                                None | Some(serde_json::Value::Null) => None,
+                                Some(v) => v.as_str().map(str::to_string),
+                            };
+                            let mut differing: Vec<&str> = Vec::new();
+                            for (field, bound, recorded) in [
+                                ("document_hash", Some(binding.document_hash.clone()), text("document_hash")),
+                                ("part_id", Some(binding.part_id.clone()), text("part_id")),
+                                ("solver_scene_hash", Some(binding.solver_scene_hash.clone()), text("solver_scene_hash")),
+                                ("results_hash", Some(binding.results_hash.clone()), text("results_hash")),
+                                ("run_id", Some(record.run_id.clone()), text("run_id")),
+                                ("body_hash", binding.body_hash.clone(), opt_text("body_hash")),
+                                ("engineering_setup_hash", binding.engineering_setup_hash.clone(), opt_text("engineering_setup_hash")),
+                            ] {
+                                if bound != recorded {
+                                    differing.push(field);
+                                }
+                            }
+                            (differing.is_empty(), differing)
+                        });
+                        if let Some((matches, differing)) = &binding_matches {
+                            results_file["binding_matches_provenance"] =
+                                serde_json::json!(matches);
+                            if !matches {
+                                status = "stale";
+                                reasons.push("binding_provenance_mismatch");
+                                diagnostics.push(diagnostic(
+                                    "binding_provenance_mismatch",
+                                    "blocker",
+                                    format!(
+                                        "record binding disagrees with results provenance on: {}",
+                                        differing.join(", ")
+                                    ),
+                                    Some("engineering.last_analysis.binding"),
+                                ));
+                            }
+                        }
+                        if doc_matches
+                            && hash_matches
+                            && record_status == "current"
+                            && binding_matches.as_ref().is_some_and(|(matches, _)| *matches)
+                        {
                             status = "fresh";
                         }
                         diagnostics.push(diagnostic(
@@ -5406,16 +5499,26 @@ fn document_freshness(
             }
         },
     }
+    // A stale record outranks an unreadable/absent results file:
+    // staleness is already proven from the document alone.
+    if record_status == "stale" {
+        status = "stale";
+    }
     (
         serde_json::json!({
             "status": status,
             "document_hash": doc.document_hash(),
+            "record_freshness": {
+                "status": record_status,
+                "details": record_details,
+            },
             "record": {
                 "run_id": record.run_id,
                 "solver": record.solver,
                 "material": record.material,
                 "results_hash": record.results_hash,
                 "results_path": record.results_path,
+                "binding": record.binding,
             },
             "results_file": results_file,
             "reasons": reasons,

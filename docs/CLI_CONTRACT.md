@@ -68,12 +68,26 @@ kept pending the DEC-13 deprecation decision; the report now names
 
 ## Freshness (accept-or-fix, DEC-02 open)
 
-`document freshness` exits 0 only when the results file carries
-provenance whose `document_hash` matches the current document
-(normalised as `AnalysisProvenance::document_hash_for`) and whose
-`results_hash` matches the record. Mismatch is `stale`; missing
-results file or legacy results without provenance is `unknown`;
-no record is `no_analysis`. Stale/unknown/no_analysis exit 1
+`document freshness` (and the freshness embedded in
+`document results`) consults the persisted record first:
+`data.record_freshness` is `current|stale|unverified|no_analysis`
+from `CadDocument::analysis_freshness()` over the record's
+`binding`. It exits 0 (`fresh`) only when the record is `current`,
+the results file carries provenance whose `document_hash` matches
+the current document (normalised as
+`AnalysisProvenance::document_hash_for`) and whose `results_hash`
+matches the record, **and** the binding cross-checks against that
+provenance field by field (`document_hash`, `part_id`,
+`solver_scene_hash`, `results_hash`, `run_id`, `body_hash`,
+`engineering_setup_hash`; `data.results_file.binding_matches_provenance`).
+Binding/provenance disagreement is `stale`
+(`binding_provenance_mismatch`, differing fields named); a stale
+record is `stale` (`record_stale`) even if the results file is
+missing. A legacy record without a binding is `unknown`
+(`legacy_record_no_binding`) even when provenance matches —
+fail closed, never fresh; likewise missing results file or legacy
+results without provenance is `unknown`; no record is
+`no_analysis`. Stale/unknown/no_analysis exit 1
 (`--require-fresh` is accepted for explicitness and changes
 nothing). Freshness is never inferred from timestamps or counts.
 `mesh study-summary --document` reports `stale_for_document: null`

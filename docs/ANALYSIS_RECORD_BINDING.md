@@ -27,5 +27,7 @@ Accept-or-fix: `body_hash`/`engineering_setup_hash` are recorded but not
 recomputed at freshness time (no kernel/materials access in the cad
 crate); the document hash already covers geometry+setup edits, and the
 setup hash remains available for the CLI/results cross-check. CLI
-freshness still reads results-file provenance; switching it to also
-consult the record is a follow-up (CLI patch pending).
+`document freshness`/`document results` now consult the record
+(`record_freshness`) and cross-check binding against results
+provenance field by field; a legacy unbound record reads
+`unknown` there even when provenance matches (fail closed).

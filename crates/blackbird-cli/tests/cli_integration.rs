@@ -4507,7 +4507,11 @@ fn document_validate_preflight_freshness_read_only() {
     assert_exit(&out, 1, "freshness missing results");
     let v = stdout_json(&out);
     assert_eq!(v["data"]["status"], "unknown");
-    assert_eq!(v["data"]["reasons"][0], "results_file_missing");
+    // Legacy fixture record: binding absence is named first, then the
+    // missing results file.
+    assert_eq!(v["data"]["reasons"][0], "legacy_record_no_binding");
+    assert_eq!(v["data"]["reasons"][1], "results_file_missing");
+    assert_eq!(v["data"]["record_freshness"]["status"], "unverified");
 
     // Legacy results without provenance: still unknown.
     write(&dir, "results.json", r#"{"schema_version":"bb-workflow-results/1"}"#);
@@ -4525,7 +4529,7 @@ fn document_validate_preflight_freshness_read_only() {
     assert_exit(&out, 1, "freshness stale");
     let v = stdout_json(&out);
     assert_eq!(v["data"]["status"], "stale");
-    assert_eq!(v["data"]["reasons"][0], "results_stale_document");
+    assert!(v["data"]["reasons"].as_array().unwrap().iter().any(|r| r == "results_stale_document"));
 
     // Document results headlines + embedded freshness.
     let out = run(&dir, &["document", "results", doc_arg]);
@@ -4543,6 +4547,74 @@ fn document_validate_preflight_freshness_read_only() {
     // No document command wrote anything (only our own fixtures exist).
     let after = std::fs::read_dir(&dir).unwrap().count();
     assert_eq!(after, before.len() + 2, "only scene+results fixtures added");
+}
+
+#[test]
+fn document_freshness_consults_record_binding_fail_closed() {
+    let dir = temp_dir("freshness-binding");
+    // Mint the normalised document hash black-box: hash of the document
+    // with last_analysis cleared (what a binding is recorded against).
+    let mut doc: Value = serde_json::from_str(DOC_WITH_RECORD).unwrap();
+    let record = doc["engineering"]["last_analysis"].take();
+    let doc_path = write(&dir, "doc.bbdoc.json", &doc.to_string());
+    let doc_arg = doc_path.to_str().unwrap();
+    let v = assert_ok(&run(&dir, &["document", "validate", doc_arg]), "validate");
+    let doc_hash = v["input"]["document_hash"].as_str().unwrap().to_string();
+
+    let provenance = |scene: &str| {
+        format!(
+            r#"{{"schema_version":"bb-workflow-results/1","provenance":{{"document_hash":"{doc_hash}","part_id":"part-0001","solver_scene_hash":"{scene}","run_id":"run-1","results_hash":"abc123"}}}}"#
+        )
+    };
+
+    // Legacy record (no binding) + perfectly matching provenance:
+    // unknown, never fresh (fail closed).
+    doc["engineering"]["last_analysis"] = record.clone();
+    write(&dir, "doc.bbdoc.json", &doc.to_string());
+    write(&dir, "results.json", &provenance("scene1"));
+    let out = run(&dir, &["document", "freshness", doc_arg]);
+    assert_exit(&out, 1, "legacy record matching provenance");
+    let v = stdout_json(&out);
+    assert_eq!(v["data"]["status"], "unknown", "{v}");
+    assert_eq!(v["data"]["record_freshness"]["status"], "unverified");
+    assert!(v["data"]["reasons"].as_array().unwrap().iter().any(|r| r == "legacy_record_no_binding"), "{v}");
+
+    // Bound record + matching provenance: fresh, cross-check named.
+    let mut bound = record;
+    bound["binding"] = serde_json::json!({
+        "document_hash": doc_hash,
+        "part_id": "part-0001",
+        "solver_scene_hash": "scene1",
+        "results_hash": "abc123",
+    });
+    doc["engineering"]["last_analysis"] = bound;
+    write(&dir, "doc.bbdoc.json", &doc.to_string());
+    let out = run(&dir, &["document", "freshness", doc_arg]);
+    let v = assert_ok(&out, "bound record matching provenance");
+    assert_eq!(v["data"]["status"], "fresh", "{v}");
+    assert_eq!(v["data"]["record_freshness"]["status"], "current");
+    assert_eq!(v["data"]["results_file"]["binding_matches_provenance"], true);
+
+    // Binding vs provenance disagreement (scene hash): stale by name,
+    // even though document/results hashes still match.
+    write(&dir, "results.json", &provenance("scene2"));
+    let out = run(&dir, &["document", "freshness", doc_arg]);
+    assert_exit(&out, 1, "binding provenance mismatch");
+    let v = stdout_json(&out);
+    assert_eq!(v["data"]["status"], "stale", "{v}");
+    assert_eq!(v["data"]["results_file"]["binding_matches_provenance"], false);
+    assert!(v["data"]["reasons"].as_array().unwrap().iter().any(|r| r == "binding_provenance_mismatch"), "{v}");
+
+    // Document edited after the bound run: record itself reads stale.
+    write(&dir, "results.json", &provenance("scene1"));
+    doc["name"] = Value::String("renamed".into());
+    write(&dir, "doc.bbdoc.json", &doc.to_string());
+    let out = run(&dir, &["document", "freshness", doc_arg]);
+    assert_exit(&out, 1, "edited document");
+    let v = stdout_json(&out);
+    assert_eq!(v["data"]["status"], "stale", "{v}");
+    assert_eq!(v["data"]["record_freshness"]["status"], "stale");
+    assert!(v["data"]["reasons"].as_array().unwrap().iter().any(|r| r == "record_stale"), "{v}");
 }
 
 #[test]
