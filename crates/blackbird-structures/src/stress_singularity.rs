@@ -42,6 +42,12 @@
 //!   centroid distance reported so the reading's spatial offset is never
 //!   hidden. It is a nearest-element reading, not an interpolated stress
 //!   at the point.
+//! - [`stress_at_distance_from_regions`] is the region form of the
+//!   distance reading: the maximum elemental von Mises stress among
+//!   elements outside every caller-supplied singular region whose
+//!   centroid is at or beyond a caller-supplied distance from the
+//!   nearest singular-region element centroid. Region members are
+//!   excluded at every distance, including zero.
 //!
 //! Centroids are node-average centroids (arithmetic mean of the element's
 //! node coordinates; the exact geometric centroid for Tri3/Tet4).
@@ -228,23 +234,17 @@ fn validated_element_values(
     Ok(values)
 }
 
-/// Labels the global and away-from-singular maxima of an elemental von
-/// Mises field.
-///
-/// Binding is exact, mirroring `postprocess::build_postprocess_view`:
-/// element ids must be unique on both sides, every mesh element must have
-/// exactly one value, and values must be finite and non-negative —
-/// mismatched lengths, unknown/missing/duplicate ids, and non-finite
-/// values are refused by name instead of silently dropping or mis-binding
-/// a peak. Singular-region ids must exist in the mesh.
-pub fn summarize_element_stress(
-    mesh: &StructMesh,
-    element_von_mises_pa: &[(usize, f64)],
+/// Exact singular-region binding shared by the region labellers: labels
+/// non-empty, every region naming at least one element, no repeat within
+/// a region, and every named id present in the mesh. Returns element id
+/// -> labels of regions containing it (caller order); an element may sit
+/// in several regions. An empty region list is valid here (the summary
+/// reports the away maximum as unavailable); callers that cannot proceed
+/// without regions refuse that case themselves, by name.
+fn validated_region_labels(
     singular_regions: &[SingularRegion],
-) -> Result<StressSingularitySummary, StressSingularityError> {
-    let values = validated_element_values(mesh, element_von_mises_pa)?;
-    let mesh_ids: BTreeSet<usize> = values.keys().copied().collect();
-    // element id -> labels of regions containing it (caller order).
+    mesh_ids: &BTreeSet<usize>,
+) -> Result<BTreeMap<usize, Vec<String>>, StressSingularityError> {
     let mut region_labels_by_element: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for region in singular_regions {
         if region.label.trim().is_empty() {
@@ -285,6 +285,26 @@ pub fn summarize_element_stress(
                 .push(region.label.clone());
         }
     }
+    Ok(region_labels_by_element)
+}
+
+/// Labels the global and away-from-singular maxima of an elemental von
+/// Mises field.
+///
+/// Binding is exact, mirroring `postprocess::build_postprocess_view`:
+/// element ids must be unique on both sides, every mesh element must have
+/// exactly one value, and values must be finite and non-negative —
+/// mismatched lengths, unknown/missing/duplicate ids, and non-finite
+/// values are refused by name instead of silently dropping or mis-binding
+/// a peak. Singular-region ids must exist in the mesh.
+pub fn summarize_element_stress(
+    mesh: &StructMesh,
+    element_von_mises_pa: &[(usize, f64)],
+    singular_regions: &[SingularRegion],
+) -> Result<StressSingularitySummary, StressSingularityError> {
+    let values = validated_element_values(mesh, element_von_mises_pa)?;
+    let mesh_ids: BTreeSet<usize> = values.keys().copied().collect();
+    let region_labels_by_element = validated_region_labels(singular_regions, &mesh_ids)?;
 
     // `values` is id-ordered; strictly-greater comparison keeps the
     // smallest id on ties.
@@ -774,6 +794,182 @@ pub fn probe_element_stress(
     })
 }
 
+/// §10.5 stress-at-distance-from-regions reading: the maximum elemental
+/// von Mises stress among elements outside every singular region whose
+/// centroid is at or beyond `min_distance_m` from the nearest
+/// singular-region element centroid. See
+/// [`stress_at_distance_from_regions`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StressAtDistanceFromRegions {
+    /// Always `"elemental_von_mises_pa"`: the quantity this reading labels.
+    pub quantity: String,
+    pub averaging: AveragingPolicy,
+    pub averaging_note: String,
+    /// Caller-supplied singular region labels, in caller order.
+    pub singular_region_labels: Vec<String>,
+    /// Distinct elements covered by at least one singular region.
+    pub singular_element_count: usize,
+    /// Caller-supplied minimum centroid distance from the nearest
+    /// singular-region element centroid, metres.
+    pub min_distance_m: f64,
+    pub element_count: usize,
+    /// Non-singular elements whose nearest-singular-centroid distance is
+    /// `>= min_distance_m`.
+    pub eligible_element_count: usize,
+    /// Element carrying the reported maximum (smallest id on ties).
+    pub element_id: usize,
+    /// Node-average centroid of that element, metres.
+    pub centroid_m: [f64; 3],
+    /// Singular-region element whose centroid is nearest the reported
+    /// element (smallest id on ties).
+    pub nearest_singular_element_id: usize,
+    /// Centroid distance to that nearest singular element, metres;
+    /// always `>= min_distance_m`.
+    pub distance_m: f64,
+    pub von_mises_pa: f64,
+    pub note: String,
+}
+
+/// Maximum elemental von Mises stress at or beyond a defined distance
+/// from caller-supplied singular regions (§10.5).
+///
+/// The region form of [`stress_at_distance`], for singularities that are
+/// a set of elements (a fixed edge, a sharp-corner patch) rather than one
+/// point. An element is eligible when it belongs to no singular region
+/// **and** its node-average centroid is at least `min_distance_m` from
+/// the centroid of every singular-region element (the boundary is
+/// included). Region members are excluded at every distance, including
+/// zero — unlike the point form, where zero distance admits the singular
+/// element itself, here the caller has named the singular elements and
+/// they never carry the away-from-singular reading. The reported value
+/// is the whole eligible element's elemental stress, judged by centroid
+/// alone and not interpolated onto the distance surface; the distance is
+/// centroid-to-centroid, so an element physically touching a singular
+/// element can still be eligible when their centroids are far enough
+/// apart. That rule is stated in the result's `note`.
+///
+/// Binding is exact, as in [`summarize_element_stress`]. Refused by
+/// name: a negative or non-finite `min_distance_m`, no singular regions
+/// supplied (there is nothing to measure distance from — use
+/// [`stress_at_distance`] for a singular point), the shared region and
+/// value binding refusals, every element inside a singular region, and
+/// no non-singular element at or beyond the distance (the refusal names
+/// the farthest non-singular centroid distance from the regions).
+pub fn stress_at_distance_from_regions(
+    mesh: &StructMesh,
+    element_von_mises_pa: &[(usize, f64)],
+    singular_regions: &[SingularRegion],
+    min_distance_m: f64,
+) -> Result<StressAtDistanceFromRegions, StressSingularityError> {
+    if !min_distance_m.is_finite() || min_distance_m < 0.0 {
+        return Err(invalid(
+            "min_distance_m",
+            format!("distance must be finite and non-negative, got {min_distance_m}"),
+        ));
+    }
+    if singular_regions.is_empty() {
+        return Err(invalid(
+            "singular_regions",
+            "no singular regions supplied: there is no singular element to measure \
+             distance from, so the away-from-singular reading is unavailable rather \
+             than guessed; use stress_at_distance for a singular point"
+                .to_string(),
+        ));
+    }
+    let values = validated_element_values(mesh, element_von_mises_pa)?;
+    let mesh_ids: BTreeSet<usize> = values.keys().copied().collect();
+    let region_labels_by_element = validated_region_labels(singular_regions, &mesh_ids)?;
+    let centroids = element_centroids_m(mesh)?;
+    // Id-ordered singular centroids; strictly-smaller nearest comparison
+    // keeps the smallest singular id on ties.
+    let singular_centroids: Vec<(usize, [f64; 3])> = region_labels_by_element
+        .keys()
+        .map(|&element_id| (element_id, centroids[&element_id]))
+        .collect();
+
+    let mut eligible_element_count = 0usize;
+    let mut non_singular_count = 0usize;
+    let mut farthest_m = 0.0f64;
+    // Id-ordered iteration; strictly-greater keeps the smallest id on ties.
+    let mut best: Option<(usize, [f64; 3], usize, f64, f64)> = None;
+    for (&element_id, &value) in &values {
+        if region_labels_by_element.contains_key(&element_id) {
+            continue;
+        }
+        non_singular_count += 1;
+        let centroid = centroids[&element_id];
+        let mut nearest: Option<(usize, f64)> = None;
+        for &(singular_id, singular_centroid) in &singular_centroids {
+            let distance = distance_m(centroid, singular_centroid);
+            if nearest.is_none_or(|(_, best_distance)| distance < best_distance) {
+                nearest = Some((singular_id, distance));
+            }
+        }
+        let (nearest_singular_element_id, distance) =
+            nearest.expect("non-empty validated regions have a nearest singular element");
+        farthest_m = farthest_m.max(distance);
+        if distance < min_distance_m {
+            continue;
+        }
+        eligible_element_count += 1;
+        if best.is_none_or(|(_, _, _, _, best_value)| value > best_value) {
+            best = Some((
+                element_id,
+                centroid,
+                nearest_singular_element_id,
+                distance,
+                value,
+            ));
+        }
+    }
+    if non_singular_count == 0 {
+        return Err(invalid(
+            "singular_regions",
+            "every element is inside a caller-supplied singular region: no \
+             away-from-singular stress-at-distance reading exists for this mesh"
+                .to_string(),
+        ));
+    }
+    let Some((element_id, centroid_m, nearest_singular_element_id, distance, von_mises_pa)) = best
+    else {
+        return Err(invalid(
+            "min_distance_m",
+            format!(
+                "no non-singular element centroid lies at or beyond {min_distance_m} m \
+                 from the nearest singular-region element centroid; the farthest \
+                 non-singular centroid is {farthest_m} m away, so there is no \
+                 stress-at-distance reading for this mesh at that distance"
+            ),
+        ));
+    };
+    Ok(StressAtDistanceFromRegions {
+        quantity: "elemental_von_mises_pa".to_string(),
+        averaging: AveragingPolicy::Elemental,
+        averaging_note: CENTROID_NOTE.to_string(),
+        singular_region_labels: singular_regions
+            .iter()
+            .map(|region| region.label.clone())
+            .collect(),
+        singular_element_count: region_labels_by_element.len(),
+        min_distance_m,
+        element_count: values.len(),
+        eligible_element_count,
+        element_id,
+        centroid_m,
+        nearest_singular_element_id,
+        distance_m: distance,
+        von_mises_pa,
+        note: "maximum elemental stress among elements outside every singular region \
+               whose centroid is at or beyond the caller-supplied distance from the \
+               nearest singular-region element centroid; region members are excluded \
+               at every distance, elements are judged by centroid alone, and the value \
+               is not interpolated onto the distance surface, so the reading remains \
+               mesh-dependent"
+            .to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1163,5 +1359,133 @@ mod tests {
         let err = probe_element_stress(&broken, &values, [0.0, 0.0, 0.0]).unwrap_err();
         assert!(err.to_string().contains("element 3"), "{err}");
         assert!(err.to_string().contains("node index 999"), "{err}");
+    }
+
+    #[test]
+    fn stress_at_distance_from_regions_excludes_region_and_near_field() {
+        let (mesh, values) = centroid_row_mesh();
+        // Singular region = elements 0 and 1 (centroids 0 and 1 m, peaks
+        // 900/500 Pa). Non-singular centroids 2, 3, 4 m sit 1, 2, 3 m
+        // from the nearest singular centroid (element 1). At 2 m only
+        // elements 3 and 4 are eligible (element 3 exactly on the
+        // boundary), so the reading is element 3 at 200 Pa — not the
+        // 300 Pa element 2, which is inside the distance.
+        let regions = vec![SingularRegion {
+            label: "fixed edge".to_string(),
+            element_ids: vec![0, 1],
+        }];
+        let reading = stress_at_distance_from_regions(&mesh, &values, &regions, 2.0).unwrap();
+        assert_eq!(reading.quantity, "elemental_von_mises_pa");
+        assert_eq!(reading.averaging, AveragingPolicy::Elemental);
+        assert_eq!(
+            reading.singular_region_labels,
+            vec!["fixed edge".to_string()]
+        );
+        assert_eq!(reading.singular_element_count, 2);
+        assert_eq!(reading.element_id, 3);
+        assert_eq!(reading.von_mises_pa, 200.0);
+        assert_eq!(reading.centroid_m, [3.0, 0.0, 0.0]);
+        assert_eq!(reading.nearest_singular_element_id, 1);
+        assert_eq!(reading.distance_m, 2.0);
+        assert_eq!(reading.eligible_element_count, 2);
+        assert_eq!(reading.element_count, 5);
+        assert!(
+            reading.note.contains("not interpolated"),
+            "{}",
+            reading.note
+        );
+        // Zero distance still excludes region members (unlike the point
+        // form): every non-singular element is eligible and element 2
+        // at 300 Pa carries the reading, 1 m from element 1.
+        let reading = stress_at_distance_from_regions(&mesh, &values, &regions, 0.0).unwrap();
+        assert_eq!(reading.element_id, 2);
+        assert_eq!(reading.von_mises_pa, 300.0);
+        assert_eq!(reading.nearest_singular_element_id, 1);
+        assert_eq!(reading.distance_m, 1.0);
+        assert_eq!(reading.eligible_element_count, 3);
+    }
+
+    #[test]
+    fn stress_at_distance_from_regions_measures_to_nearest_of_several_regions() {
+        let (mesh, values) = centroid_row_mesh();
+        // Singular regions at both ends (elements 0 and 4, the latter
+        // also repeated in a second region: overlap is allowed and
+        // counted once). Non-singular centroids 1 and 3 m are 1 m from
+        // their nearest singular centroid; element 2 is 2 m from both
+        // singular elements, so at 2 m it alone is eligible and the
+        // nearest-singular tie resolves to the smallest id.
+        let regions = vec![
+            SingularRegion {
+                label: "sharp corner".to_string(),
+                element_ids: vec![0],
+            },
+            SingularRegion {
+                label: "point load".to_string(),
+                element_ids: vec![4],
+            },
+            SingularRegion {
+                label: "fixed edge".to_string(),
+                element_ids: vec![4],
+            },
+        ];
+        let reading = stress_at_distance_from_regions(&mesh, &values, &regions, 2.0).unwrap();
+        assert_eq!(reading.singular_element_count, 2);
+        assert_eq!(reading.singular_region_labels.len(), 3);
+        assert_eq!(reading.element_id, 2);
+        assert_eq!(reading.von_mises_pa, 300.0);
+        assert_eq!(reading.nearest_singular_element_id, 0);
+        assert_eq!(reading.distance_m, 2.0);
+        assert_eq!(reading.eligible_element_count, 1);
+    }
+
+    #[test]
+    fn stress_at_distance_from_regions_refusals_are_named() {
+        let (mesh, values) = centroid_row_mesh();
+        let regions = vec![SingularRegion {
+            label: "sharp corner".to_string(),
+            element_ids: vec![0],
+        }];
+        // Negative and non-finite distances.
+        let err = stress_at_distance_from_regions(&mesh, &values, &regions, -1.0).unwrap_err();
+        assert!(err.to_string().contains("min_distance_m"), "{err}");
+        let err = stress_at_distance_from_regions(&mesh, &values, &regions, f64::NAN).unwrap_err();
+        assert!(err.to_string().contains("min_distance_m"), "{err}");
+        // No regions: nothing to measure from, refused not guessed.
+        let err = stress_at_distance_from_regions(&mesh, &values, &[], 1.0).unwrap_err();
+        assert!(err.to_string().contains("singular_regions"), "{err}");
+        assert!(err.to_string().contains("no singular regions"), "{err}");
+        // Unknown and repeated region ids keep the shared binding refusal.
+        let unknown = vec![SingularRegion {
+            label: "sharp corner".to_string(),
+            element_ids: vec![99],
+        }];
+        let err = stress_at_distance_from_regions(&mesh, &values, &unknown, 1.0).unwrap_err();
+        assert!(err.to_string().contains("unknown element id 99"), "{err}");
+        let repeated = vec![SingularRegion {
+            label: "sharp corner".to_string(),
+            element_ids: vec![0, 0],
+        }];
+        let err = stress_at_distance_from_regions(&mesh, &values, &repeated, 1.0).unwrap_err();
+        assert!(err.to_string().contains("repeats element id 0"), "{err}");
+        // Beyond every non-singular centroid: farthest is element 4,
+        // 4 m from singular element 0.
+        let err = stress_at_distance_from_regions(&mesh, &values, &regions, 4.5).unwrap_err();
+        assert!(err.to_string().contains("min_distance_m"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("farthest non-singular centroid is 4"),
+            "{err}"
+        );
+        // Every element singular: distinct refusal, not a distance one.
+        let all = vec![SingularRegion {
+            label: "everything".to_string(),
+            element_ids: vec![0, 1, 2, 3, 4],
+        }];
+        let err = stress_at_distance_from_regions(&mesh, &values, &all, 0.0).unwrap_err();
+        assert!(err.to_string().contains("every element"), "{err}");
+        // Empty element set keeps the shared binding refusal.
+        let empty = mesh_with_elements(0);
+        let err = stress_at_distance_from_regions(&empty, &[], &regions, 1.0).unwrap_err();
+        assert!(err.to_string().contains("0 elements"), "{err}");
     }
 }
