@@ -39,6 +39,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use blackbird_cad::document::CadDocument;
+use blackbird_cad::document_kernel::ExactRecomputeReport;
 use blackbird_cad::kernel::discover_external_kernel;
 use blackbird_core::cancel::CancelToken;
 use blackbird_structures::mesh_study::{
@@ -220,6 +221,7 @@ pub enum CadJobStage {
     DiscoveringKernel,
     ExecutingWorkflow,
     ExecutingMeshStudy,
+    ExecutingExactRecompute,
     /// Cancellation requested; waiting for the worker's next checkpoint.
     Cancelling,
     Completed,
@@ -245,6 +247,7 @@ impl CadJobStage {
             Self::DiscoveringKernel => "Discovering exact kernel…",
             Self::ExecutingWorkflow => "Running exact CAD → Gmsh → FEA workflow…",
             Self::ExecutingMeshStudy => "Running multi-level mesh convergence study…",
+            Self::ExecutingExactRecompute => "Running exact kernel recompute…",
             Self::Cancelling => "Cancelling… waiting for checkpoint",
             Self::Completed => "Completed",
             Self::Failed { .. } => "Failed",
@@ -258,6 +261,7 @@ impl CadJobStage {
             Self::DiscoveringKernel => "discovering_kernel",
             Self::ExecutingWorkflow => "executing_workflow",
             Self::ExecutingMeshStudy => "executing_mesh_study",
+            Self::ExecutingExactRecompute => "executing_exact_recompute",
             Self::Cancelling => "cancelling",
             Self::Completed => "completed",
             Self::Failed { .. } => "failed",
@@ -279,12 +283,18 @@ pub enum CadJobOutput {
         snapshot: JobSnapshot,
         report: Box<MeshStudyReport>,
     },
+    ExactRecompute {
+        snapshot: JobSnapshot,
+        report: Box<ExactRecomputeReport>,
+    },
 }
 
 impl CadJobOutput {
     pub fn snapshot(&self) -> &JobSnapshot {
         match self {
-            Self::Analysis { snapshot, .. } | Self::MeshStudy { snapshot, .. } => snapshot,
+            Self::Analysis { snapshot, .. }
+            | Self::MeshStudy { snapshot, .. }
+            | Self::ExactRecompute { snapshot, .. } => snapshot,
         }
     }
 }
@@ -552,6 +562,57 @@ impl CadJobHandle {
                     report: Box::new(report),
                 }),
                 Err(e) => Err(classify_mesh_study_error(e)),
+            }
+        })
+    }
+
+    /// Spawns a background exact-kernel recompute job (D3): the same
+    /// `CadDocument::recompute_exact` the panel used to run synchronously
+    /// on the UI thread, now on a worker under a spawn-time snapshot with
+    /// cooperative cancellation. The document is cloned in; only the
+    /// report crosses back, and the panel installs it only if the
+    /// snapshot still matches (stale reports are discarded by name).
+    /// Kernel discovery happens on the worker, so a missing kernel is a
+    /// named job failure (`exact_kernel_unavailable`), never a mock.
+    pub fn spawn_exact_recompute(
+        snapshot: JobSnapshot,
+        doc: CadDocument,
+    ) -> Result<Self, String> {
+        let part_id = snapshot.part_id.clone();
+        let out_dir = snapshot.out_dir.join("exact");
+        let worker_snapshot = snapshot.clone();
+        Self::spawn_with(snapshot, move |cancel, sink| {
+            sink.set(CadJobStage::DiscoveringKernel);
+            if cancel.is_cancelled() {
+                return Err(JobFailure::cancelled("cancelled before kernel discovery"));
+            }
+            let Some(kernel) = discover_external_kernel() else {
+                return Err(JobFailure::failed(
+                    "exact_kernel_unavailable: no exact geometry kernel found \
+                     (FreeCAD or Python with cadquery-ocp); exact tessellation and \
+                     face picking are unavailable, no mock substituted",
+                ));
+            };
+            if cancel.is_cancelled() {
+                return Err(JobFailure::cancelled("cancelled after kernel discovery"));
+            }
+            sink.set(CadJobStage::ExecutingExactRecompute);
+            match doc.recompute_exact(&part_id, &kernel, &out_dir, cancel) {
+                Ok(report) => Ok(CadJobOutput::ExactRecompute {
+                    snapshot: worker_snapshot,
+                    report: Box::new(report),
+                }),
+                Err(e) => {
+                    let message = format!("exact_recompute_failed: {e}");
+                    // The kernel's typed Cancelled is wrapped into the
+                    // document error message; classify as cancelled only
+                    // when the cause says so and cancellation was asked.
+                    if cancel.is_cancelled() && message.contains("was cancelled") {
+                        Err(JobFailure::cancelled(message))
+                    } else {
+                        Err(JobFailure::failed(message))
+                    }
+                }
             }
         })
     }

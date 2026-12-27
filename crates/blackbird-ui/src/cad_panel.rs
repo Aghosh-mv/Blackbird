@@ -25,12 +25,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use blackbird_cad::document::{CadDocument, FeatureState};
 use blackbird_cad::document_kernel::{AnalysisFreshness, ExactRecomputeReport};
-use blackbird_cad::kernel::discover_external_kernel;
 use blackbird_cad::picking::{pick_face, FacePick, PickRay};
 use blackbird_cad::selection::SelectionKind;
 use blackbird_cad::sketch_feature::add_sketch_extrude_feature;
 use blackbird_cad::topological_rebind::RebuildNamingReport;
-use blackbird_core::cancel::CancelToken;
 use blackbird_structures::mesh_study::{MeshStudyConfig, MeshStudyReport};
 use blackbird_structures::workflow::{
     build_l_bracket_document_preview, LBracketParams, WorkflowResults,
@@ -189,12 +187,18 @@ pub enum PendingJob {
         config: MeshStudyConfig,
         materials_dir: Option<PathBuf>,
     },
+    ExactRecompute {
+        snapshot: JobSnapshot,
+        doc: CadDocument,
+    },
 }
 
 impl PendingJob {
     pub fn snapshot(&self) -> &JobSnapshot {
         match self {
-            Self::Analysis { snapshot, .. } | Self::MeshStudy { snapshot, .. } => snapshot,
+            Self::Analysis { snapshot, .. }
+            | Self::MeshStudy { snapshot, .. }
+            | Self::ExactRecompute { snapshot, .. } => snapshot,
         }
     }
 }
@@ -211,7 +215,7 @@ pub struct CadPanelState {
     pub selection_filter: TopologyEntityKind,
     /// Exact-kernel recompute of the active part (plan 12H §7.2), the only
     /// geometry the pick viewport displays or picks against. `None` until
-    /// `run_exact_recompute` succeeds; cleared by document mutation paths
+    /// `start_exact_recompute_job` completes; cleared by document mutation paths
     /// so stale triangles are never presented as current.
     pub exact_report: Option<ExactRecomputeReport>,
     /// `geometry_hash()` of the document at the moment `exact_report` was
@@ -261,6 +265,35 @@ fn hash_bytes_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+/// D3 structures sync: when a completed exact recompute reports a
+/// `body_hash` that differs from the body the recorded structural
+/// analysis solved, that analysis no longer describes the current exact
+/// geometry — mark it Stale by name instead of leaving it Current.
+/// Same body leaves it Current; a missing body on either side cannot
+/// confirm sameness and stales fail-closed, matching
+/// `AnalysisProvenance::is_stale_for`. Returns whether it staled.
+fn stale_analysis_if_exact_body_changed(
+    status: &mut AnalysisStatus,
+    recorded_body_hash: Option<&str>,
+    exact_body_hash: Option<&str>,
+) -> bool {
+    if !matches!(status, AnalysisStatus::Current { .. })
+        || recorded_body_hash == exact_body_hash
+    {
+        return false;
+    }
+    *status = AnalysisStatus::Stale {
+        reason: format!(
+            "exact_body_changed: exact recompute body_hash {} differs from the \
+             body_hash {} the recorded analysis solved; results are stale, \
+             re-run analysis against the current exact geometry",
+            exact_body_hash.unwrap_or("none"),
+            recorded_body_hash.unwrap_or("none"),
+        ),
+    };
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -770,6 +803,22 @@ impl CadPanelState {
                 );
             }
         }
+        // Dependent structural results sync (D3): if the recorded
+        // analysis solved a different exact body than this report, it is
+        // stale now — never leave it Current against new geometry.
+        if let Some(provenance) = self
+            .loaded_results
+            .as_ref()
+            .and_then(|results| results.provenance.as_ref())
+            .filter(|provenance| provenance.part_id == report.part_id)
+        {
+            let recorded = provenance.body_hash.clone();
+            stale_analysis_if_exact_body_changed(
+                &mut self.analysis_status,
+                recorded.as_deref(),
+                report.body_hash.as_deref(),
+            );
+        }
         self.exact_report_geometry_hash = Some(self.geometry_hash());
         self.exact_report = Some(report);
         self.last_pick = None;
@@ -786,25 +835,18 @@ impl CadPanelState {
         self.last_pick = None;
     }
 
-    /// Runs the exact kernel over the active part (same discovery as
-    /// `bracket_results`: `discover_external_kernel`, named unavailable
-    /// state, never a silent mock) and installs the report for picking.
-    /// Synchronous: it blocks the UI thread for the recompute duration.
-    pub fn run_exact_recompute(&mut self) -> Result<(), String> {
-        let Some(kernel) = discover_external_kernel() else {
-            let msg = "exact_kernel_unavailable: no exact geometry kernel found \
-                       (FreeCAD or Python with cadquery-ocp); exact tessellation and \
-                       face picking are unavailable, no mock substituted"
-                .to_string();
-            self.last_error = Some(msg.clone());
-            return Err(msg);
-        };
-        let out_text = self.results_out_dir_text.trim();
-        let out_dir = if out_text.is_empty() {
-            std::env::temp_dir().join("blackbird-cad-exact")
-        } else {
-            PathBuf::from(out_text).join("exact")
-        };
+    /// Starts exact recompute of the active part as a background job
+    /// (D3): kernel discovery and `recompute_exact` run on a worker
+    /// thread under a spawn-time snapshot, admitted through the shell
+    /// registry as HeavyExternal work — queued FIFO behind a running
+    /// analysis/mesh study instead of blocking the UI thread or
+    /// refusing. Completion is ingested by `poll_active_job`: a report
+    /// whose snapshot still matches installs (rebinding selections and
+    /// staling dependent results on a body change); a report made stale
+    /// by an edit during the run is discarded by name. A missing kernel
+    /// surfaces as the named `exact_kernel_unavailable` job failure,
+    /// never a silent mock.
+    pub fn start_exact_recompute_job(&mut self) -> Result<(), String> {
         // §8.6: an edited sketch must reach its linked feature before
         // the kernel sees the document. Sync the editor sketch into the
         // document (marks linked features stale on change), re-derive
@@ -819,49 +861,18 @@ impl CadPanelState {
             return Err(msg);
         }
         self.refresh_staleness();
-        // Admission (PR-36b): exact recompute is HeavyExternal work on
-        // the shell registry. It is synchronous, so it cannot queue
-        // honestly — a busy slot refuses by name instead of running a
-        // second external kernel beside an analysis/mesh study.
-        let exact_snapshot = self.capture_snapshot(JobKind::ExactRecompute);
-        match self
-            .job_registry
-            .admit(exact_snapshot.id, JobKind::ExactRecompute.class())
-        {
-            Admission::Running => {}
-            Admission::Queued { position } => {
-                self.job_registry.cancel_queued(exact_snapshot.id);
-                let msg = format!(
-                    "exact_recompute_refused: HeavyExternal slot busy (would queue at \
-                     position {position}); wait for the running job or cancel it"
-                );
-                self.record_job(&exact_snapshot, "refused", Some(msg.clone()));
-                self.last_error = Some(msg.clone());
-                return Err(msg);
-            }
-            Admission::Refused { reason } => {
-                let msg = format!("exact_recompute_refused: {reason}");
-                self.record_job(&exact_snapshot, "refused", Some(msg.clone()));
-                self.last_error = Some(msg.clone());
-                return Err(msg);
-            }
-        }
-        let report =
-            match self
-                .doc
-                .recompute_exact(&self.part_id, &kernel, &out_dir, &CancelToken::never())
-            {
-                Ok(report) => report,
-                Err(e) => {
-                    self.job_registry.finish(exact_snapshot.id);
-                    let msg = format!("exact_recompute_failed: {e}");
-                    self.record_job(&exact_snapshot, "failed", Some(msg.clone()));
-                    self.last_error = Some(msg.clone());
-                    return Err(msg);
-                }
-            };
-        self.job_registry.finish(exact_snapshot.id);
-        self.record_job(&exact_snapshot, "completed", None);
+        let snapshot = self.capture_snapshot(JobKind::ExactRecompute);
+        self.submit_job(PendingJob::ExactRecompute {
+            snapshot,
+            doc: self.doc.clone(),
+        })
+    }
+
+    /// Installs a completed exact report and mirrors the outcome into
+    /// `last_message`/`last_error`: backend, face count, picking
+    /// provenance, and any Ambiguous/Lost named selections blocking
+    /// analysis until re-picked.
+    fn finish_exact_install(&mut self, report: ExactRecomputeReport) {
         // The exact kernel evaluated the current document: active
         // features are current again (§8.2 step 7).
         let _ = self.doc.record_external_recompute_success(&self.part_id);
@@ -898,7 +909,6 @@ impl CadPanelState {
                 blocking.len()
             );
         }
-        Ok(())
     }
 
     /// Headless core of a pick-viewport click (plan 12H §7.2): normalized
@@ -1151,6 +1161,31 @@ impl CadPanelState {
                 self.tab = CadPanelTab::MeshStudy;
                 self.record_job(&out_snapshot, "completed", None);
             }
+            (
+                CadJobStage::Completed,
+                Some(CadJobOutput::ExactRecompute {
+                    snapshot: out_snapshot,
+                    report,
+                }),
+            ) => {
+                match self.snapshot_freshness(&out_snapshot) {
+                    SnapshotFreshness::Current => {
+                        self.finish_exact_install(*report);
+                        self.record_job(&out_snapshot, "completed", None);
+                    }
+                    SnapshotFreshness::Stale { reason } => {
+                        // Never install geometry/selections from a
+                        // superseded document: discard by name so
+                        // structures cannot consume stale topology.
+                        let msg = format!(
+                            "exact_recompute_stale: {reason} Report discarded; \
+                             run exact recompute again against the current document."
+                        );
+                        self.last_message = msg.clone();
+                        self.record_job(&out_snapshot, "stale", Some(msg));
+                    }
+                }
+            }
             (CadJobStage::Failed { message }, _) => {
                 // Failure retention: history + last_error, prior freshness kept.
                 self.last_error = Some(message.clone());
@@ -1205,6 +1240,9 @@ impl CadPanelState {
                 config,
                 materials_dir,
             } => CadJobHandle::spawn_mesh_study(snapshot, doc, config, materials_dir),
+            PendingJob::ExactRecompute { snapshot, doc } => {
+                CadJobHandle::spawn_exact_recompute(snapshot, doc)
+            }
         };
         match spawned {
             Ok(handle) => {
@@ -1332,7 +1370,16 @@ impl CadPanelState {
                         &blackbird_structures::workflow::AnalysisProvenance::document_hash_for(
                             &self.doc,
                         ),
-                        provenance.body_hash.as_deref(),
+                        // Body axis (D3): judge against the installed
+                        // exact report's body when there is one, never
+                        // the provenance's own hash (that axis could
+                        // never stale). Without an installed report the
+                        // body axis is unverifiable and the document
+                        // hash alone decides.
+                        self.exact_report
+                            .as_ref()
+                            .and_then(|report| report.body_hash.as_deref())
+                            .or(provenance.body_hash.as_deref()),
                     ) =>
             {
                 AnalysisStatus::Current {
@@ -2121,9 +2168,9 @@ impl CadPanelState {
                     .color(t.text_muted),
             );
             if ui_kit::secondary_button(ui, "Run exact recompute", t, density).clicked() {
-                // Synchronous by design in this slice; failure is already
-                // named in `last_error`.
-                let _ = self.run_exact_recompute();
+                // Background job (D3); outcome is named in
+                // `last_message`/`last_error` on poll.
+                let _ = self.start_exact_recompute_job();
             }
         });
         let Some(report) = &self.exact_report else {
@@ -3751,6 +3798,132 @@ mod tests {
         assert!(panel.pending_jobs.is_empty());
         assert_eq!(panel.job_history.len(), 1);
         assert_eq!(panel.job_history[0].outcome, "cancelled");
+    }
+
+    /// D3: a completed exact-recompute job whose snapshot still matches
+    /// installs its report (rebinding selections) without blocking the
+    /// caller; the worker is injected through the same seam production
+    /// uses, so no kernel is needed.
+    #[test]
+    fn exact_job_completion_installs_report_when_snapshot_current() {
+        let mut panel = CadPanelState::new();
+        let snapshot = panel.capture_snapshot(JobKind::ExactRecompute);
+        let report = synthetic_exact_report(&panel, true);
+        let worker_snapshot = snapshot.clone();
+        panel.active_job = Some(
+            CadJobHandle::spawn_with(snapshot, move |_cancel, sink| {
+                sink.set(CadJobStage::ExecutingExactRecompute);
+                Ok(CadJobOutput::ExactRecompute {
+                    snapshot: worker_snapshot,
+                    report: Box::new(report),
+                })
+            })
+            .unwrap(),
+        );
+        panel.active_job.as_ref().unwrap().join();
+        panel.poll_active_job();
+        assert!(panel.active_job.is_none());
+        let installed = panel.exact_report.as_ref().expect("report installed");
+        assert_eq!(installed.body_hash.as_deref(), Some("rev-test-1"));
+        assert_eq!(
+            panel.exact_report_geometry_hash.as_deref(),
+            Some(panel.geometry_hash().as_str())
+        );
+        assert_eq!(panel.job_history[0].outcome, "completed");
+    }
+
+    /// D3: editing the document while the exact job runs must discard the
+    /// report by name — stale triangles/selections are never installed as
+    /// current geometry for structures to consume.
+    #[test]
+    fn exact_job_completion_discarded_when_document_changed() {
+        let mut panel = CadPanelState::new();
+        let snapshot = panel.capture_snapshot(JobKind::ExactRecompute);
+        let report = synthetic_exact_report(&panel, true);
+        let worker_snapshot = snapshot.clone();
+        panel.active_job = Some(
+            CadJobHandle::spawn_with(snapshot, move |_cancel, _sink| {
+                Ok(CadJobOutput::ExactRecompute {
+                    snapshot: worker_snapshot,
+                    report: Box::new(report),
+                })
+            })
+            .unwrap(),
+        );
+        panel.doc.parts[0].name = "edited-while-exact-ran".into();
+        panel.active_job.as_ref().unwrap().join();
+        panel.poll_active_job();
+        assert!(
+            panel.exact_report.is_none(),
+            "stale exact report must not install"
+        );
+        assert!(
+            panel.last_message.contains("exact_recompute_stale"),
+            "{}",
+            panel.last_message
+        );
+        assert_eq!(panel.job_history[0].outcome, "stale");
+    }
+
+    /// D3: exact recompute queues FIFO behind a running HeavyExternal job
+    /// instead of blocking the UI thread or refusing outright.
+    #[test]
+    fn exact_recompute_queues_behind_running_heavy_job() {
+        let mut panel = CadPanelState::new();
+        let running = panel.capture_snapshot(JobKind::Analysis);
+        assert_eq!(
+            panel.job_registry.admit(running.id, running.kind.class()),
+            Admission::Running
+        );
+        panel.start_exact_recompute_job().unwrap();
+        assert!(panel.active_job.is_none(), "queued, not spawned inline");
+        assert_eq!(panel.pending_jobs.len(), 1);
+        assert_eq!(
+            panel.pending_jobs[0].snapshot().kind,
+            JobKind::ExactRecompute
+        );
+        assert_eq!(panel.cancel_queued_jobs(), 1);
+    }
+
+    /// D3 structures sync: an exact recompute whose body_hash differs from
+    /// the recorded analysis provenance marks Current results Stale by
+    /// name; the same body leaves them Current.
+    #[test]
+    fn exact_body_change_stales_current_analysis() {
+        let mut status = AnalysisStatus::Current {
+            geometry_hash: "g".into(),
+            setup_hash: "s".into(),
+        };
+        assert!(!stale_analysis_if_exact_body_changed(
+            &mut status,
+            Some("body-a"),
+            Some("body-a")
+        ));
+        assert!(matches!(status, AnalysisStatus::Current { .. }));
+        assert!(stale_analysis_if_exact_body_changed(
+            &mut status,
+            Some("body-a"),
+            Some("body-b")
+        ));
+        match &status {
+            AnalysisStatus::Stale { reason } => {
+                assert!(reason.contains("exact_body_changed"), "{reason}");
+                assert!(reason.contains("body-a") && reason.contains("body-b"), "{reason}");
+            }
+            other => panic!("expected Stale, got {other:?}"),
+        }
+        // A missing new body cannot confirm sameness (fail closed, same
+        // semantics as AnalysisProvenance::is_stale_for).
+        let mut status = AnalysisStatus::Current {
+            geometry_hash: "g".into(),
+            setup_hash: "s".into(),
+        };
+        assert!(stale_analysis_if_exact_body_changed(
+            &mut status,
+            Some("body-a"),
+            None
+        ));
+        assert!(matches!(status, AnalysisStatus::Stale { .. }));
     }
 
     #[test]
