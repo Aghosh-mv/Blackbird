@@ -7,6 +7,7 @@
 //! recovery (von Mises, principal stresses, Tresca, FoS, load-path summary),
 //! and deterministic SHA-256 receipts.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use blackbird_core::scene::{sha256_hex, CURRENT_SCHEMA_VERSION};
@@ -22,7 +23,7 @@ use crate::element::{
     tet4_recover_stress, tri3_shell_recover_stress, ElementError,
 };
 use crate::material::{load_material, MaterialError, MaterialRecord};
-use crate::mesh::{ElementKind, MeshError, StructMesh};
+use crate::mesh::{ElementKind, ElementRecord, MeshError, StructMesh};
 use crate::preflight::{preflight_struct_scene, preflight_struct_scene_with_material};
 use crate::solve::{solve_linear_system, SolveError};
 
@@ -113,8 +114,74 @@ impl StructScene {
         Ok(scene)
     }
 
+    /// SHA-256 of the canonical serialisation: identical bytes to the
+    /// plain `serde_json` serialisation except the mesh
+    /// `node_sets`/`element_sets` maps are written in sorted key order.
+    /// Those are `HashMap`s, whose iteration order varies per process,
+    /// so hashing the plain serialisation made the same scene hash
+    /// differently after a save/load round-trip and
+    /// `receipt.scene_hash` unverifiable at load. Sorting only the map
+    /// entries keeps every existing hash with at most one entry per map
+    /// byte-identical; multi-entry scenes take the sorted-order hash
+    /// (their previous value was process-dependent, not a contract).
     pub fn canonical_hash(&self) -> Result<String, RecoverError> {
-        let bytes = serde_json::to_vec(self)?;
+        #[derive(Serialize)]
+        struct CanonicalMesh<'a> {
+            nodes: &'a [[f64; 3]],
+            elements: &'a [ElementRecord],
+            node_sets: BTreeMap<&'a str, &'a [usize]>,
+            element_sets: BTreeMap<&'a str, &'a [usize]>,
+        }
+        #[derive(Serialize)]
+        struct CanonicalScene<'a> {
+            schema_version: &'a str,
+            case_name: &'a str,
+            seed: u64,
+            analysis: StructAnalysisKind,
+            material: &'a str,
+            bar_area_m2: f64,
+            sections: &'a SectionConfig,
+            mesh: CanonicalMesh<'a>,
+            dirichlet_bcs: &'a [DirichletBc],
+            constraint_presets: &'a [ConstraintPreset],
+            point_loads: &'a [PointLoad],
+            beam_loads: &'a [DistributedBeamLoad],
+            face_pressures: &'a [FacePressureLoad],
+            aero_field: &'a Option<AeroPressureField>,
+            gravity_mps2: Option<[f64; 3]>,
+            centrifugal: &'a Option<CentrifugalLoad>,
+        }
+        fn sorted(
+            sets: &std::collections::HashMap<String, Vec<usize>>,
+        ) -> BTreeMap<&str, &[usize]> {
+            sets.iter()
+                .map(|(name, ids)| (name.as_str(), ids.as_slice()))
+                .collect()
+        }
+        let canonical = CanonicalScene {
+            schema_version: &self.schema_version,
+            case_name: &self.case_name,
+            seed: self.seed,
+            analysis: self.analysis,
+            material: &self.material,
+            bar_area_m2: self.bar_area_m2,
+            sections: &self.sections,
+            mesh: CanonicalMesh {
+                nodes: &self.mesh.nodes,
+                elements: &self.mesh.elements,
+                node_sets: sorted(&self.mesh.node_sets),
+                element_sets: sorted(&self.mesh.element_sets),
+            },
+            dirichlet_bcs: &self.dirichlet_bcs,
+            constraint_presets: &self.constraint_presets,
+            point_loads: &self.point_loads,
+            beam_loads: &self.beam_loads,
+            face_pressures: &self.face_pressures,
+            aero_field: &self.aero_field,
+            gravity_mps2: self.gravity_mps2,
+            centrifugal: &self.centrifugal,
+        };
+        let bytes = serde_json::to_vec(&canonical)?;
         Ok(sha256_hex(&bytes))
     }
 
@@ -930,5 +997,55 @@ mod tests {
             RecoverError::Preflight { code, .. } => assert_eq!(code, "missing_material"),
             other => panic!("expected preflight refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn canonical_hash_is_order_stable_for_mesh_sets() {
+        // Same scene, mesh set keys written in opposite orders. The
+        // parsed HashMaps may iterate differently; the canonical hash
+        // must not (receipt.scene_hash is verified at load).
+        let sets = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| format!("\"{n}\":[0,1]"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let names: Vec<String> = (0..16).map(|i| format!("set_{i:02}")).collect();
+        let forward: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut reverse = forward.clone();
+        reverse.reverse();
+        let scene_json = |node_sets: String, element_sets: String| {
+            format!(
+                "{{\"schema_version\":\"{CURRENT_SCHEMA_VERSION}\",\"case_name\":\"hash\",\
+                 \"material\":\"Steel 4340\",\"mesh\":{{\"nodes\":[[0.0,0.0,0.0],[1.0,0.0,0.0]],\
+                 \"elements\":[],\"node_sets\":{{{node_sets}}},\
+                 \"element_sets\":{{{element_sets}}}}}}}"
+            )
+        };
+        let a = StructScene::from_json_str(&scene_json(sets(&forward), sets(&forward))).unwrap();
+        let b = StructScene::from_json_str(&scene_json(sets(&reverse), sets(&reverse))).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(
+            a.canonical_hash().unwrap(),
+            b.canonical_hash().unwrap(),
+            "mesh set key order must not change the canonical hash"
+        );
+        // Save/load round-trip keeps the hash.
+        let reloaded = StructScene::from_json_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(
+            reloaded.canonical_hash().unwrap(),
+            a.canonical_hash().unwrap()
+        );
+
+        // Byte format is otherwise preserved: with at most one entry per
+        // map the hash is still sha256 of the plain serialisation, so
+        // existing scene hashes/run ids do not move.
+        let single =
+            StructScene::from_json_str(&scene_json("\"only\":[0]".into(), String::new())).unwrap();
+        assert_eq!(
+            single.canonical_hash().unwrap(),
+            sha256_hex(&serde_json::to_vec(&single).unwrap())
+        );
     }
 }
