@@ -1096,8 +1096,21 @@ impl WorkflowResults {
                     )));
                 }
             }
+            // The sole producer records fixed_nodes.len(), and that same
+            // vector is the scene's only Fixed preset, so the count
+            // re-derives exactly from the embedded scene.
+            let fixed_node_count: usize = self
+                .scene
+                .constraint_presets
+                .iter()
+                .map(|preset| match preset {
+                    ConstraintPreset::Fixed { nodes } => nodes.len(),
+                    _ => 0,
+                })
+                .sum();
             if p.mesh_node_count != self.scene.mesh.nodes.len()
                 || p.mesh_element_count != self.scene.mesh.elements.len()
+                || p.fixed_node_count != fixed_node_count
                 || p.point_load_count != self.scene.point_loads.len()
             {
                 return Err(invalid(
@@ -4117,6 +4130,12 @@ mod tests {
                 "provenance-mesh-count",
                 &(|v: &mut serde_json::Value| {
                     v["provenance"]["mesh_node_count"] = serde_json::json!(999);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-fixed-node-count",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["fixed_node_count"] = serde_json::json!(999);
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
             (
