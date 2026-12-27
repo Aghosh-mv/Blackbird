@@ -572,7 +572,11 @@ impl AnalysisProvenance {
     /// body hash differs — including recorded-vs-current `Some`/`None`
     /// mismatch, where sameness of geometry cannot be confirmed.
     pub fn is_stale_for(&self, document_hash: &str, body_hash: Option<&str>) -> bool {
-        self.document_hash != document_hash || self.body_hash.as_deref() != body_hash
+        // An empty recorded hash can never establish sameness (fail closed,
+        // not equal-to-empty-current).
+        self.document_hash.is_empty()
+            || self.document_hash != document_hash
+            || self.body_hash.as_deref() != body_hash
     }
 
     /// Inverse of [`Self::is_stale_for`].
@@ -648,7 +652,110 @@ impl WorkflowResults {
                 ),
             });
         }
+        parsed.validate_consistency(path)?;
         Ok(parsed)
+    }
+
+    /// Load-time consistency: the writer gates equilibrium before
+    /// persistence and clones it into provenance, and provenance identity
+    /// fields are exact receipt/scene quantities. A file that breaks those
+    /// invariants was hand-edited or grafted from another run and must not
+    /// present a false `passed` equilibrium or false provenance. Pre-E2
+    /// files (both fields `None`) are unaffected. Exact equality is the
+    /// right test: serde_json round-trips `f64` exactly, and an epsilon
+    /// would re-open the lying-derived-fields hole. If equilibrium
+    /// arithmetic ever changes, bump `WORKFLOW_RESULTS_SCHEMA`.
+    fn validate_consistency(&self, path: &Path) -> Result<(), WorkflowError> {
+        let invalid = |reason: String| WorkflowError::InvalidResults {
+            path: path.display().to_string(),
+            reason,
+        };
+        if let Some(eq) = &self.equilibrium {
+            let recomputed = EquilibriumReport::new(
+                eq.applied_force_n,
+                eq.reaction_force_n,
+                eq.applied_moment_nm,
+                eq.reaction_moment_nm,
+            );
+            if recomputed != *eq {
+                return Err(invalid(
+                    "equilibrium derived fields do not match its resultant \
+                     vectors; the results file is inconsistent or hand-edited"
+                        .to_string(),
+                ));
+            }
+            if !eq.passed {
+                return Err(invalid(
+                    "stored equilibrium did not pass; a failing run is not \
+                     persisted by this workflow"
+                        .to_string(),
+                ));
+            }
+            let r = &self.run.results;
+            if eq.applied_force_n != r.applied_load_sum_n
+                || eq.reaction_force_n != r.reaction_sum_n
+                || eq.applied_moment_nm != r.applied_load_moment_sum_nm
+                || eq.reaction_moment_nm != r.reaction_moment_sum_nm
+            {
+                return Err(invalid(
+                    "equilibrium resultants do not match the run result sums; \
+                     the equilibrium report does not belong to this run"
+                        .to_string(),
+                ));
+            }
+        }
+        if let Some(p) = &self.provenance {
+            if self.equilibrium.as_ref() != Some(&p.equilibrium) {
+                return Err(invalid(
+                    "provenance equilibrium does not match the top-level \
+                     equilibrium report"
+                        .to_string(),
+                ));
+            }
+            let receipt = &self.run.receipt;
+            for (field, recorded, actual) in [
+                ("run_id", p.run_id.as_str(), receipt.run_id.as_str()),
+                (
+                    "results_hash",
+                    p.results_hash.as_str(),
+                    receipt.results_hash.as_str(),
+                ),
+                (
+                    "solver_scene_hash",
+                    p.solver_scene_hash.as_str(),
+                    receipt.scene_hash.as_str(),
+                ),
+                ("solver", p.solver.as_str(), receipt.solver.as_str()),
+                (
+                    "solver_version",
+                    p.solver_version.as_str(),
+                    receipt.solver_version.as_str(),
+                ),
+            ] {
+                if recorded != actual {
+                    return Err(invalid(format!(
+                        "provenance {field} '{recorded}' does not match the \
+                         run receipt '{actual}'"
+                    )));
+                }
+            }
+            if p.mesh_node_count != self.scene.mesh.nodes.len()
+                || p.mesh_element_count != self.scene.mesh.elements.len()
+                || p.point_load_count != self.scene.point_loads.len()
+            {
+                return Err(invalid(
+                    "provenance mesh/load counts do not match the stored scene".to_string(),
+                ));
+            }
+            if p.document_hash.is_empty() {
+                return Err(invalid(
+                    "provenance document_hash is empty; freshness cannot be \
+                     established"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Writes the results file with a trailing newline.
@@ -3492,5 +3599,69 @@ mod tests {
         assert_eq!(old.equilibrium, None);
         assert_eq!(old.provenance, None);
         assert_eq!(old.run.receipt.run_id, saved.run.receipt.run_id);
+
+        // A hand-edited results.json must not present a false passed
+        // equilibrium or grafted provenance: load re-derives and
+        // cross-checks what the writer guarantees.
+        let base: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let tampered = |name: &str, mutate: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = base.clone();
+            mutate(&mut value);
+            let path = out_dir.join(format!("tampered-{name}.json"));
+            std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+            WorkflowResults::load(&path)
+        };
+        for (name, mutate) in [
+            (
+                "passed-flag",
+                &(|v: &mut serde_json::Value| {
+                    v["equilibrium"]["passed"] = serde_json::json!(false);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "derived-field",
+                &(|v: &mut serde_json::Value| {
+                    v["equilibrium"]["normalised_force_residual"] = serde_json::json!(0.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "applied-force",
+                &(|v: &mut serde_json::Value| {
+                    v["equilibrium"]["applied_force_n"][1] = serde_json::json!(-999.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-equilibrium",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["equilibrium"]["passed"] = serde_json::json!(false);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-run-id",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["run_id"] = serde_json::json!("other-run");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-mesh-count",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["mesh_node_count"] = serde_json::json!(999);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+        ] {
+            let err =
+                tampered(name, mutate).expect_err(&format!("tampered {name} must be refused"));
+            assert!(
+                matches!(err, WorkflowError::InvalidResults { .. }),
+                "{name}: {err:?}"
+            );
+        }
+        // Provenance without its top-level equilibrium duplicate is
+        // divergent by construction and refused.
+        let err = tampered("missing-duplicate", &|v: &mut serde_json::Value| {
+            v.as_object_mut().unwrap().remove("equilibrium");
+        })
+        .expect_err("provenance without equilibrium duplicate must be refused");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }));
     }
 }

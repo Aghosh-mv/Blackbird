@@ -521,130 +521,251 @@ pub fn preflight_struct_scene(
                 && !constrained.contains(&(node, dof))
         };
 
-        // Point loads aggregated per DOF, so exact cancellation is seen.
+        // Point, beam, face and aero loads are aggregated per DOF using
+        // the exact equivalent nodal loads assembly applies, so direction
+        // blindness and cross-kind cancellation are both seen. Body forces
+        // stay boolean (nodal masses would duplicate assemble.rs volume
+        // logic); unknown/malformed targets keep the conservative escape.
         let mut aggregated: HashMap<(usize, usize), f64> = HashMap::new();
-        let mut point_raw = 0.0_f64;
-        let mut point_can_act = false;
+        let mut raw = 0.0_f64;
+        let mut unknown_can_act = false;
+        let mut body_raw = false;
+        let mut body_can_act = false;
+        let add = |aggregated: &mut HashMap<(usize, usize), f64>,
+                   raw: &mut f64,
+                   node: usize,
+                   dof: usize,
+                   value: f64| {
+            *raw += value.abs();
+            *aggregated.entry((node, dof)).or_insert(0.0) += value;
+        };
         for load in &scene.point_loads {
             if load.node >= scene.mesh.nodes.len() {
-                // Already blocked above; do not pile on a second refusal.
                 if load
                     .force
                     .iter()
                     .chain(load.moment.iter())
                     .any(|v| *v != 0.0)
                 {
-                    point_can_act = true;
+                    unknown_can_act = true;
                 }
                 continue;
             }
             for d in 0..3 {
-                point_raw += load.force[d].abs();
-                *aggregated.entry((load.node, d)).or_insert(0.0) += load.force[d];
+                add(&mut aggregated, &mut raw, load.node, d, load.force[d]);
                 if dof_per_node == 6 {
-                    point_raw += load.moment[d].abs();
-                    *aggregated.entry((load.node, 3 + d)).or_insert(0.0) += load.moment[d];
+                    add(&mut aggregated, &mut raw, load.node, 3 + d, load.moment[d]);
                 }
             }
         }
-        let point_aggregated_total: f64 = aggregated.values().map(|v| v.abs()).sum();
-        let point_aggregated_free: f64 = aggregated
+        // Body forces are assembled per element (mass split over element
+        // nodes), so an orphan node receives no gravity/centrifugal load.
+        let connected: HashSet<usize> = scene
+            .mesh
+            .elements
             .iter()
-            .filter(|((node, dof), _)| is_free(*node, *dof))
-            .map(|(_, v)| v.abs())
-            .sum();
-        if point_raw > 0.0 && point_aggregated_free > CANCELLATION_REL_TOL * point_raw {
-            point_can_act = true;
-        }
-
-        let mut other_raw = false;
-        let mut other_can_act = false;
+            .flat_map(|e| e.nodes.iter().copied())
+            .filter(|&n| n < scene.mesh.nodes.len())
+            .collect();
+        let elem_coords = |elem: &crate::mesh::ElementRecord,
+                           count: usize|
+         -> Option<Vec<[f64; 3]>> {
+            if elem.nodes.len() != count || elem.nodes.iter().any(|&n| n >= scene.mesh.nodes.len())
+            {
+                return None;
+            }
+            let coords: Vec<[f64; 3]> = elem.nodes.iter().map(|&n| scene.mesh.nodes[n]).collect();
+            coords
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite())
+                .then_some(coords)
+        };
         for bl in &scene.beam_loads {
             if bl.force_per_m.iter().all(|v| *v == 0.0) {
                 continue;
             }
-            other_raw = true;
             match element_by_id(&scene.mesh, bl.element_id) {
                 Ok(elem) if elem.kind == ElementKind::Beam2 => {
-                    if elem.nodes.iter().any(|&node| {
-                        (0..3).any(|d| bl.force_per_m[d] != 0.0 && is_free(node, d))
-                            || (dof_per_node == 6 && (3..6).any(|d| is_free(node, d)))
-                    }) {
-                        other_can_act = true;
+                    match elem_coords(elem, 2) {
+                        Some(p) => {
+                            // Consistent nodal load: q*L/2 per end, end
+                            // moments +/-(L/12)(d x q), d = p1 - p0. Axial
+                            // q therefore produces no moments.
+                            let d = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+                            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                            let q = bl.force_per_m;
+                            let cross = [
+                                d[1] * q[2] - d[2] * q[1],
+                                d[2] * q[0] - d[0] * q[2],
+                                d[0] * q[1] - d[1] * q[0],
+                            ];
+                            for (i, &node) in elem.nodes.iter().enumerate() {
+                                for a in 0..3 {
+                                    add(&mut aggregated, &mut raw, node, a, q[a] * len / 2.0);
+                                    if dof_per_node == 6 {
+                                        let sign = if i == 0 { 1.0 } else { -1.0 };
+                                        add(
+                                            &mut aggregated,
+                                            &mut raw,
+                                            node,
+                                            3 + a,
+                                            sign * len / 12.0 * cross[a],
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        None => unknown_can_act = true,
                     }
                 }
-                // Unknown/wrong element already blocked above.
-                _ => other_can_act = true,
+                _ => unknown_can_act = true,
             }
         }
+        // Pressure nodal load: p * 0.5 * cross(v01, v02) / 3 per vertex
+        // (assemble::apply_tri3_pressure), along the face normal only.
+        let add_tri3_pressure = |aggregated: &mut HashMap<(usize, usize), f64>,
+                                 raw: &mut f64,
+                                 elem: &crate::mesh::ElementRecord,
+                                 pressure_pa: f64|
+         -> bool {
+            let Some(p) = elem_coords(elem, 3) else {
+                return false;
+            };
+            let v01 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+            let v02 = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+            let n = [
+                v01[1] * v02[2] - v01[2] * v02[1],
+                v01[2] * v02[0] - v01[0] * v02[2],
+                v01[0] * v02[1] - v01[1] * v02[0],
+            ];
+            for &node in &elem.nodes {
+                for (a, na) in n.iter().enumerate() {
+                    add(aggregated, raw, node, a, pressure_pa * 0.5 * na / 3.0);
+                }
+            }
+            true
+        };
         for fp in &scene.face_pressures {
             if fp.pressure_pa == 0.0 {
                 continue;
             }
-            other_raw = true;
             match element_by_id(&scene.mesh, fp.element_id) {
                 Ok(elem) if elem.kind == ElementKind::Tri3 => {
-                    if elem
-                        .nodes
-                        .iter()
-                        .any(|&node| (0..3).any(|d| is_free(node, d)))
-                    {
-                        other_can_act = true;
+                    if !add_tri3_pressure(&mut aggregated, &mut raw, elem, fp.pressure_pa) {
+                        unknown_can_act = true;
                     }
                 }
-                _ => other_can_act = true,
+                _ => unknown_can_act = true,
             }
         }
         if let Some(aero) = &scene.aero_field {
             if aero.points.iter().any(|pt| pt.pressure_pa != 0.0) {
-                other_raw = true;
                 let shells: Vec<&crate::mesh::ElementRecord> = scene
                     .mesh
                     .elements
                     .iter()
                     .filter(|e| e.kind == ElementKind::Tri3)
                     .collect();
-                if shells.is_empty()
-                    || shells.iter().any(|elem| {
-                        elem.nodes
-                            .iter()
-                            .any(|&node| (0..3).any(|d| is_free(node, d)))
-                    })
-                {
-                    other_can_act = true;
+                if shells.is_empty() {
+                    unknown_can_act = true;
+                }
+                // Assembly maps each shell to its nearest aero point;
+                // mirror that so a zero-pressure shell contributes zero.
+                for elem in shells {
+                    let Some(p) = elem_coords(elem, 3) else {
+                        unknown_can_act = true;
+                        continue;
+                    };
+                    let mut c = [0.0; 3];
+                    for point in &p {
+                        for (a, ca) in c.iter_mut().enumerate() {
+                            *ca += point[a] / 3.0;
+                        }
+                    }
+                    let nearest = aero.points.iter().min_by(|a, b| {
+                        let dist = |pt: &crate::assemble::AeroPressurePoint| {
+                            (0..3)
+                                .map(|a| (pt.position_m[a] - c[a]).powi(2))
+                                .sum::<f64>()
+                        };
+                        dist(a).total_cmp(&dist(b))
+                    });
+                    if let Some(pt) = nearest {
+                        if pt.pressure_pa != 0.0
+                            && !add_tri3_pressure(&mut aggregated, &mut raw, elem, pt.pressure_pa)
+                        {
+                            unknown_can_act = true;
+                        }
+                    }
                 }
             }
         }
         if let Some(g) = scene.gravity_mps2 {
             if g.iter().any(|v| *v != 0.0) {
-                other_raw = true;
-                if (0..scene.mesh.nodes.len())
-                    .any(|node| (0..3).any(|d| g[d] != 0.0 && is_free(node, d)))
+                body_raw = true;
+                if connected
+                    .iter()
+                    .any(|&node| (0..3).any(|d| g[d] != 0.0 && is_free(node, d)))
                 {
-                    other_can_act = true;
+                    body_can_act = true;
                 }
             }
         }
         if let Some(cent) = &scene.centrifugal {
             if cent.omega_rad_s.iter().any(|v| *v != 0.0) {
-                other_raw = true;
-                if (0..scene.mesh.nodes.len()).any(|node| (0..3).any(|d| is_free(node, d))) {
-                    other_can_act = true;
+                body_raw = true;
+                // a_cent = |w|^2 r - (w.r) w (assemble.rs); nodes on the
+                // rotation axis get exactly zero.
+                let w = cent.omega_rad_s;
+                let w2 = w.iter().map(|v| v * v).sum::<f64>();
+                let accel = |node: usize| -> [f64; 3] {
+                    let r = [
+                        scene.mesh.nodes[node][0] - cent.origin_m[0],
+                        scene.mesh.nodes[node][1] - cent.origin_m[1],
+                        scene.mesh.nodes[node][2] - cent.origin_m[2],
+                    ];
+                    let wr = w[0] * r[0] + w[1] * r[1] + w[2] * r[2];
+                    [
+                        w2 * r[0] - wr * w[0],
+                        w2 * r[1] - wr * w[1],
+                        w2 * r[2] - wr * w[2],
+                    ]
+                };
+                let scale = connected
+                    .iter()
+                    .flat_map(|&node| accel(node))
+                    .map(|v| v.abs())
+                    .fold(0.0_f64, f64::max);
+                if scale > 0.0
+                    && connected.iter().any(|&node| {
+                        let a = accel(node);
+                        (0..3)
+                            .any(|d| a[d].abs() > CANCELLATION_REL_TOL * scale && is_free(node, d))
+                    })
+                {
+                    body_can_act = true;
                 }
             }
         }
 
-        if !point_can_act && !other_can_act {
-            if !other_raw
-                && point_raw > 0.0
-                && point_aggregated_total <= CANCELLATION_REL_TOL * point_raw
-            {
+        let aggregated_total: f64 = aggregated.values().map(|v| v.abs()).sum();
+        let aggregated_free: f64 = aggregated
+            .iter()
+            .filter(|((node, dof), _)| is_free(*node, *dof))
+            .map(|(_, v)| v.abs())
+            .sum();
+        let can_act = unknown_can_act
+            || body_can_act
+            || (raw > 0.0 && aggregated_free > CANCELLATION_REL_TOL * raw);
+        if !can_act {
+            if !body_raw && raw > 0.0 && aggregated_total <= CANCELLATION_REL_TOL * raw {
                 blockers.push(PreflightIssue {
                     code: "loads_cancel_at_every_node".to_string(),
                     message: format!(
-                        "point loads cancel at every DOF: aggregated load \
-                         {point_aggregated_total:.6e} is within {CANCELLATION_REL_TOL:.0e} of \
-                         the summed load magnitudes {point_raw:.6e}, so the solve would be a \
+                        "loads cancel at every DOF: aggregated load \
+                         {aggregated_total:.6e} is within {CANCELLATION_REL_TOL:.0e} of \
+                         the summed load magnitudes {raw:.6e}, so the solve would be a \
                          trivial zero field; remove the cancelling load or move it to \
                          another node"
                     ),
@@ -653,9 +774,9 @@ pub fn preflight_struct_scene(
                 blockers.push(PreflightIssue {
                     code: "load_on_constrained_dofs".to_string(),
                     message: format!(
-                        "no load can act on a free DOF: aggregated free-DOF point load \
-                         {point_aggregated_free:.6e} of {point_raw:.6e} summed magnitudes, and \
-                         no distributed load reaches a free DOF, so the loading is absorbed \
+                        "no load can act on a free DOF: aggregated free-DOF load \
+                         {aggregated_free:.6e} of {raw:.6e} summed magnitudes, and \
+                         no body force reaches a free DOF, so the loading is absorbed \
                          by the supports and the displacement/stress field would be zero; \
                          move the load off the constrained nodes/DOFs or release a support \
                          (partial overlap is fine: part of the load on free DOFs can act)"
@@ -1307,6 +1428,156 @@ mod tests {
         assert!(
             codes(&report).contains(&"no_loads_or_prescribed_displacements"),
             "{:?}",
+            codes(&report)
+        );
+    }
+
+    fn tri3_scene() -> StructScene {
+        // Tri3 in the xy plane: pressure acts along z only.
+        let nodes = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let elements = vec![ElementRecord {
+            id: 0,
+            kind: ElementKind::Tri3,
+            nodes: vec![0, 1, 2],
+            physical_tag: None,
+        }];
+        let sections = SectionConfig {
+            bar_area_m2: None,
+            beam_section: None,
+            shell_thickness_m: Some(0.01),
+        };
+        let mut scene = scene_with(nodes, elements, Vec::new(), Vec::new(), sections);
+        scene.point_loads.clear();
+        scene
+    }
+
+    #[test]
+    fn distributed_loads_are_judged_by_direction_not_presence() {
+        // Face pressure normal (z) constrained at every node, x/y free:
+        // presence of free DOFs used to pass this zero-field load.
+        let mut scene = tri3_scene();
+        scene.face_pressures = vec![crate::assemble::FacePressureLoad {
+            element_id: 0,
+            pressure_pa: 100.0,
+        }];
+        scene.dirichlet_bcs = (0..3)
+            .map(|node| DirichletBc {
+                node,
+                dof: 2,
+                value: 0.0,
+            })
+            .collect();
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"load_on_constrained_dofs"),
+            "face pressure along constrained normal passed: {:?}",
+            codes(&report)
+        );
+        scene.dirichlet_bcs.pop();
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            !codes(&report).contains(&"load_on_constrained_dofs"),
+            "face pressure with a free normal DOF blocked: {:?}",
+            codes(&report)
+        );
+
+        // Aero pressure maps onto the same Tri3 normal.
+        let mut scene = tri3_scene();
+        scene.aero_field = Some(crate::assemble::AeroPressureField {
+            points: vec![crate::assemble::AeroPressurePoint {
+                position_m: [0.3, 0.3, 0.0],
+                pressure_pa: 50.0,
+            }],
+        });
+        scene.dirichlet_bcs = (0..3)
+            .map(|node| DirichletBc {
+                node,
+                dof: 2,
+                value: 0.0,
+            })
+            .collect();
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"load_on_constrained_dofs"),
+            "aero pressure along constrained normal passed: {:?}",
+            codes(&report)
+        );
+
+        // Gravity reaches only element-connected nodes: a free orphan
+        // node receives no body force.
+        let mut scene = fixed_cantilever();
+        scene.point_loads.clear();
+        scene.gravity_mps2 = Some([0.0, -9.81, 0.0]);
+        scene.mesh.nodes.push([3.0, 0.0, 0.0]);
+        scene.constraint_presets = vec![ConstraintPreset::Fixed {
+            nodes: vec![0, 1, 2],
+        }];
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"load_on_constrained_dofs"),
+            "gravity with only an orphan free node passed: {:?}",
+            codes(&report)
+        );
+
+        // Centrifugal load on nodes lying on the rotation axis is zero.
+        let mut scene = fixed_cantilever();
+        scene.point_loads.clear();
+        scene.centrifugal = Some(crate::assemble::CentrifugalLoad {
+            omega_rad_s: [10.0, 0.0, 0.0],
+            origin_m: [0.0; 3],
+        });
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"load_on_constrained_dofs"),
+            "centrifugal load on the axis passed: {:?}",
+            codes(&report)
+        );
+        scene.centrifugal.as_mut().unwrap().omega_rad_s = [0.0, 0.0, 10.0];
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            !codes(&report).contains(&"load_on_constrained_dofs"),
+            "off-axis centrifugal load blocked: {:?}",
+            codes(&report)
+        );
+
+        // Cross-kind cancellation: 300 Pa on the unit Tri3 is 50 N/node
+        // in +z; opposing point loads cancel it exactly.
+        let mut scene = tri3_scene();
+        scene.face_pressures = vec![crate::assemble::FacePressureLoad {
+            element_id: 0,
+            pressure_pa: 300.0,
+        }];
+        scene.point_loads = (0..3)
+            .map(|node| crate::assemble::PointLoad {
+                node,
+                force: [0.0, 0.0, -50.0],
+                moment: [0.0; 3],
+            })
+            .collect();
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"loads_cancel_at_every_node"),
+            "face pressure cancelled by point loads passed: {:?}",
+            codes(&report)
+        );
+
+        // Axial beam load with ux constrained at the free end produces
+        // no moments; free rotations must not pass it.
+        let mut scene = fixed_cantilever();
+        scene.point_loads.clear();
+        scene.beam_loads = vec![crate::assemble::DistributedBeamLoad {
+            element_id: 0,
+            force_per_m: [100.0, 0.0, 0.0],
+        }];
+        scene.dirichlet_bcs.push(DirichletBc {
+            node: 1,
+            dof: 0,
+            value: 0.0,
+        });
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"load_on_constrained_dofs"),
+            "axial beam load on constrained ux passed: {:?}",
             codes(&report)
         );
     }
