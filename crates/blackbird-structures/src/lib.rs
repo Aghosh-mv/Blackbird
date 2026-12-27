@@ -84,9 +84,10 @@ pub use recover::{
 pub use step_mesh::{
     generate_volume_mesh_from_step, generate_volume_mesh_from_step_with_controls,
     integrate_surface_load, map_cad_faces_to_surface_groups,
-    map_cad_faces_to_surface_groups_with_policy, surface_area, surface_tributary_areas,
-    FaceAssociationTolerance, FaceMeshBinding, LocalGroupRefinement, MeshControls, StepVolumeMesh,
-    SurfaceLoad, DEFAULT_FACE_AMBIGUITY_SCORE_GAP, DEFAULT_FACE_AREA_REL_TOL,
+    map_cad_faces_to_surface_groups_with_policy, map_cad_faces_to_surface_mapping, surface_area,
+    surface_tributary_areas, FaceAssociationTolerance, FaceMeshBinding, FaceMeshMapping,
+    LocalGroupRefinement, MeshControls, StepVolumeMesh, SurfaceLoad,
+    DEFAULT_FACE_AMBIGUITY_SCORE_GAP, DEFAULT_FACE_AREA_REL_TOL,
 };
 pub use verify::{run_structures_verification, StructGateResult, StructVerificationReport};
 pub use volmesh::{generate_volume_mesh, generate_volume_mesh_from_file};

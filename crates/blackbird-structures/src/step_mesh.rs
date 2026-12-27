@@ -1025,6 +1025,177 @@ pub struct FaceMeshBinding {
     pub tolerance: Option<FaceAssociationTolerance>,
 }
 
+/// Auditable CAD-face -> mesh-surface mapping: policy plus deterministic
+/// (BTreeMap-ordered) bindings. Missing/stale/legacy bindings fail closed in
+/// [`FaceMeshMapping::validate_against`]; loads integrate only through a
+/// bound group via [`FaceMeshMapping::integrate_bound_load`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FaceMeshMapping {
+    pub policy: FaceAssociationTolerance,
+    pub bindings: BTreeMap<usize, FaceMeshBinding>,
+}
+
+impl FaceMeshMapping {
+    pub fn binding_for(&self, kernel_face_id: usize) -> Result<&FaceMeshBinding, MeshError> {
+        self.bindings.get(&kernel_face_id).ok_or_else(|| {
+            MeshError::InvalidMesh(format!(
+                "CAD face {kernel_face_id} has no mesh surface binding in this mapping (bound faces: {:?})",
+                self.bindings.keys().collect::<Vec<_>>()
+            ))
+        })
+    }
+
+    /// Revalidates every binding against current faces/volume. Legacy
+    /// bindings without tolerance provenance, missing/stale faces, renamed
+    /// or resized groups, and tampered error/confidence values are refused
+    /// by name. Extra unbound surface groups are allowed.
+    pub fn validate_against(
+        &self,
+        faces: &[KernelFace],
+        volume: &StepVolumeMesh,
+    ) -> Result<(), MeshError> {
+        self.policy.validate()?;
+        if faces.is_empty() {
+            return Err(MeshError::InvalidMesh(
+                "cannot validate a face mapping against an empty CAD face list".into(),
+            ));
+        }
+        let mut seen_faces = std::collections::BTreeSet::new();
+        for face in faces {
+            if !seen_faces.insert(face.kernel_id) {
+                return Err(MeshError::InvalidMesh(format!(
+                    "duplicate CAD face id {} in face list",
+                    face.kernel_id
+                )));
+            }
+            self.binding_for(face.kernel_id)?;
+        }
+        let mut claimed: BTreeMap<&str, usize> = BTreeMap::new();
+        for (key, binding) in &self.bindings {
+            if *key != binding.kernel_face_id {
+                return Err(MeshError::InvalidMesh(format!(
+                    "stale binding: map key {key} != kernel_face_id {}",
+                    binding.kernel_face_id
+                )));
+            }
+            let face = faces.iter().find(|f| f.kernel_id == *key).ok_or_else(|| {
+                MeshError::InvalidMesh(format!(
+                    "stale binding for CAD face {key}: face absent from current topology"
+                ))
+            })?;
+            if binding.tolerance != Some(self.policy) {
+                return Err(MeshError::InvalidMesh(format!(
+                    "binding for CAD face {key} has missing/mismatched tolerance provenance (legacy or stale); re-map before use"
+                )));
+            }
+            if let Some(other) = claimed.insert(binding.surface_group.as_str(), *key) {
+                return Err(MeshError::InvalidMesh(format!(
+                    "surface group '{}' already bound to CAD face {other}; cannot also bind CAD face {key}",
+                    binding.surface_group
+                )));
+            }
+            let group = volume
+                .surface_groups
+                .get(&binding.surface_group)
+                .ok_or_else(|| {
+                    MeshError::InvalidMesh(format!(
+                        "binding for CAD face {key} names missing surface group '{}'",
+                        binding.surface_group
+                    ))
+                })?;
+            let nodes = volume
+                .mesh
+                .node_sets
+                .get(&binding.surface_group)
+                .ok_or_else(|| {
+                    MeshError::InvalidMesh(format!(
+                        "surface group '{}' has no node set in the volume mesh",
+                        binding.surface_group
+                    ))
+                })?;
+            if nodes.is_empty() || binding.node_count != nodes.len() {
+                return Err(MeshError::InvalidMesh(format!(
+                    "stale binding for CAD face {key}: recorded node_count {} != actual {} for group '{}'",
+                    binding.node_count, nodes.len(), binding.surface_group
+                )));
+            }
+            if !group.area_m2.is_finite()
+                || group.area_m2 <= 0.0
+                || group.center_of_mass_m.iter().any(|v| !v.is_finite())
+                || !face.area_m2.is_finite()
+                || face.area_m2 <= 0.0
+                || face.centroid_m.iter().any(|v| !v.is_finite())
+            {
+                return Err(MeshError::InvalidMesh(format!(
+                    "corrupt geometry for CAD face {key} / surface group '{}'",
+                    binding.surface_group
+                )));
+            }
+            let area_rel = (face.area_m2 - group.area_m2).abs() / face.area_m2.max(group.area_m2);
+            let dist = centroid_distance(face.centroid_m, group.center_of_mass_m);
+            if area_rel > self.policy.area_rel_tol || dist > self.policy.centroid_tol_m {
+                return Err(MeshError::InvalidMesh(format!(
+                    "stale binding for CAD face {key}: recomputed area_rel {area_rel:.6} / centroid {dist:.6} m outside policy",
+                )));
+            }
+            if (binding.area_rel_error - area_rel).abs() > 1e-12
+                || (binding.centroid_error_m - dist).abs() > 1e-12
+            {
+                return Err(MeshError::InvalidMesh(format!(
+                    "tampered/stale binding for CAD face {key}: recorded errors do not match recomputed values"
+                )));
+            }
+            let normalized = 0.5 * (area_rel / self.policy.area_rel_tol)
+                + 0.5 * (dist / self.policy.centroid_tol_m);
+            let confidence = (1.0 - normalized).clamp(0.0, 1.0);
+            if !(0.0..=1.0).contains(&binding.confidence)
+                || (binding.confidence - confidence).abs() > 1e-12
+                || binding.candidates_considered == 0
+                || (binding.candidates_considered == 1) != binding.score_margin.is_none()
+                || binding
+                    .score_margin
+                    .is_some_and(|m| !m.is_finite() || m < self.policy.ambiguity_score_gap)
+            {
+                return Err(MeshError::InvalidMesh(format!(
+                    "tampered/stale binding provenance for CAD face {key}: confidence/candidates/margin inconsistent"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Integrates a load only over the bound group's Tri3/Quad4 connectivity,
+    /// in canonical element order so shuffled connectivity gives identical
+    /// nodal loads. Missing binding/connectivity fails closed by name.
+    pub fn integrate_bound_load(
+        &self,
+        kernel_face_id: usize,
+        volume: &StepVolumeMesh,
+        load: SurfaceLoad,
+    ) -> Result<Vec<(usize, [f64; 3])>, MeshError> {
+        let binding = self.binding_for(kernel_face_id)?;
+        let mut tris = volume
+            .surface_triangles
+            .get(&binding.surface_group)
+            .cloned()
+            .unwrap_or_default();
+        let mut quads = volume
+            .surface_quads
+            .get(&binding.surface_group)
+            .cloned()
+            .unwrap_or_default();
+        if tris.is_empty() && quads.is_empty() {
+            return Err(MeshError::InvalidMesh(format!(
+                "bound surface group '{}' for CAD face {kernel_face_id} has no Tri3/Quad4 connectivity to integrate over",
+                binding.surface_group
+            )));
+        }
+        tris.sort_unstable();
+        quads.sort_unstable();
+        integrate_surface_load(&volume.mesh.nodes, &tris, &quads, load)
+    }
+}
+
 fn centroid_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
@@ -1054,7 +1225,44 @@ pub fn map_cad_faces_to_surface_groups_with_policy(
     volume: &StepVolumeMesh,
     policy: &FaceAssociationTolerance,
 ) -> Result<BTreeMap<usize, FaceMeshBinding>, MeshError> {
+    Ok(map_cad_faces_to_surface_mapping(faces, volume, policy)?.bindings)
+}
+
+/// Maps CAD faces to an auditable [`FaceMeshMapping`]. Empty/duplicate face
+/// lists, duplicate surface-group claims and corrupt surface groups are
+/// refused by name; nothing is silently overwritten or filtered out.
+pub fn map_cad_faces_to_surface_mapping(
+    faces: &[KernelFace],
+    volume: &StepVolumeMesh,
+    policy: &FaceAssociationTolerance,
+) -> Result<FaceMeshMapping, MeshError> {
     policy.validate()?;
+    if faces.is_empty() {
+        return Err(MeshError::InvalidMesh(
+            "cannot map an empty CAD face list to surface groups".into(),
+        ));
+    }
+    for (name, group) in &volume.surface_groups {
+        if !group.area_m2.is_finite()
+            || group.area_m2 <= 0.0
+            || group.center_of_mass_m.iter().any(|v| !v.is_finite())
+        {
+            return Err(MeshError::InvalidMesh(format!(
+                "corrupt Gmsh surface group '{name}': non-finite or non-positive area/centroid (area {}, centroid {:?})",
+                group.area_m2, group.center_of_mass_m
+            )));
+        }
+    }
+    let mut seen_faces = std::collections::BTreeSet::new();
+    for face in faces {
+        if !seen_faces.insert(face.kernel_id) {
+            return Err(MeshError::InvalidMesh(format!(
+                "duplicate CAD face id {} in face list; refusing to overwrite its binding",
+                face.kernel_id
+            )));
+        }
+    }
+    let mut claimed_groups: BTreeMap<String, usize> = BTreeMap::new();
     let mut bindings = BTreeMap::new();
     for face in faces {
         if !face.area_m2.is_finite()
@@ -1124,6 +1332,13 @@ pub fn map_cad_faces_to_surface_groups_with_policy(
                 let normalized =
                     0.5 * (area_rel / policy.area_rel_tol) + 0.5 * (dist / policy.centroid_tol_m);
                 let confidence = (1.0 - normalized).clamp(0.0, 1.0);
+                if let Some(other) = claimed_groups.get(*name) {
+                    return Err(MeshError::InvalidMesh(format!(
+                        "Gmsh surface group '{name}' already bound to CAD face {other}; cannot also bind CAD face {}",
+                        face.kernel_id
+                    )));
+                }
+                claimed_groups.insert((*name).clone(), face.kernel_id);
                 bindings.insert(
                     face.kernel_id,
                     FaceMeshBinding {
@@ -1141,7 +1356,10 @@ pub fn map_cad_faces_to_surface_groups_with_policy(
             }
         }
     }
-    Ok(bindings)
+    Ok(FaceMeshMapping {
+        policy: *policy,
+        bindings,
+    })
 }
 
 #[cfg(test)]
@@ -1830,10 +2048,13 @@ mod tests {
         let policy = FaceAssociationTolerance::for_length_tolerance(0.01);
         let exact_volume = test_volume_with_groups(&[("g", 1.0, [0.0; 3], 4)]);
         let near_volume = test_volume_with_groups(&[("g", 1.04, [0.0, 0.0, 0.009], 4)]);
-        let exact =
-            map_cad_faces_to_surface_groups_with_policy(std::slice::from_ref(&face), &exact_volume, &policy)
-                .unwrap()[&1]
-                .clone();
+        let exact = map_cad_faces_to_surface_groups_with_policy(
+            std::slice::from_ref(&face),
+            &exact_volume,
+            &policy,
+        )
+        .unwrap()[&1]
+            .clone();
         let near = map_cad_faces_to_surface_groups_with_policy(&[face], &near_volume, &policy)
             .unwrap()[&1]
             .clone();
@@ -1944,5 +2165,109 @@ mod tests {
         let msg = format!("{err}");
         assert!(msg.contains("g_empty"), "{msg}");
         assert!(msg.contains("no nodes"), "{msg}");
+    }
+
+    #[test]
+    fn face_mesh_mapping_refuses_duplicate_face_duplicate_group_empty_and_corrupt() {
+        let policy = FaceAssociationTolerance::for_length_tolerance(0.01);
+        let volume = test_volume_with_groups(&[("g", 1.0, [0.0; 3], 4)]);
+        // duplicate kernel_id
+        let err = map_cad_faces_to_surface_mapping(
+            &[test_face(1, 1.0, [0.0; 3]), test_face(1, 1.0, [0.0; 3])],
+            &volume,
+            &policy,
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("duplicate"), "{err:?}");
+        // duplicate group claim: two faces same signature one group
+        let err = map_cad_faces_to_surface_mapping(
+            &[test_face(1, 1.0, [0.0; 3]), test_face(2, 1.0, [0.0; 3])],
+            &volume,
+            &policy,
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("already bound"), "{err:?}");
+        // empty
+        assert!(map_cad_faces_to_surface_mapping(&[], &volume, &policy).is_err());
+        // corrupt group beside valid
+        let mut v2 =
+            test_volume_with_groups(&[("g", 1.0, [0.0; 3], 4), ("bad", f64::NAN, [0.0; 3], 4)]);
+        let err = map_cad_faces_to_surface_mapping(&[test_face(1, 1.0, [0.0; 3])], &v2, &policy)
+            .unwrap_err();
+        assert!(format!("{err}").contains("bad"), "{err:?}");
+        v2.surface_groups.get_mut("bad").unwrap().area_m2 = 2.0;
+        assert!(
+            map_cad_faces_to_surface_mapping(&[test_face(1, 1.0, [0.0; 3])], &v2, &policy).is_ok()
+        );
+    }
+
+    #[test]
+    fn face_mesh_mapping_deterministic_resultant_moment_and_stale_validation() {
+        let policy = FaceAssociationTolerance::for_length_tolerance(0.01);
+        let mut volume = test_volume_with_groups(&[("face_top", 12.0, [2.0, 1.5, 0.0], 4)]);
+        volume.mesh.nodes = vec![
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 3.0, 0.0],
+            [0.0, 3.0, 0.0],
+        ];
+        volume
+            .surface_triangles
+            .insert("face_top".into(), vec![[0, 2, 3], [0, 1, 2]]);
+        let face = test_face(9, 12.0, [2.0, 1.5, 0.0]);
+        let mapping =
+            map_cad_faces_to_surface_mapping(std::slice::from_ref(&face), &volume, &policy)
+                .unwrap();
+        mapping
+            .validate_against(std::slice::from_ref(&face), &volume)
+            .unwrap();
+        let loads = mapping
+            .integrate_bound_load(9, &volume, SurfaceLoad::TotalForce([12.0, -6.0, 3.0]))
+            .unwrap();
+        let resultant: [f64; 3] = loads.iter().fold([0.0; 3], |mut a, (_, f)| {
+            for d in 0..3 {
+                a[d] += f[d];
+            }
+            a
+        });
+        assert!(
+            (resultant[0] - 12.0).abs() < 1e-12
+                && (resultant[1] + 6.0).abs() < 1e-12
+                && (resultant[2] - 3.0).abs() < 1e-12,
+            "{resultant:?}"
+        );
+        let mz: f64 = loads
+            .iter()
+            .map(|(n, f)| volume.mesh.nodes[*n][0] * f[1] - volume.mesh.nodes[*n][1] * f[0])
+            .sum();
+        assert!((mz - (-30.0)).abs() < 1e-12, "mz {mz}");
+        // shuffled triangles identical loads
+        volume
+            .surface_triangles
+            .insert("face_top".into(), vec![[0, 1, 2], [0, 2, 3]]);
+        let loads2 = mapping
+            .integrate_bound_load(9, &volume, SurfaceLoad::TotalForce([12.0, -6.0, 3.0]))
+            .unwrap();
+        assert_eq!(loads, loads2);
+        // missing binding / stale / legacy
+        assert!(mapping.binding_for(99).is_err());
+        assert!(mapping
+            .integrate_bound_load(99, &volume, SurfaceLoad::TotalForce([1.0, 0.0, 0.0]))
+            .is_err());
+        let mut stale = mapping.clone();
+        stale.bindings.get_mut(&9).unwrap().node_count = 99;
+        assert!(stale
+            .validate_against(std::slice::from_ref(&face), &volume)
+            .is_err());
+        let mut legacy = mapping.clone();
+        legacy.bindings.get_mut(&9).unwrap().tolerance = None;
+        assert!(legacy
+            .validate_against(std::slice::from_ref(&face), &volume)
+            .is_err());
+        // bound group no connectivity
+        volume.surface_triangles.clear();
+        assert!(mapping
+            .integrate_bound_load(9, &volume, SurfaceLoad::TotalForce([1.0, 0.0, 0.0]))
+            .is_err());
     }
 }
