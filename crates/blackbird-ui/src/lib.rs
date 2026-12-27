@@ -17,6 +17,7 @@ pub mod design;
 pub mod edit_history;
 pub mod extensions_manager;
 pub mod gizmo;
+pub mod icon_fonts;
 pub mod inspector_panel;
 pub mod measures;
 pub mod launcher_panel;

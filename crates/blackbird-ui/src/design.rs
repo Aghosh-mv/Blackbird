@@ -467,10 +467,10 @@ pub fn type_scale() -> std::collections::BTreeMap<TextStyle, FontId> {
 pub const INTER_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 pub const INTER_BOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-Bold.ttf");
 pub const PLEX_MONO_BYTES: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf");
-pub const ICONS_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSansSymbols2-subset.ttf");
+pub const ICONS_BYTES: &[u8] = crate::icon_fonts::NOTO_SANS_SYMBOLS2_SUBSET;
 /// The three icon codepoints Noto Sans Symbols 2 lacks (U+21BA, U+2295,
 /// U+2319), subsetted from Noto Sans Math (also OFL 1.1).
-pub const ICONS_MATH_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSansMath-subset.ttf");
+pub const ICONS_MATH_BYTES: &[u8] = crate::icon_fonts::NOTO_SANS_MATH_SUBSET;
 
 /// Font names registered in [`font_definitions`].
 pub const FONT_INTER: &str = "inter";

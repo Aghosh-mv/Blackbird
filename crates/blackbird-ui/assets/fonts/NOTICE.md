@@ -1,7 +1,10 @@
 # Bundled UI fonts — provenance and licences
 
-These files are embedded into `blackbird-ui` at compile time
-(`include_bytes!` in `src/design.rs`). No download at runtime; the GUI
+Inter and IBM Plex Mono are embedded into `blackbird-ui` at compile
+time (`include_bytes!` in `src/design.rs`); the two Noto icon subsets
+are embedded as byte arrays in `src/icon_fonts.rs` (regenerate with
+`scripts/embed_icon_fonts.py`), so their exact bytes are reviewable
+in version control. No download at runtime; the GUI
 works offline. All bundled fonts are SIL Open Font License 1.1
 (`OFL.txt` in this directory, staged into UI alpha bundles as
 `licenses/fonts/OFL.txt` with this file as `licenses/fonts/NOTICE.md`).
@@ -11,8 +14,8 @@ works offline. All bundled fonts are SIL Open Font License 1.1
 | `Inter-Regular.ttf` | Inter Regular (400) | Google Fonts (`fonts.gstatic.com/s/inter/v21`, OFL) | SIL Open Font License 1.1 (`OFL.txt`) |
 | `Inter-Bold.ttf` | Inter Bold (700) | Google Fonts (`fonts.gstatic.com/s/inter/v21`, OFL) | SIL Open Font License 1.1 (`OFL.txt`) |
 | `IBMPlexMono-Regular.ttf` | IBM Plex Mono Regular (400) | Google Fonts (`fonts.gstatic.com/s/ibmplexmono/v23`, OFL) | SIL Open Font License 1.1 (`OFL.txt`) |
-| `NotoSansSymbols2-subset.ttf` | Noto Sans Symbols 2 (subset: 21 icon glyphs + space) | Noto fonts, subsetted with `fontTools` | SIL Open Font License 1.1 (`OFL.txt`); Copyright 2017 Google Inc. |
-| `NotoSansMath-subset.ttf` | Noto Sans Math (subset: U+21BA, U+2295, U+2319 + space) | Noto fonts, subsetted with `fontTools` | SIL Open Font License 1.1 (`OFL.txt`); Copyright 2018 Google LLC |
+| `src/icon_fonts.rs` (`NOTO_SANS_SYMBOLS2_SUBSET`) | Noto Sans Symbols 2 (subset: 21 icon glyphs + space) | Noto fonts, subsetted with `fontTools` | SIL Open Font License 1.1 (`OFL.txt`); Copyright 2017 Google Inc. |
+| `src/icon_fonts.rs` (`NOTO_SANS_MATH_SUBSET`) | Noto Sans Math (subset: U+21BA, U+2295, U+2319 + space) | Noto fonts, subsetted with `fontTools` | SIL Open Font License 1.1 (`OFL.txt`); Copyright 2018 Google LLC |
 
 Inter and Plex Mono were served as woff2 by Google Fonts and
 decompressed to TTF with `fontTools` (brotli). The glyphs are
