@@ -1752,6 +1752,172 @@ impl ProjectedCache {
     }
 }
 
+/// One shaded boundary triangle ready to paint: mean view depth (larger
+/// is nearer the camera), screen points, shaded fill colour, and the
+/// projected triangle click probing picks from.
+#[derive(Debug, Clone, Copy)]
+struct ShadedTriangle {
+    depth: f32,
+    points: [Pos2; 3],
+    fill: Color32,
+    projected: ProjectedTriangle,
+}
+
+/// Inputs the shaded boundary-triangle list is built from. The deformed
+/// positions and their projection come from the caches above, so they
+/// already match `data`, `scale` and `view`.
+struct ShadedTriangleInputs<'a> {
+    data: &'a BracketDisplayData,
+    field: FieldKind,
+    scale: f64,
+    view: ViewKey,
+    deformed: &'a [[f64; 3]],
+    deformed_proj: &'a [(Pos2, f32)],
+}
+
+/// Cache of the shaded, depth-sorted boundary-triangle list (plan 12H
+/// §11.4), recomputed only when the data identity, the effective
+/// deformation scale (by bit pattern), the view, or the selected field
+/// (the fill colour depends on it) changes. `projected` mirrors the
+/// sorted triangles' projected form so click probing reuses it instead
+/// of rebuilding a `Vec` per click. The viewer only calls `ensure`
+/// while the mesh surface is shown, so hiding it builds nothing and
+/// showing it again either hits this list (same key) or recomputes —
+/// never a stale empty list cached while hidden.
+#[derive(Debug, Default)]
+struct ShadedTriangleCache {
+    key: Option<(DataIdentity, u64, ViewKey, FieldKind)>,
+    triangles: Vec<ShadedTriangle>,
+    projected: Vec<ProjectedTriangle>,
+    recomputes: usize,
+}
+
+impl ShadedTriangleCache {
+    fn ensure(&mut self, inputs: ShadedTriangleInputs<'_>) {
+        let key = (
+            DataIdentity::of(inputs.data),
+            inputs.scale.to_bits(),
+            inputs.view,
+            inputs.field,
+        );
+        if self.key.as_ref() == Some(&key) {
+            return;
+        }
+        self.triangles = build_shaded_triangles(&inputs);
+        // Painter's algorithm: far triangles first.
+        self.triangles.sort_by(|a, b| a.depth.total_cmp(&b.depth));
+        self.projected = self.triangles.iter().map(|t| t.projected).collect();
+        self.key = Some(key);
+        self.recomputes += 1;
+    }
+
+    fn triangles_slice(&self) -> &[ShadedTriangle] {
+        &self.triangles
+    }
+
+    fn projected_slice(&self) -> &[ProjectedTriangle] {
+        &self.projected
+    }
+
+    fn clear(&mut self) {
+        self.key = None;
+        self.triangles.clear();
+        self.projected.clear();
+    }
+}
+
+/// Builds the shaded boundary triangles for the selected field, in
+/// surface-triangle order; the cache depth-sorts them. Shading is the
+/// diffuse term of the deformed triangle's view-space normal against a
+/// fixed light, applied to the field's Turbo colour.
+fn build_shaded_triangles(inputs: &ShadedTriangleInputs<'_>) -> Vec<ShadedTriangle> {
+    let data = inputs.data;
+    let active = data.field(inputs.field);
+    // Same centre the projection uses, so normals and points agree.
+    let center = [
+        0.5 * (data.bbox_min[0] + data.bbox_max[0]),
+        0.5 * (data.bbox_min[1] + data.bbox_max[1]),
+        0.5 * (data.bbox_min[2] + data.bbox_max[2]),
+    ];
+    let yaw = f32::from_bits(inputs.view.yaw_bits);
+    let pitch = f32::from_bits(inputs.view.pitch_bits);
+    let cy = yaw.cos();
+    let sy = yaw.sin();
+    let cp = pitch.cos();
+    let sp = pitch.sin();
+    let deformed = inputs.deformed;
+    let deformed_proj = inputs.deformed_proj;
+    let mut tris: Vec<ShadedTriangle> = Vec::with_capacity(data.surface_triangles.len());
+    let light = glam::Vec3::new(0.35, 0.75, 0.55).normalize();
+    for tri in &data.surface_triangles {
+        let n = tri.nodes;
+        let a3 = glam::Vec3::new(
+            (deformed[n[0]][0] - center[0]) as f32,
+            (deformed[n[0]][1] - center[1]) as f32,
+            (deformed[n[0]][2] - center[2]) as f32,
+        );
+        let b3 = glam::Vec3::new(
+            (deformed[n[1]][0] - center[0]) as f32,
+            (deformed[n[1]][1] - center[1]) as f32,
+            (deformed[n[1]][2] - center[2]) as f32,
+        );
+        let c3 = glam::Vec3::new(
+            (deformed[n[2]][0] - center[0]) as f32,
+            (deformed[n[2]][1] - center[1]) as f32,
+            (deformed[n[2]][2] - center[2]) as f32,
+        );
+        let e1 = b3 - a3;
+        let e2 = c3 - a3;
+        let mut nrm = e1.cross(e2);
+        if nrm.length_squared() > 0.0 {
+            nrm = nrm.normalize();
+        }
+        // Camera view normal (same rotation as the projection).
+        let nx1 = nrm.x * cy + nrm.z * sy;
+        let nz1 = -nrm.x * sy + nrm.z * cy;
+        let ny2 = nrm.y * cp - nz1 * sp;
+        let nz2 = nrm.y * sp + nz1 * cp;
+        let view_n = glam::Vec3::new(nx1, ny2, nz2);
+        let diffuse = view_n.dot(light).abs().clamp(0.0, 1.0);
+
+        let value = active.element_values[tri.element_index];
+        // FoS inverts inside colour_t: low FoS (critical) renders hot.
+        let t = inputs.field.colour_t(value, active.min_si, active.max_si);
+        let mut rgba = map_scalar(t, &ColorMap::Turbo);
+        let shade = 0.42 + 0.58 * diffuse;
+        rgba[0] = (rgba[0] * shade).clamp(0.0, 1.0);
+        rgba[1] = (rgba[1] * shade).clamp(0.0, 1.0);
+        rgba[2] = (rgba[2] * shade).clamp(0.0, 1.0);
+        let fill = Color32::from_rgb(
+            (rgba[0] * 255.0) as u8,
+            (rgba[1] * 255.0) as u8,
+            (rgba[2] * 255.0) as u8,
+        );
+        let d = (deformed_proj[n[0]].1 + deformed_proj[n[1]].1 + deformed_proj[n[2]].1) / 3.0;
+        let pts = [
+            deformed_proj[n[0]].0,
+            deformed_proj[n[1]].0,
+            deformed_proj[n[2]].0,
+        ];
+        tris.push(ShadedTriangle {
+            depth: d,
+            points: pts,
+            fill,
+            projected: ProjectedTriangle {
+                element_index: tri.element_index,
+                nodes: n,
+                points: [
+                    [pts[0].x, pts[0].y],
+                    [pts[1].x, pts[1].y],
+                    [pts[2].x, pts[2].y],
+                ],
+                depth: d,
+            },
+        });
+    }
+    tris
+}
+
 /// Application state for the bracket structural results window.
 pub struct BracketResultsState {
     /// Window visible flag.
@@ -1787,6 +1953,7 @@ pub struct BracketResultsState {
     /// borrow and the cache borrow do not fight.
     deformed_cache: DeformedCache,
     projected_cache: ProjectedCache,
+    shaded_cache: ShadedTriangleCache,
     pending: Option<Receiver<WorkerResult>>,
     running: bool,
     job_label: String,
@@ -1819,6 +1986,7 @@ impl BracketResultsState {
             zoom: 1.0,
             deformed_cache: DeformedCache::default(),
             projected_cache: ProjectedCache::default(),
+            shaded_cache: ShadedTriangleCache::default(),
             pending: None,
             running: false,
             job_label: String::new(),
@@ -1880,6 +2048,7 @@ impl BracketResultsState {
         self.error = None;
         self.deformed_cache.clear();
         self.projected_cache.clear();
+        self.shaded_cache.clear();
     }
 
     fn apply_failure(&mut self, message: String) {
@@ -1903,6 +2072,7 @@ impl BracketResultsState {
                 self.data = None;
                 self.deformed_cache.clear();
                 self.projected_cache.clear();
+                self.shaded_cache.clear();
                 self.error = Some(msg.clone());
                 self.status = "No structural results loaded.".to_string();
                 Err(e)
@@ -2218,6 +2388,7 @@ impl BracketResultsState {
         // §11.4 caches live outside the `data` borrow for this frame.
         let mut deformed_cache = std::mem::take(&mut self.deformed_cache);
         let mut projected_cache = std::mem::take(&mut self.projected_cache);
+        let mut shaded_cache = std::mem::take(&mut self.shaded_cache);
         let mut probe = self.probe.clone();
         let mut yaw = self.yaw;
         let mut pitch = self.pitch;
@@ -2455,85 +2626,32 @@ impl BracketResultsState {
         let deformed_proj: &[(Pos2, f32)] = projected_cache.deformed_slice();
         let undeformed_proj: &[(Pos2, f32)] = projected_cache.undeformed_slice();
 
-        // Painter's algorithm: far triangles first.
-        let mut tris: Vec<(f32, [Pos2; 3], Color32, ProjectedTriangle)> =
-            Vec::with_capacity(data.surface_triangles.len());
-        let light = glam::Vec3::new(0.35, 0.75, 0.55).normalize();
-        // Hidden surface: no triangle build, paint or click-probe; the
-        // undeformed wireframe below stays independent.
-        let surface: &[SurfaceTriangle] = if show_mesh {
-            &data.surface_triangles
+        // §11.4: the shaded, depth-sorted boundary triangles are cached
+        // and rebuilt only when data identity, scale, view or field
+        // changes. Hidden surface: no triangle build, paint or
+        // click-probe, and nothing is cached while hidden, so showing it
+        // again serves the same-key list or recomputes — never a stale
+        // empty list. The undeformed wireframe below stays independent.
+        if show_mesh {
+            shaded_cache.ensure(ShadedTriangleInputs {
+                data,
+                field: choose_field,
+                scale: effective_scale,
+                view: view_key,
+                deformed,
+                deformed_proj,
+            });
+        }
+        let tris: &[ShadedTriangle] = if show_mesh {
+            shaded_cache.triangles_slice()
         } else {
             &[]
         };
-        for tri in surface {
-            let n = tri.nodes;
-            let a3 = glam::Vec3::new(
-                (deformed[n[0]][0] - center[0]) as f32,
-                (deformed[n[0]][1] - center[1]) as f32,
-                (deformed[n[0]][2] - center[2]) as f32,
-            );
-            let b3 = glam::Vec3::new(
-                (deformed[n[1]][0] - center[0]) as f32,
-                (deformed[n[1]][1] - center[1]) as f32,
-                (deformed[n[1]][2] - center[2]) as f32,
-            );
-            let c3 = glam::Vec3::new(
-                (deformed[n[2]][0] - center[0]) as f32,
-                (deformed[n[2]][1] - center[1]) as f32,
-                (deformed[n[2]][2] - center[2]) as f32,
-            );
-            let e1 = b3 - a3;
-            let e2 = c3 - a3;
-            let mut nrm = e1.cross(e2);
-            if nrm.length_squared() > 0.0 {
-                nrm = nrm.normalize();
-            }
-            // Camera view normal (same rotation as the projection).
-            let nx1 = nrm.x * cy + nrm.z * sy;
-            let nz1 = -nrm.x * sy + nrm.z * cy;
-            let ny2 = nrm.y * cp - nz1 * sp;
-            let nz2 = nrm.y * sp + nz1 * cp;
-            let view_n = glam::Vec3::new(nx1, ny2, nz2);
-            let diffuse = view_n.dot(light).abs().clamp(0.0, 1.0);
-
-            let value = active.element_values[tri.element_index];
-            // FoS inverts inside colour_t: low FoS (critical) renders hot.
-            let t = choose_field.colour_t(value, active.min_si, active.max_si);
-            let mut rgba = map_scalar(t, &ColorMap::Turbo);
-            let shade = 0.42 + 0.58 * diffuse;
-            rgba[0] = (rgba[0] * shade).clamp(0.0, 1.0);
-            rgba[1] = (rgba[1] * shade).clamp(0.0, 1.0);
-            rgba[2] = (rgba[2] * shade).clamp(0.0, 1.0);
-            let fill = Color32::from_rgb(
-                (rgba[0] * 255.0) as u8,
-                (rgba[1] * 255.0) as u8,
-                (rgba[2] * 255.0) as u8,
-            );
-            let d = (deformed_proj[n[0]].1 + deformed_proj[n[1]].1 + deformed_proj[n[2]].1) / 3.0;
-            let pts = [
-                deformed_proj[n[0]].0,
-                deformed_proj[n[1]].0,
-                deformed_proj[n[2]].0,
-            ];
-            tris.push((
-                d,
-                pts,
-                fill,
-                ProjectedTriangle {
-                    element_index: tri.element_index,
-                    nodes: n,
-                    points: [[pts[0].x, pts[0].y], [pts[1].x, pts[1].y], [pts[2].x, pts[2].y]],
-                    depth: d,
-                },
-            ));
-        }
-        tris.sort_by(|a, b| a.0.total_cmp(&b.0));
         let edge = Color32::from_rgba_unmultiplied(6, 8, 12, 120);
-        for (_, pts, fill, _) in &tris {
+        for tri in tris {
             painter.add(egui::Shape::convex_polygon(
-                pts.to_vec(),
-                *fill,
+                tri.points.to_vec(),
+                tri.fill,
                 Stroke::new(0.35, edge),
             ));
         }
@@ -2554,9 +2672,10 @@ impl BracketResultsState {
         // pointer; mesh ids are labelled as mesh ids, not CAD topology ids.
         if show_mesh && response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
-                let projected: Vec<ProjectedTriangle> =
-                    tris.iter().map(|(_, _, _, t)| *t).collect();
-                probe = pick_projected_triangle([pos.x, pos.y], &projected, 24.0)
+                // Reuse the cached projected triangles (same depth-sorted
+                // order as painted); no per-click rebuild.
+                let projected = shaded_cache.projected_slice();
+                probe = pick_projected_triangle([pos.x, pos.y], projected, 24.0)
                     .and_then(|i| {
                         let picked = projected[i];
                         let element = data.element_probe(picked.element_index, choose_field)?;
@@ -2779,6 +2898,7 @@ impl BracketResultsState {
         self.show_undeformed = show_undeformed;
         self.deformed_cache = deformed_cache;
         self.projected_cache = projected_cache;
+        self.shaded_cache = shaded_cache;
         self.probe = probe;
         self.yaw = yaw;
         self.pitch = pitch;
@@ -3232,4 +3352,111 @@ mod tests {
         assert!(BracketResultsState::new().show_mesh);
         assert!(!BracketResultsState::new().show_undeformed);
     }
-}
+
+    #[test]
+    fn shaded_triangle_cache_recomputes_only_when_its_key_changes() {
+        let mut d = probe_fixture();
+        // Three boundary triangles on the fixture's one element. With the
+        // projected depths below their mean depths are 3, 0, 2 in input
+        // order, so the cached painter order must sort them 0, 2, 3.
+        d.surface_triangles = vec![
+            SurfaceTriangle {
+                element_index: 0,
+                nodes: [0, 1, 2],
+            },
+            SurfaceTriangle {
+                element_index: 0,
+                nodes: [0, 1, 3],
+            },
+            SurfaceTriangle {
+                element_index: 0,
+                nodes: [1, 2, 3],
+            },
+        ];
+        // von Mises value at the top of its range, so switching to it
+        // recolours the surface (displacement sits at t = 0.25).
+        d.fields[FieldKind::VonMises.index()].min_si = 0.0;
+        let deformed: Vec<[f64; 3]> = d.nodes_m.clone();
+        let projected = [
+            (Pos2::new(0.0, 0.0), 0.0),
+            (Pos2::new(10.0, 0.0), 3.0),
+            (Pos2::new(0.0, 10.0), 6.0),
+            (Pos2::new(10.0, 10.0), -3.0),
+        ];
+        let view = ViewKey {
+            yaw_bits: 0.62_f32.to_bits(),
+            pitch_bits: 0.42_f32.to_bits(),
+            px_per_m_bits: 1000.0_f32.to_bits(),
+            center_x_bits: 400.0_f32.to_bits(),
+            center_y_bits: 300.0_f32.to_bits(),
+        };
+        fn inputs<'a>(
+            data: &'a BracketDisplayData,
+            field: FieldKind,
+            scale: f64,
+            view: ViewKey,
+            deformed: &'a [[f64; 3]],
+            deformed_proj: &'a [(Pos2, f32)],
+        ) -> ShadedTriangleInputs<'a> {
+            ShadedTriangleInputs {
+                data,
+                field,
+                scale,
+                view,
+                deformed,
+                deformed_proj,
+            }
+        }
+
+        let mut cache = ShadedTriangleCache::default();
+        // Not populated until the viewer first shows the mesh surface.
+        assert!(cache.triangles_slice().is_empty());
+        assert!(cache.projected_slice().is_empty());
+
+        let disp = FieldKind::DisplacementMagnitude;
+        cache.ensure(inputs(&d, disp, 100.0, view, &deformed, &projected));
+        assert_eq!(cache.recomputes, 1);
+        let depths: Vec<f32> = cache.triangles_slice().iter().map(|t| t.depth).collect();
+        assert_eq!(depths, vec![0.0, 2.0, 3.0], "far (small depth) first");
+        // The projected mirror click probing reuses is in the same order.
+        let picked_depths: Vec<f32> = cache.projected_slice().iter().map(|t| t.depth).collect();
+        assert_eq!(picked_depths, depths);
+        assert_eq!(cache.projected_slice()[0].nodes, [0, 1, 3]);
+        let disp_fill = cache.triangles_slice()[0].fill;
+
+        cache.ensure(inputs(&d, disp, 100.0, view, &deformed, &projected));
+        assert_eq!(cache.recomputes, 1, "same key is a hit");
+
+        let vm = FieldKind::VonMises;
+        cache.ensure(inputs(&d, vm, 100.0, view, &deformed, &projected));
+        assert_eq!(cache.recomputes, 2, "field change recomputes");
+        assert_ne!(
+            cache.triangles_slice()[0].fill,
+            disp_fill,
+            "field change recolours"
+        );
+        cache.ensure(inputs(&d, vm, 100.0, view, &deformed, &projected));
+        assert_eq!(cache.recomputes, 2);
+
+        let view2 = ViewKey {
+            yaw_bits: 0.63_f32.to_bits(),
+            ..view
+        };
+        cache.ensure(inputs(&d, vm, 100.0, view2, &deformed, &projected));
+        assert_eq!(cache.recomputes, 3, "view change recomputes");
+
+        cache.ensure(inputs(&d, vm, 200.0, view2, &deformed, &projected));
+        assert_eq!(cache.recomputes, 4, "scale change recomputes");
+
+        let mut other = d.clone();
+        other.run_id = "run-8".into();
+        cache.ensure(inputs(&other, vm, 200.0, view2, &deformed, &projected));
+        assert_eq!(cache.recomputes, 5, "data identity change recomputes");
+
+        cache.clear();
+        assert!(cache.triangles_slice().is_empty());
+        assert!(cache.projected_slice().is_empty());
+        cache.ensure(inputs(&other, vm, 200.0, view2, &deformed, &projected));
+        assert_eq!(cache.recomputes, 6, "clear forces a recompute");
+        assert_eq!(cache.triangles_slice().len(), 3);
+    }}
