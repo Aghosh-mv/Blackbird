@@ -142,6 +142,17 @@ fn classify_step_schema(header: &str) -> &'static str {
 
 /// C1: Imports a STEP file by tessellating it to STL via an external CLI
 /// (`freecadcmd` or `gmsh`), then running mandatory `load_and_validate_mesh`.
+fn clear_stale_output(path: &Path) -> Result<(), CadError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(CadError::Io {
+            path: path.display().to_string(),
+            source,
+        }),
+    }
+}
+
 pub fn import_step_external(
     step_path: &Path,
     out_stl: &Path,
@@ -149,6 +160,7 @@ pub fn import_step_external(
     converter: StepConverter,
 ) -> Result<ValidatedMesh, CadError> {
     let _schema = validate_step_header(step_path)?;
+    clear_stale_output(out_stl)?; // PLAN_55 P2: never reuse stale STL
     match converter {
         StepConverter::Gmsh => {
             let out = Command::new("gmsh")
@@ -262,6 +274,7 @@ pub fn export_step_external(
             });
         }
     }
+    clear_stale_output(out_step)?;
     let script_path = out_step.with_extension("export.py");
     let py = build_step_export_script(part_stls, out_step);
     std::fs::write(&script_path, py).map_err(|source| CadError::Io {
@@ -380,6 +393,7 @@ pub fn edit_brep_external(
             "out_step must differ from in_step; the edit writes a new file".into(),
         ));
     }
+    clear_stale_output(out_step)?;
     let script = build_brep_edit_script(in_step, out_step, op)?;
     let script_path = out_step.with_extension("brep_edit.py");
     std::fs::write(&script_path, script).map_err(|source| CadError::Io {
@@ -619,6 +633,16 @@ mod tests {
         )
         .unwrap();
         assert!(ok.contains("shape.fuse(tool)"), "script: {ok}");
+    }
+
+    #[test]
+    fn stale_output_is_cleared() {
+        let dir = scratch("stale-clear");
+        let p = dir.join("old.stl");
+        std::fs::write(&p, "stale").unwrap();
+        clear_stale_output(&p).unwrap();
+        assert!(!p.exists());
+        clear_stale_output(&p).unwrap();
     }
 
     #[test]

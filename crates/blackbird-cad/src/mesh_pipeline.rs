@@ -1182,6 +1182,17 @@ pub fn plan_gmsh_step_mesh(
 /// Runs the planned external Gmsh command. Missing executable is an actionable
 /// error naming `gmsh`; a non-zero exit carries one line of stderr.
 pub fn run_gmsh_plan(plan: &ExternalCommandPlan) -> Result<(), MeshPipelineError> {
+    // PLAN_55 P2: stale output must not satisfy existence check.
+    match std::fs::remove_file(&plan.expected_output) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(MeshPipelineError::Io {
+                path: plan.expected_output.clone(),
+                source,
+            })
+        }
+    }
     let output = Command::new(&plan.program)
         .args(&plan.args)
         .output()
@@ -1443,6 +1454,24 @@ mod tests {
             assert!(matches!(err, MeshPipelineError::ToolUnavailable { .. }));
             assert!(err.to_string().contains("gmsh"));
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stale_gmsh_output_is_cleared_not_reused() {
+        let dir = std::env::temp_dir().join(format!("bb-p2-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("stale.msh");
+        std::fs::write(&out, "stale").unwrap();
+        let plan = ExternalCommandPlan {
+            program: "true".into(),
+            args: vec![],
+            pinned_version: "x".into(),
+            expected_output: out.display().to_string(),
+            note: String::new(),
+        };
+        assert!(run_gmsh_plan(&plan).is_err());
+        assert!(!out.exists());
     }
 
     fn gmsh_is_absent() -> bool {

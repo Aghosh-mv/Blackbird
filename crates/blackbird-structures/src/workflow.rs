@@ -1620,6 +1620,23 @@ pub fn run_structural_workflow_with_ledger(
     // 2. Real Gmsh volume mesh from the STEP solid.
     tracker.start(WorkflowStage::VolumeMesh);
     let msh_path = out_dir.join("mesh.msh");
+    // PLAN_55 P2: stale MSH/response must not be parsed as this run's mesh.
+    for stale in [&msh_path, &out_dir.join("mesh.mesh-response.json")] {
+        match std::fs::remove_file(stale) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(WorkflowStageError::from_tracker(
+                    tracker,
+                    WorkflowStage::VolumeMesh,
+                    WorkflowError::Io {
+                        path: stale.display().to_string(),
+                        source,
+                    },
+                ))
+            }
+        }
+    }
     let volume = match generate_volume_mesh_from_step_with_controls(
         &step_path,
         &msh_path,
@@ -1697,6 +1714,19 @@ fn run_structural_stages(
     material.require_isotropic_elastic()?;
     material.require_strength()?;
 
+    // PLAN_55 P2 interim: orphan groups (e.g. untagged catch-all "surface")
+    // must fail closed, not silently drop boundary area/BCs.
+    for group in volume
+        .mesh
+        .node_sets
+        .keys()
+        .chain(volume.surface_triangles.keys())
+        .chain(volume.surface_quads.keys())
+    {
+        if !volume.surface_groups.contains_key(group) {
+            return Err(WorkflowError::Mesh(MeshError::InvalidMesh(format!("surface group '{group}' is not a declared Gmsh surface group (untagged/stale elements refused)"))));
+        }
+    }
     // 3. Map CAD faces to Gmsh surface groups.
     let tolerance = (mesh_settings.global_size_m * 0.05).max(1e-5);
     let bindings = map_cad_faces_to_surface_groups(&topology.faces, &volume, tolerance)?;

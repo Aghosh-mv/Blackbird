@@ -346,6 +346,19 @@ impl ExternalKernel {
         if !response.ok {
             return Err(response.into_error(operation));
         }
+        // PLAN_55 P2: ok=true then nonzero exit = crash in teardown; outputs untrusted.
+        if !status.success() {
+            return Err(KernelError::Backend {
+                code: "worker_exit".into(),
+                message: format!(
+                    "worker '{}' reported ok=true but exited with {status}; stderr: {}; stdout: {}",
+                    self.config.program,
+                    tail_or_empty(&stderr_tail),
+                    tail_or_empty(&stdout_tail)
+                ),
+                field: None,
+            });
+        }
         validate_output_files(request, &response)?;
         Ok(response)
     }
@@ -760,6 +773,27 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn ok_response_then_nonzero_exit_is_worker_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("ok-exit");
+        let worker = dir.join("fake_worker.sh");
+        std::fs::write(&worker, "#!/bin/sh\nd=$(dirname \"$1\")\nprintf '%s' '{\"protocol\":\"bb-geom/1\",\"request_id\":\"cap-exit\",\"backend\":\"fake\",\"ok\":true}' > \"$d/response.json\"\nexit 3\n").unwrap();
+        let mut p = std::fs::metadata(&worker).unwrap().permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&worker, p).unwrap();
+        let kernel = ExternalKernel::with_program(worker.to_string_lossy().to_string());
+        let request = GeometryRequest::new("cap-exit", GeometryOperation::Capabilities);
+        let err = kernel
+            .execute(&request, &CancelToken::never())
+            .expect_err("crash after ok must refuse");
+        assert!(
+            matches!(&err, KernelError::Backend { code, message, .. } if code == "worker_exit" && message.contains("ok=true")),
+            "{err:?}"
+        );
     }
 
     #[test]

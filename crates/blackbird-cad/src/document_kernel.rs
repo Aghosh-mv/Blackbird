@@ -1047,6 +1047,20 @@ impl CadDocument {
                 step_path: Some(path_string(&step_path)),
                 stl_path: None,
             };
+            // PLAN_55 P2: remove stale STEP so existence proves this run wrote it.
+            match std::fs::remove_file(&step_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(DocumentError::Evaluation {
+                        feature: feature.id.clone(),
+                        message: format!(
+                            "could not clear stale STEP '{}': {e}",
+                            step_path.display()
+                        ),
+                    })
+                }
+            }
             let response = kernel
                 .execute(&request, cancel)
                 .map_err(|e| exact_err(&feature.id, &e))?;
@@ -1128,6 +1142,16 @@ impl CadDocument {
             linear_deflection_m: 0.0005,
             angular_deflection_rad: 0.25,
         });
+        match std::fs::remove_file(&stl_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(DocumentError::Evaluation {
+                    feature: "tessellate".into(),
+                    message: format!("could not clear stale STL '{}': {e}", stl_path.display()),
+                })
+            }
+        }
         let tess_response = kernel
             .execute(&tess_request, cancel)
             .map_err(|e| exact_err("tessellate", &e))?;
@@ -1200,7 +1224,20 @@ impl CadDocument {
         };
 
         let mut hasher = Sha256::new();
-        hasher.update(std::fs::read(&step_path).unwrap_or_default());
+        let step_bytes = std::fs::read(&step_path).map_err(|e| DocumentError::Evaluation {
+            feature: "tessellate".into(),
+            message: format!(
+                "could not read STEP '{}' for body_hash: {e}",
+                step_path.display()
+            ),
+        })?;
+        if step_bytes.is_empty() {
+            return Err(DocumentError::Evaluation {
+                feature: "tessellate".into(),
+                message: format!("STEP '{}' is empty; body_hash refused", step_path.display()),
+            });
+        }
+        hasher.update(&step_bytes);
         for p in &shape.positions_m {
             for v in p {
                 hasher.update(v.to_bits().to_le_bytes());
