@@ -18,6 +18,7 @@
 //!   destroys the only valid copy) + unsaved-change tracking + hash-based
 //!   freshness
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,7 +36,10 @@ use blackbird_structures::workflow::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::cad_jobs::{CadJobHandle, CadJobOutput, CadJobStage};
+use crate::cad_jobs::{
+    push_job_record, Admission, AdmissionPolicy, CadJobHandle, CadJobOutput, CadJobStage,
+    JobKind, JobLimits, JobRecord, JobRegistry, JobSnapshot, SnapshotFreshness,
+};
 use crate::cad_workspace::{
     AnalysisStatus, CadTopologySelectionState, SelectionResolveStatus, TopologyEntityKind,
 };
@@ -169,6 +173,31 @@ impl std::fmt::Display for PreflightReferenceError {
     }
 }
 
+/// A job admitted to the registry queue, waiting for its class slot.
+/// The document clone and snapshot are captured at submission, so queued
+/// work describes the document as submitted, not as later edited.
+pub enum PendingJob {
+    Analysis {
+        snapshot: JobSnapshot,
+        doc: CadDocument,
+        materials_dir: Option<PathBuf>,
+    },
+    MeshStudy {
+        snapshot: JobSnapshot,
+        doc: CadDocument,
+        config: MeshStudyConfig,
+        materials_dir: Option<PathBuf>,
+    },
+}
+
+impl PendingJob {
+    pub fn snapshot(&self) -> &JobSnapshot {
+        match self {
+            Self::Analysis { snapshot, .. } | Self::MeshStudy { snapshot, .. } => snapshot,
+        }
+    }
+}
+
 /// Complete, headless-testable state for the interactive CAD/CAE Bracket Workbench.
 pub struct CadPanelState {
     pub tab: CadPanelTab,
@@ -198,6 +227,15 @@ pub struct CadPanelState {
     pub mesh_study_report: Option<MeshStudyReport>,
     pub analysis_status: AnalysisStatus,
     pub active_job: Option<CadJobHandle>,
+    pub pending_jobs: VecDeque<PendingJob>,
+    pub job_registry: JobRegistry,
+    pub job_limits: JobLimits,
+    pub job_history: VecDeque<JobRecord>,
+    pub mesh_study_status: AnalysisStatus,
+    /// Bumped whenever the document identity changes (open/rebuild), so a
+    /// job spawned under a previous document can never ingest as Current
+    /// under the new one even if hashes coincidentally match.
+    pub doc_generation: u64,
     pub last_job_stage: Option<CadJobStage>,
     pub loaded_results: Option<WorkflowResults>,
     pub results_path_text: String,
@@ -586,6 +624,12 @@ impl CadPanelState {
             mesh_study_report: None,
             analysis_status: AnalysisStatus::NoAnalysis,
             active_job: None,
+            pending_jobs: VecDeque::new(),
+            job_registry: JobRegistry::new(AdmissionPolicy::default()),
+            job_limits: JobLimits::default(),
+            job_history: VecDeque::new(),
+            mesh_study_status: AnalysisStatus::NoAnalysis,
+            doc_generation: 0,
             last_job_stage: None,
             loaded_results: None,
             results_path_text: "target/structural/l_bracket/results.json".to_string(),
@@ -611,6 +655,51 @@ impl CadPanelState {
 
     pub fn setup_hash(&self) -> String {
         hash_bytes_hex(&serde_json::to_vec(&self.doc.engineering).unwrap_or_default())
+    }
+
+    pub fn mesh_study_config_hash(&self) -> String {
+        hash_bytes_hex(&serde_json::to_vec(&self.mesh_study_cfg).unwrap_or_default())
+    }
+
+    fn hash_basis(&self) -> String {
+        format!(
+            "panel-geometry(parts+sketch-profile)/setup(engineering) gen={}",
+            self.doc_generation
+        )
+    }
+
+    /// Captures the spawn-time snapshot a job will be judged against.
+    fn capture_snapshot(&self, kind: JobKind) -> JobSnapshot {
+        let config_hash = match kind {
+            JobKind::MeshStudy => Some(self.mesh_study_config_hash()),
+            _ => None,
+        };
+        JobSnapshot::capture(
+            kind,
+            self.part_id.clone(),
+            self.geometry_hash(),
+            self.setup_hash(),
+            config_hash,
+            self.hash_basis(),
+            PathBuf::from(self.results_out_dir_text.trim()),
+        )
+    }
+
+    fn snapshot_freshness(&self, snapshot: &JobSnapshot) -> SnapshotFreshness {
+        if snapshot.hash_basis != self.hash_basis() {
+            return SnapshotFreshness::Stale {
+                reason: format!(
+                    "Document changed while job {} was running; results describe                      the previous document, not the current one.",
+                    snapshot.id
+                ),
+            };
+        }
+        let config_hash = self.mesh_study_config_hash();
+        snapshot.freshness_against(
+            &self.geometry_hash(),
+            &self.setup_hash(),
+            Some(&config_hash),
+        )
     }
 
     /// Re-check hashes and mark any previous analysis stale if geometry or setup changed.
@@ -874,6 +963,10 @@ impl CadPanelState {
     }
 
     /// Poll any running background analysis or mesh-study job and ingest its output.
+    /// Poll any running background job and ingest its output against the
+    /// spawn-time snapshot: equal hashes ingest Current, moved hashes
+    /// ingest retained-but-Stale naming the axis. Failed/Cancelled never
+    /// overwrite retained freshness. Promotes queued jobs FIFO.
     pub fn poll_active_job(&mut self) {
         let Some(job) = self.active_job.as_ref() else {
             return;
@@ -883,82 +976,198 @@ impl CadPanelState {
         if !stage.is_finished() {
             return;
         }
+        let snapshot = job.snapshot().clone();
         let output = job.take_output();
         self.active_job = None;
+        let promoted = self.job_registry.finish(snapshot.id);
         match (stage, output) {
             (
                 CadJobStage::Completed,
                 Some(CadJobOutput::Analysis {
+                    snapshot: out_snapshot,
                     results_path,
                     results,
                 }),
             ) => {
                 self.results_path_text = results_path.display().to_string();
                 self.loaded_results = Some(*results);
-                self.analysis_status = AnalysisStatus::Current {
-                    geometry_hash: self.geometry_hash(),
-                    setup_hash: self.setup_hash(),
-                };
+                match self.snapshot_freshness(&out_snapshot) {
+                    SnapshotFreshness::Current => {
+                        self.analysis_status = AnalysisStatus::Current {
+                            geometry_hash: out_snapshot.geometry_hash.clone(),
+                            setup_hash: out_snapshot.setup_hash.clone(),
+                        };
+                        self.last_message = format!(
+                            "Analysis job {} completed. Loaded results from '{}'.",
+                            out_snapshot.id, self.results_path_text
+                        );
+                    }
+                    SnapshotFreshness::Stale { reason } => {
+                        self.analysis_status = AnalysisStatus::Stale {
+                            reason: reason.clone(),
+                        };
+                        self.last_message = format!(
+                            "Analysis job {} completed but is stale: {reason}",
+                            out_snapshot.id
+                        );
+                    }
+                }
                 self.last_error = None;
-                self.last_message = format!(
-                    "Analysis completed. Loaded results from '{}'.",
-                    self.results_path_text
-                );
                 self.tab = CadPanelTab::Results;
+                self.record_job(&out_snapshot, "completed", None);
             }
-            (CadJobStage::Completed, Some(CadJobOutput::MeshStudy { report })) => {
+            (
+                CadJobStage::Completed,
+                Some(CadJobOutput::MeshStudy {
+                    snapshot: out_snapshot,
+                    report,
+                }),
+            ) => {
                 self.mesh_study_report = Some(*report);
+                match self.snapshot_freshness(&out_snapshot) {
+                    SnapshotFreshness::Current => {
+                        self.mesh_study_status = AnalysisStatus::Current {
+                            geometry_hash: out_snapshot.geometry_hash.clone(),
+                            setup_hash: out_snapshot.setup_hash.clone(),
+                        };
+                        self.last_message =
+                            format!("Mesh study job {} completed.", out_snapshot.id);
+                    }
+                    SnapshotFreshness::Stale { reason } => {
+                        self.mesh_study_status = AnalysisStatus::Stale {
+                            reason: reason.clone(),
+                        };
+                        self.last_message = format!(
+                            "Mesh study job {} completed but is stale: {reason}",
+                            out_snapshot.id
+                        );
+                    }
+                }
                 self.last_error = None;
-                self.last_message = "Mesh convergence study completed.".to_string();
                 self.tab = CadPanelTab::MeshStudy;
+                self.record_job(&out_snapshot, "completed", None);
             }
             (CadJobStage::Failed { message }, _) => {
-                self.analysis_status = AnalysisStatus::Failed {
-                    reason: message.clone(),
-                };
-                self.last_error = Some(message);
-                self.last_message = "Background job failed.".to_string();
+                // Failure retention: history + last_error, prior freshness kept.
+                self.last_error = Some(message.clone());
+                self.last_message = format!("Background job {} failed.", snapshot.id);
+                self.record_job(&snapshot, "failed", Some(message));
             }
-            (CadJobStage::Cancelled, _) => {
+            (CadJobStage::Cancelled { stage_reached }, _) => {
                 self.last_error = None;
-                self.last_message = "Background job cancelled.".to_string();
+                self.last_message = format!(
+                    "Background job {} cancelled at stage {stage_reached}.",
+                    snapshot.id
+                );
+                self.record_job(&snapshot, "cancelled", Some(stage_reached));
             }
             (other, _) => {
-                self.last_error = Some(format!("Background job finished unexpectedly: {other:?}"));
+                let message = format!("Background job finished unexpectedly: {other:?}");
+                self.last_error = Some(message.clone());
+                self.record_job(&snapshot, "failed", Some(message));
+            }
+        }
+        for promoted_id in promoted {
+            if let Some(index) = self
+                .pending_jobs
+                .iter()
+                .position(|pending| pending.snapshot().id == promoted_id)
+            {
+                if let Some(pending) = self.pending_jobs.remove(index) {
+                    self.spawn_pending(pending);
+                }
             }
         }
     }
 
-    /// Start a real background structural analysis through `CadJobHandle::spawn_analysis`.
-    pub fn start_analysis_job(&mut self) -> Result<(), String> {
-        if self.active_job.is_some() {
-            return Err("a background job is already running; cancel or wait for it first".into());
+    fn record_job(&mut self, snapshot: &JobSnapshot, outcome: &str, message: Option<String>) {
+        let cap = self.job_limits.history_cap;
+        push_job_record(
+            &mut self.job_history,
+            cap,
+            JobRecord::from_snapshot(snapshot, outcome, message),
+        );
+    }
+
+    fn spawn_pending(&mut self, pending: PendingJob) {
+        let snapshot = pending.snapshot().clone();
+        let spawned = match pending {
+            PendingJob::Analysis {
+                snapshot,
+                doc,
+                materials_dir,
+            } => CadJobHandle::spawn_analysis(snapshot, doc, materials_dir),
+            PendingJob::MeshStudy {
+                snapshot,
+                doc,
+                config,
+                materials_dir,
+            } => CadJobHandle::spawn_mesh_study(snapshot, doc, config, materials_dir),
+        };
+        match spawned {
+            Ok(handle) => {
+                self.last_job_stage = Some(handle.stage());
+                self.active_job = Some(handle);
+                self.last_message = format!(
+                    "Started {} job {}.",
+                    snapshot.kind.label(),
+                    snapshot.id
+                );
+            }
+            Err(message) => {
+                self.job_registry.finish(snapshot.id);
+                self.last_error = Some(message.clone());
+                self.record_job(&snapshot, "failed", Some(message));
+            }
         }
+    }
+
+    /// Admits a job through the registry: runs now, queues FIFO with a
+    /// labelled position, or refuses by name (queue full).
+    fn submit_job(&mut self, pending: PendingJob) -> Result<(), String> {
+        let snapshot = pending.snapshot().clone();
+        match self.job_registry.admit(snapshot.id, snapshot.kind.class()) {
+            Admission::Running => {
+                self.spawn_pending(pending);
+                self.last_error = None;
+                Ok(())
+            }
+            Admission::Queued { position } => {
+                self.pending_jobs.push_back(pending);
+                self.last_error = None;
+                self.last_message = format!(
+                    "{} job {} queued at position {position}.",
+                    snapshot.kind.label(),
+                    snapshot.id
+                );
+                Ok(())
+            }
+            Admission::Refused { reason } => {
+                self.last_error = Some(reason.clone());
+                self.record_job(&snapshot, "refused", Some(reason.clone()));
+                Err(reason)
+            }
+        }
+    }
+
+    /// Start a real background structural analysis through the registry.
+    pub fn start_analysis_job(&mut self) -> Result<(), String> {
         let issues = self.run_preflight();
         if !issues.is_empty() {
             let msg = format!("Preflight blocked analysis ({} issue(s)): {}", issues.len(), issues[0]);
             self.last_error = Some(msg.clone());
             return Err(msg);
         }
-        let out_dir = PathBuf::from(self.results_out_dir_text.trim());
-        let handle = CadJobHandle::spawn_analysis(
-            self.doc.clone(),
-            self.part_id.clone(),
-            out_dir,
-            Some(PathBuf::from("data/materials")),
-        )?;
-        self.last_job_stage = Some(handle.stage());
-        self.active_job = Some(handle);
-        self.last_error = None;
-        self.last_message = "Started background structural analysis.".to_string();
-        Ok(())
+        let snapshot = self.capture_snapshot(JobKind::Analysis);
+        self.submit_job(PendingJob::Analysis {
+            snapshot,
+            doc: self.doc.clone(),
+            materials_dir: Some(PathBuf::from("data/materials")),
+        })
     }
 
-    /// Start a real background multi-level mesh study through `CadJobHandle::spawn_mesh_study`.
+    /// Start a real background multi-level mesh study through the registry.
     pub fn start_mesh_study_job(&mut self) -> Result<(), String> {
-        if self.active_job.is_some() {
-            return Err("a background job is already running; cancel or wait for it first".into());
-        }
         // Same fail-closed preflight as analysis (plan §5): a mesh study
         // must never start on missing/stale/ambiguous references.
         let issues = self.run_preflight();
@@ -971,40 +1180,79 @@ impl CadPanelState {
             self.last_error = Some(msg.clone());
             return Err(msg);
         }
-        let out_dir = PathBuf::from(self.results_out_dir_text.trim()).join("mesh_study");
-        let handle = CadJobHandle::spawn_mesh_study(
-            self.doc.clone(),
-            self.part_id.clone(),
-            self.mesh_study_cfg.clone(),
-            out_dir,
-            Some(PathBuf::from("data/materials")),
-        )?;
-        self.last_job_stage = Some(handle.stage());
-        self.active_job = Some(handle);
-        self.last_error = None;
-        self.last_message = "Started background mesh convergence study.".to_string();
-        Ok(())
+        if let Err(msg) = self.job_limits.validate_mesh_study(&self.mesh_study_cfg) {
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let snapshot = self.capture_snapshot(JobKind::MeshStudy);
+        self.submit_job(PendingJob::MeshStudy {
+            snapshot,
+            doc: self.doc.clone(),
+            config: self.mesh_study_cfg.clone(),
+            materials_dir: Some(PathBuf::from("data/materials")),
+        })
     }
 
     pub fn cancel_active_job(&mut self) {
         if let Some(job) = self.active_job.as_ref() {
             job.cancel();
-            self.last_message = "Cancellation requested — waiting for worker to exit…".to_string();
+            self.last_message =
+                "Cancelling… waiting for worker checkpoint.".to_string();
         }
     }
 
-    /// Load a real saved `WorkflowResults` file (`bb-workflow-results/1`) from disk.
+    /// Cancels every queued job without spawning it; returns how many.
+    pub fn cancel_queued_jobs(&mut self) -> usize {
+        let queued: Vec<PendingJob> = self.pending_jobs.drain(..).collect();
+        let count = queued.len();
+        for pending in queued {
+            let snapshot = pending.snapshot().clone();
+            self.job_registry.cancel_queued(snapshot.id);
+            self.record_job(&snapshot, "cancelled", Some("cancelled while queued".into()));
+        }
+        if count > 0 {
+            self.last_message = format!("Cancelled {count} queued job(s).");
+        }
+        count
+    }
+
+    /// Load a real saved `WorkflowResults` file (`bb-workflow-results/1`).
+    /// Freshness is judged from provenance: matching document hash is
+    /// Current, a mismatch is Stale, and a legacy file without provenance
+    /// is Unverified — never Current by default.
     pub fn load_results_from_path(&mut self, path: &Path) -> Result<(), String> {
         let loaded = WorkflowResults::load(path).map_err(|e| e.to_string())?;
         self.results_path_text = path.display().to_string();
+        self.analysis_status = match &loaded.provenance {
+            Some(provenance)
+                if provenance.part_id == self.part_id
+                    && !provenance.is_stale_for(
+                        &blackbird_structures::workflow::AnalysisProvenance::document_hash_for(
+                            &self.doc,
+                        ),
+                        provenance.body_hash.as_deref(),
+                    ) =>
+            {
+                AnalysisStatus::Current {
+                    geometry_hash: self.geometry_hash(),
+                    setup_hash: self.setup_hash(),
+                }
+            }
+            Some(_) => AnalysisStatus::Stale {
+                reason: "Loaded results provenance does not match the current document."
+                    .to_string(),
+            },
+            None => AnalysisStatus::Unverified {
+                reason: "Loaded from disk without provenance; freshness cannot be checked."
+                    .to_string(),
+            },
+        };
         self.loaded_results = Some(loaded);
         self.last_error = None;
         self.last_message = format!("Loaded structural results from '{}'.", path.display());
         Ok(())
     }
 
-    /// Rebuild the parametric L-bracket document from `self.l_bracket`.
-    /// Validates parameters first and leaves the previous document untouched on error.
     pub fn rebuild_l_bracket(&mut self) -> Result<(), String> {
         let model = build_l_bracket_document_preview(&self.l_bracket)
             .map_err(|e| e.to_string())?;
@@ -1228,6 +1476,13 @@ impl CadPanelState {
         self.sketch.editor.selection.clear();
         self.sketch.selected_constraint = None;
         self.part_id = part_id;
+        self.doc_generation += 1;
+        // Prior results/study describe the previous document: clear them
+        // rather than retaining under a false badge (accept-or-fix 14-b).
+        self.loaded_results = None;
+        self.mesh_study_report = None;
+        self.analysis_status = AnalysisStatus::NoAnalysis;
+        self.mesh_study_status = AnalysisStatus::NoAnalysis;
         self.invalidate_exact_report();
         self.is_dirty = false;
         self.refresh_staleness();
@@ -1535,6 +1790,7 @@ impl CadPanelState {
                             AnalysisStatus::Current { .. } => ("CURRENT", BadgeTone::Success),
                             AnalysisStatus::Stale { .. } => ("STALE", BadgeTone::Warning),
                             AnalysisStatus::Failed { .. } => ("FAILED", BadgeTone::Error),
+                            AnalysisStatus::Unverified { .. } => ("UNVERIFIED", BadgeTone::Warning),
                         };
                         ui_kit::status_badge(ui, lbl, tone, t);
                     });
@@ -2065,7 +2321,7 @@ impl CadPanelState {
                         format!("Preflight found {} issue(s).", issues.len())
                     };
                 }
-                let can_run = self.active_job.is_none();
+                let can_run = true; // registry queues when busy
                 if ui
                     .add_enabled(
                         can_run,
@@ -2131,7 +2387,7 @@ impl CadPanelState {
                         ui_kit::status_badge(ui, "INVALID", BadgeTone::Error, t)
                     }
                 };
-                let can_run = self.active_job.is_none() && self.mesh_study_cfg.validate().is_ok();
+                let can_run = self.mesh_study_cfg.validate().is_ok(); // registry queues when busy
                 if ui
                     .add_enabled(can_run, egui::Button::new("Run Mesh Study"))
                     .clicked()
@@ -2225,6 +2481,10 @@ impl CadPanelState {
                 AnalysisStatus::Failed { reason } => {
                     ui_kit::status_badge(ui, "FAILED", BadgeTone::Error, t);
                     ui.label(egui::RichText::new(reason).color(t.error));
+                }
+                AnalysisStatus::Unverified { reason } => {
+                    ui_kit::status_badge(ui, "UNVERIFIED", BadgeTone::Warning, t);
+                    ui.label(egui::RichText::new(reason).color(t.warning));
                 }
             }
             ui.separator();
@@ -3135,5 +3395,87 @@ mod tests {
         let missing = PathBuf::from("nonexistent/path/results.json");
         assert!(panel.load_results_from_path(&missing).is_err());
         assert!(panel.loaded_results.is_none());
+    }
+
+    #[test]
+    fn fh_b01_snapshot_stales_when_geometry_moves_during_run() {
+        let mut panel = CadPanelState::new();
+        let snapshot = panel.capture_snapshot(JobKind::Analysis);
+        assert_eq!(
+            panel.snapshot_freshness(&snapshot),
+            SnapshotFreshness::Current
+        );
+        panel.doc.parts[0].name = "edited-during-run".into();
+        match panel.snapshot_freshness(&snapshot) {
+            SnapshotFreshness::Stale { reason } => {
+                assert!(reason.contains("geometry"), "{reason}");
+                assert!(reason.contains("snapshot at spawn"), "{reason}");
+            }
+            other => panic!("expected Stale, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fh_b04_open_document_clears_results_and_stales_prior_snapshot() {
+        let mut panel = CadPanelState::new();
+        let snapshot = panel.capture_snapshot(JobKind::Analysis);
+        panel.analysis_status = AnalysisStatus::Current {
+            geometry_hash: panel.geometry_hash(),
+            setup_hash: panel.setup_hash(),
+        };
+        let dir = save_test_dir("phaseh-open");
+        let path = dir.join("doc.bbdoc.json");
+        panel.save_document(&path).unwrap();
+        panel.open_document(&path).unwrap();
+        assert!(panel.loaded_results.is_none());
+        assert!(panel.mesh_study_report.is_none());
+        assert_eq!(panel.analysis_status, AnalysisStatus::NoAnalysis);
+        // Even with identical content, the prior document's job is stale.
+        match panel.snapshot_freshness(&snapshot) {
+            SnapshotFreshness::Stale { reason } => {
+                assert!(reason.contains("previous document"), "{reason}")
+            }
+            other => panic!("expected Stale, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn phaseh_second_submission_queues_and_cancel_queued_never_spawns() {
+        let mut panel = CadPanelState::new();
+        // Occupy the HeavyExternal slot directly in the registry.
+        let running = panel.capture_snapshot(JobKind::Analysis);
+        assert_eq!(
+            panel
+                .job_registry
+                .admit(running.id, running.kind.class()),
+            Admission::Running
+        );
+        let queued_snapshot = panel.capture_snapshot(JobKind::MeshStudy);
+        let queued_id = queued_snapshot.id;
+        panel
+            .submit_job(PendingJob::MeshStudy {
+                snapshot: queued_snapshot,
+                doc: panel.doc.clone(),
+                config: panel.mesh_study_cfg.clone(),
+                materials_dir: None,
+            })
+            .unwrap();
+        assert!(panel.active_job.is_none());
+        assert_eq!(panel.pending_jobs.len(), 1);
+        assert_eq!(panel.job_registry.queue_position(queued_id), Some(1));
+        assert_eq!(panel.cancel_queued_jobs(), 1);
+        assert!(panel.pending_jobs.is_empty());
+        assert_eq!(panel.job_history.len(), 1);
+        assert_eq!(panel.job_history[0].outcome, "cancelled");
+    }
+
+    #[test]
+    fn phaseh_mesh_study_limits_refuse_before_spawn() {
+        let mut panel = valid_panel();
+        panel.mesh_study_cfg.max_elements = panel.job_limits.hard_max_elements + 1;
+        let err = panel.start_mesh_study_job().unwrap_err();
+        assert!(err.contains("hard ceiling"), "{err}");
+        assert!(panel.active_job.is_none());
+        assert!(panel.pending_jobs.is_empty());
     }
 }

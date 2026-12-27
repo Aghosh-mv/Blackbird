@@ -156,6 +156,10 @@ pub enum AnalysisStatus {
     Failed {
         reason: String,
     },
+    /// Loaded without provenance: freshness cannot be checked, never Current.
+    Unverified {
+        reason: String,
+    },
 }
 
 impl AnalysisStatus {
