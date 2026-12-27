@@ -1,9 +1,11 @@
 # Blackbird alpha — 5-minute quickstart
 
-Blackbird is a headless physics simulator: every command prints one JSON
-object (pretty-printed) to **stdout**, and its log lines go to **stderr**.
-Nothing needs installing — the alpha bundle is a single executable plus
-example scenes.
+Blackbird is a headless physics simulator: most CLI commands print one JSON
+object (pretty-printed) to **stdout**, with log lines on **stderr**; some
+commands write files instead or as well, and `worker serve` runs a server.
+The alpha bundle needs no installer — extract it and run — but features
+that use Gmsh, FreeCAD/OCCT, or CalculiX need those external tools
+installed separately (see `docs/KNOWN_LIMITATIONS.md`).
 
 ## 1. Get the bundle
 
@@ -27,13 +29,15 @@ example scenes.
 
 The bundle contains: `blackbird(.exe)`, `blackbird-ui(.exe)` (the optional
 desktop GUI), `QUICKSTART.md` (this file), `README.md`, `VERSION.json`,
-`LICENSE` (Apache-2.0), `NOTICE`, and two example scenes in
-`examples/`. Windows also has `launch-gui.cmd`; Linux has `launch-gui.sh`,
+`LICENSE` (Apache-2.0), `NOTICE`, `licenses/fonts/OFL.txt` and
+`licenses/fonts/NOTICE.md` (bundled UI fonts, SIL OFL 1.1; UI bundles
+only), and two example scenes in `examples/`. Windows also has `launch-gui.cmd`; Linux has `launch-gui.sh`,
 `blackbird.desktop` and `blackbird.svg`.
 
 If the bundle was built CLI-only (`-SkipUi` / `BLACKBIRD_SKIP_UI=1`),
 `VERSION.json` says `"ui_included": false` and the GUI binary and launcher
-are absent; `blackbird-ui` can still be built from source.
+and `licenses/fonts/` are absent; `blackbird-ui` can still be built
+from source.
 
 ## 2. Run one simulation (about 2 minutes)
 

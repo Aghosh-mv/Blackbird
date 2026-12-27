@@ -467,13 +467,17 @@ pub fn type_scale() -> std::collections::BTreeMap<TextStyle, FontId> {
 pub const INTER_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 pub const INTER_BOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-Bold.ttf");
 pub const PLEX_MONO_BYTES: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf");
-pub const ICONS_BYTES: &[u8] = include_bytes!("../assets/fonts/SegoeSymbols-subset.ttf");
+pub const ICONS_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSansSymbols2-subset.ttf");
+/// The three icon codepoints Noto Sans Symbols 2 lacks (U+21BA, U+2295,
+/// U+2319), subsetted from Noto Sans Math (also OFL 1.1).
+pub const ICONS_MATH_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSansMath-subset.ttf");
 
 /// Font names registered in [`font_definitions`].
 pub const FONT_INTER: &str = "inter";
 pub const FONT_INTER_BOLD: &str = "inter_bold";
 pub const FONT_PLEX_MONO: &str = "plex_mono";
 pub const FONT_ICONS: &str = "icons";
+pub const FONT_ICONS_MATH: &str = "icons_math";
 
 /// Build `FontDefinitions` with bundled faces first and geometric icons as fallback.
 pub fn font_definitions() -> FontDefinitions {
@@ -494,17 +498,26 @@ pub fn font_definitions() -> FontDefinitions {
         FONT_ICONS.to_owned(),
         std::sync::Arc::new(FontData::from_static(ICONS_BYTES)),
     );
+    fonts.font_data.insert(
+        FONT_ICONS_MATH.to_owned(),
+        std::sync::Arc::new(FontData::from_static(ICONS_MATH_BYTES)),
+    );
     fonts.families.insert(
         FontFamily::Proportional,
         vec![
             FONT_INTER.to_owned(),
             FONT_INTER_BOLD.to_owned(),
             FONT_ICONS.to_owned(),
+            FONT_ICONS_MATH.to_owned(),
         ],
     );
     fonts.families.insert(
         FontFamily::Monospace,
-        vec![FONT_PLEX_MONO.to_owned(), FONT_ICONS.to_owned()],
+        vec![
+            FONT_PLEX_MONO.to_owned(),
+            FONT_ICONS.to_owned(),
+            FONT_ICONS_MATH.to_owned(),
+        ],
     );
     fonts
 }
@@ -671,8 +684,12 @@ mod tests {
             ("inter", INTER_BYTES),
             ("inter_bold", INTER_BOLD_BYTES),
             ("plex_mono", PLEX_MONO_BYTES),
+            ("icons", ICONS_BYTES),
+            ("icons_math", ICONS_MATH_BYTES),
         ] {
-            assert!(bytes.len() > 10_000, "{name}: suspiciously small ({})", bytes.len());
+            // Icon subsets are deliberately lean (a few KB); full faces are not.
+            let floor = if name.starts_with("icons") { 1_000 } else { 10_000 };
+            assert!(bytes.len() > floor, "{name}: suspiciously small ({})", bytes.len());
             let magic = &bytes[0..4];
             assert!(
                 magic == [0x00, 0x01, 0x00, 0x00] || magic == b"OTTO",
@@ -687,11 +704,12 @@ mod tests {
         assert!(f.font_data.contains_key(FONT_INTER));
         assert!(f.font_data.contains_key(FONT_PLEX_MONO));
         assert!(f.font_data.contains_key(FONT_ICONS));
+        assert!(f.font_data.contains_key(FONT_ICONS_MATH));
         assert_eq!(f.families[&FontFamily::Proportional][0], FONT_INTER);
         assert_eq!(f.families[&FontFamily::Monospace][0], FONT_PLEX_MONO);
         assert_eq!(
             f.families[&FontFamily::Proportional].last().unwrap(),
-            FONT_ICONS
+            FONT_ICONS_MATH
         );
     }
 
@@ -710,4 +728,80 @@ mod tests {
             assert!(c as u32 <= 0x2FFF, "{g} is outside the geometric range");
         }
     }
+    /// Every icon codepoint must be in some bundled face's cmap — the
+    /// 11-tofu state of the old proprietary subset must not return.
+    #[test]
+    fn every_icon_codepoint_is_covered_by_a_bundled_font() {
+        fn cmap_codepoints(bytes: &[u8]) -> std::collections::BTreeSet<u32> {
+            let u16be = |o: usize| u16::from_be_bytes([bytes[o], bytes[o + 1]]) as usize;
+            let u32be = |o: usize| {
+                u32::from_be_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]) as usize
+            };
+            let num_tables = u16be(4);
+            let mut cmap_off = None;
+            for i in 0..num_tables {
+                let rec = 12 + i * 16;
+                if &bytes[rec..rec + 4] == b"cmap" {
+                    cmap_off = Some(u32be(rec + 8));
+                }
+            }
+            let cmap = cmap_off.expect("bundled font has a cmap table");
+            let n = u16be(cmap + 2);
+            let mut best: Option<(u16, usize)> = None;
+            for i in 0..n {
+                let rec = cmap + 4 + i * 8;
+                let sub = cmap + u32be(rec + 4);
+                let format = u16be(sub) as u16;
+                if format == 12 || (format == 4 && best.map(|(f, _)| f) != Some(12)) {
+                    best = Some((format, sub));
+                }
+            }
+            let (format, sub) = best.expect("cmap has a format 4 or 12 subtable");
+            let mut out = std::collections::BTreeSet::new();
+            if format == 12 {
+                for g in 0..u32be(sub + 12) {
+                    let rec = sub + 16 + g * 12;
+                    for cp in u32be(rec) as u32..=u32be(rec + 4) as u32 {
+                        out.insert(cp);
+                    }
+                }
+            } else {
+                let seg_count = u16be(sub + 6) / 2;
+                let ends = sub + 14;
+                let starts = ends + 2 * seg_count + 2;
+                for s in 0..seg_count {
+                    for cp in u16be(starts + 2 * s) as u32..=u16be(ends + 2 * s) as u32 {
+                        if cp != 0xFFFF {
+                            out.insert(cp);
+                        }
+                    }
+                }
+            }
+            out
+        }
+        let mut covered = std::collections::BTreeSet::new();
+        for bytes in [
+            INTER_BYTES,
+            INTER_BOLD_BYTES,
+            PLEX_MONO_BYTES,
+            ICONS_BYTES,
+            ICONS_MATH_BYTES,
+        ] {
+            covered.extend(cmap_codepoints(bytes));
+        }
+        for g in [
+            icons::FRAME, icons::OPEN, icons::SAVE, icons::RUN, icons::PAUSE, icons::STOP,
+            icons::RESET, icons::PALETTE, icons::EYE, icons::EYE_OFF, icons::SECTION,
+            icons::WIREFRAME, icons::CONTOUR, icons::PROBE, icons::SUN, icons::MOON,
+            icons::CHECK, icons::CLOSE, icons::CHEVRON_RIGHT, icons::CHEVRON_DOWN,
+            icons::PANEL_LEFT, icons::PANEL_RIGHT, icons::PANEL_BOTTOM, icons::BODY,
+            icons::DENSITY, icons::WARN, icons::MINUS, icons::PLUS,
+        ] {
+            let cp = g.chars().next().unwrap() as u32;
+            assert!(covered.contains(&cp), "U+{cp:04X} ({g}) is in no bundled font");
+        }
+        // The hardcoded warning marker in cad_panel.rs.
+        assert!(covered.contains(&0x26A0), "U+26A0 is in no bundled font");
+    }
+
 }

@@ -3256,9 +3256,20 @@ fn ext_run_loads_solves_and_unloads_with_the_counts_that_prove_it() {
             "ext-root/user.probe",
             "--kind",
             "solver",
+            "--author",
+            "Ada Lovelace",
         ],
     );
     assert_ok(&scaffold, "ext scaffold");
+    let manifest = std::fs::read_to_string(dir.join("ext-root/user.probe/extension.json"))
+        .expect("scaffolded manifest");
+    assert!(manifest.contains("\"Ada Lovelace\""), "{manifest}");
+    let module = std::fs::read_to_string(dir.join("ext-root/user.probe/mod.rn"))
+        .expect("scaffolded module");
+    assert!(
+        module.starts_with("// Copyright (c) 2026 Ada Lovelace."),
+        "{module}"
+    );
     std::fs::write(
         dir.join("ext-root/user.probe/mod.rn"),
         "pub fn main() {\n    #{ \"cl\": 0.42, \"cd\": 0.013, \"cm\": -0.05 }\n}\n",
@@ -4159,7 +4170,7 @@ fn launcher_profiles_write_validate_and_boot_refusal() {
     let rows = profiles.as_array().expect("array");
     assert_eq!(rows.len(), 7);
     let everything = rows.iter().find(|r| r["label"] == "Everything").unwrap();
-    assert_eq!(everything["modules_on"], 69);
+    assert_eq!(everything["modules_on"], 70);
     assert_eq!(everything["modules_total"], 78);
     let red = everything["red_gates_on"].to_string();
     assert!(red.contains("S2/S3") && red.contains("S4"), "red gates shown: {red}");
@@ -4192,10 +4203,10 @@ fn launcher_profiles_write_validate_and_boot_refusal() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("submarines"));
     let bad = dir.join("bad.json");
-    std::fs::write(&bad, r#"{"profile":"custom","enabled_modules":["A13"]}"#).unwrap();
+    std::fs::write(&bad, r#"{"profile":"custom","enabled_modules":["B4"]}"#).unwrap();
     let out = run(&dir, &["--launcher", bad.to_str().unwrap(), "launcher", "profiles"]);
     assert!(!out.status.success(), "MISSING module must refuse at boot");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("A13"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("B4"));
 }
 
 #[test]

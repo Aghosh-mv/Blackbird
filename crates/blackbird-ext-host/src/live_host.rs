@@ -208,6 +208,7 @@ mod tests {
             out_dir: dir.clone(),
             description: Some("live host unit test fixture".to_string()),
             abi_path: Some(abi.display().to_string().replace('\\', "/")),
+            author: None,
         })
         .expect("scaffold");
     }

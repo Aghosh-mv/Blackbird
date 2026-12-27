@@ -577,6 +577,7 @@ fn a_loaded_native_dll_rebuilds_reloads_and_unloads_without_a_file_lock() {
         out_dir: dir.clone(),
         description: Some("native hot-reload gate".to_string()),
         abi_path: Some(abi.display().to_string().replace('\\', "/")),
+        author: None,
     })
     .expect("scaffold");
     assert!(scaffold.manifest.ends_with("extension.json"));
@@ -702,6 +703,7 @@ fn a_user_built_wasm_mod_loads_answers_reloads_and_unloads() {
         out_dir: dir.clone(),
         description: Some("wasm lifecycle gate".to_string()),
         abi_path: Some(abi.display().to_string().replace('\\', "/")),
+        author: None,
     })
     .expect("scaffold");
     assert!(scaffold.manifest.ends_with("extension.json"));
@@ -2763,6 +2765,7 @@ fn loaded_extensions_report_resident_memory_and_unload_releases_it() {
         out_dir: rune_dir.clone(),
         description: Some("accounting gate".to_string()),
         abi_path: None,
+        author: None,
     })
     .expect("scaffold rune");
     let pack_dir = root.join("extensions").join("user.account_pack");
@@ -2776,6 +2779,7 @@ fn loaded_extensions_report_resident_memory_and_unload_releases_it() {
         out_dir: pack_dir.clone(),
         description: Some("accounting gate".to_string()),
         abi_path: None,
+        author: None,
     })
     .expect("scaffold declarative");
 
@@ -2852,6 +2856,7 @@ fn reload_refuses_a_changed_pinned_module_naming_both_hashes_and_keeps_the_mod_l
         out_dir: dir.clone(),
         description: Some("reload pin gate".to_string()),
         abi_path: None,
+        author: None,
     })
     .expect("scaffold rune");
     build_extension(&dir, &BuildOptions::default()).expect("build rune module");

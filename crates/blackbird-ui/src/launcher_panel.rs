@@ -323,8 +323,8 @@ mod tests {
         assert!(panel.selection.is_enabled("G13"));
         assert!(panel.notice.contains("auto-enabled"), "{}", panel.notice);
         assert!(panel.selection.summary().red_gates_on.iter().any(|g| g.contains("S4")));
-        panel.toggle("A13", true);
-        assert!(!panel.selection.is_enabled("A13"));
+        panel.toggle("B4", true);
+        assert!(!panel.selection.is_enabled("B4"));
         assert!(panel.notice.contains("MISSING"), "{}", panel.notice);
     }
 

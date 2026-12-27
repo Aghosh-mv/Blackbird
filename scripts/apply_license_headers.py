@@ -86,6 +86,35 @@ def has_canonical_header(text: str, ext: str, newline: str) -> bool:
     return rest.startswith(header)
 
 
+def has_author_header(text: str, ext: str, newline: str) -> bool:
+    """Author-owned variant, accepted only under `extensions/**`.
+
+    User mods are author-owned: a scaffolded file either names its
+    author (`Copyright (c) <year> <author>.`) or stamps nobody, and in
+    both cases keeps the Apache/SPDX lines verbatim after it.
+    """
+    _, rest = split_preserved_prefix(text, ext, newline)
+    prefix = comment_prefix(ext)
+    tail = newline.join(f"{prefix} {line}" for line in HEADER_LINES[1:]) + newline
+    if rest.startswith(tail):
+        return True
+    first, _, remainder = rest.partition(newline)
+    return (
+        first.startswith(f"{prefix} Copyright (c) ")
+        and first.endswith(".")
+        and "Project Blackbird" not in first
+        and remainder.startswith(tail)
+    )
+
+
+def is_extension_path(path: Path, repo_root: Path) -> bool:
+    try:
+        rel = path.resolve().relative_to(repo_root.resolve())
+    except ValueError:
+        return False
+    return len(rel.parts) > 1 and rel.parts[0] == "extensions"
+
+
 def strip_old_header(rest: str, ext: str, newline: str) -> str:
     """Remove an outdated canonical header (same copyright anchor) if present."""
     prefix = comment_prefix(ext)
@@ -121,12 +150,14 @@ def strip_old_header(rest: str, ext: str, newline: str) -> str:
     return rest
 
 
-def apply_header_to_text(raw: str, ext: str) -> str:
+def apply_header_to_text(raw: str, ext: str, author_owned: bool = False) -> str:
     newline = "\r\n" if ext in CRLF_EXTS else "\n"
     # Normalize line endings only for the inserted header/prefix; preserve body newlines cleanly.
     prefix_line, rest = split_preserved_prefix(raw, ext, newline)
     header = build_header_block(ext, newline)
     if rest.startswith(header):
+        return raw
+    if author_owned and has_author_header(raw, ext, newline):
         return raw
     cleaned = strip_old_header(rest, ext, newline)
     separator = "" if not cleaned or cleaned.startswith(("\r\n", "\n")) else newline
@@ -151,12 +182,16 @@ def main() -> int:
         newline = "\r\n" if ext in CRLF_EXTS else "\n"
         raw_bytes = path.read_bytes()
         text = raw_bytes.decode("utf-8-sig")
-        if has_canonical_header(text, ext, newline) and not raw_bytes.startswith(b"\xef\xbb\xbf"):
+        author_owned = is_extension_path(path, repo_root)
+        if (
+            has_canonical_header(text, ext, newline)
+            or (author_owned and has_author_header(text, ext, newline))
+        ) and not raw_bytes.startswith(b"\xef\xbb\xbf"):
             continue
         if args.check:
             missing.append(path.relative_to(repo_root))
         else:
-            new_text = apply_header_to_text(text, ext)
+            new_text = apply_header_to_text(text, ext, author_owned)
             if new_text.encode("utf-8") != raw_bytes:
                 path.write_bytes(new_text.encode("utf-8"))
                 updated += 1

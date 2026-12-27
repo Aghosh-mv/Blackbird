@@ -20,6 +20,11 @@
 //! | `wasm` / `native` | `extension.json`, `Cargo.toml`, `src/lib.rs` |
 //! | `process` | `extension.json`, `mod.py` |
 //!
+//! Generated files are the author's: pass `author` (CLI `--author`, MCP
+//! `"author"`) and the manifest, crate and headers name that author under
+//! Apache-2.0; with no author, headers carry only the Apache/SPDX lines
+//! and `next_steps` says to set one before distributing.
+//!
 //! A generated native crate depends on `blackbird-ext-abi` by path, which is
 //! why [`ScaffoldRequest::abi_path`] exists: the default assumes the
 //! extension lives at `extensions/<id>` inside the workspace, and a mod
@@ -62,6 +67,9 @@ pub struct ScaffoldRequest {
     /// Path to `crates/blackbird-ext-abi` as written into a generated
     /// `Cargo.toml`. Defaults to `../../crates/blackbird-ext-abi`.
     pub abi_path: Option<String>,
+    /// Copyright holder named in the manifest, crate and generated
+    /// headers. `None` stamps nobody beyond the Apache/SPDX lines.
+    pub author: Option<String>,
 }
 
 impl ScaffoldRequest {
@@ -107,8 +115,49 @@ pub struct ScaffoldReport {
     pub next_steps: Vec<String>,
 }
 
+/// The validated, trimmed author, or a refusal before anything is written.
+fn validated_author(req: &ScaffoldRequest) -> Result<Option<String>, ExtHostError> {
+    match &req.author {
+        None => Ok(None),
+        Some(raw) => {
+            let author = raw.trim();
+            if author.is_empty() || author.chars().any(|c| c.is_control()) {
+                return Err(ExtHostError::Abi(ExtError::BadManifest {
+                    path: req.out_dir.display().to_string(),
+                    reason: "author must be a non-empty name without control \
+                             characters or newlines"
+                        .to_string(),
+                }));
+            }
+            Ok(Some(author.to_string()))
+        }
+    }
+}
+
+/// Licence header for a generated source file. A named author owns the
+/// file; unset stamps nobody beyond the Apache/SPDX lines (never the
+/// Project Blackbird copyright — user mods are author-owned).
+fn license_header(author: Option<&str>, prefix: &str) -> String {
+    let mut lines = Vec::new();
+    if let Some(author) = author {
+        lines.push(format!("Copyright (c) 2026 {author}."));
+    }
+    lines.push(
+        "Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice"
+            .to_string(),
+    );
+    lines.push("and the NOTICE attribution in modified copies.".to_string());
+    lines.push("SPDX-License-Identifier: Apache-2.0".to_string());
+    lines
+        .iter()
+        .map(|l| format!("{prefix} {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Writes a working extension.
 pub fn scaffold_extension(req: &ScaffoldRequest) -> Result<ScaffoldReport, ExtHostError> {
+    let author = validated_author(req)?;
     if !req.id.contains('.') {
         return Err(ExtHostError::Abi(ExtError::BadManifest {
             path: req.out_dir.display().to_string(),
@@ -166,7 +215,7 @@ pub fn scaffold_extension(req: &ScaffoldRequest) -> Result<ScaffoldReport, ExtHo
         vram_budget_mb: None,
         files: Vec::new(),
         license: Some("Apache-2.0".to_string()),
-        authors: Vec::new(),
+        authors: author.clone().into_iter().collect(),
     };
     manifest.validate()?;
 
@@ -181,7 +230,7 @@ pub fn scaffold_extension(req: &ScaffoldRequest) -> Result<ScaffoldReport, ExtHo
 
     let (build_command, next_steps) = match req.backend {
         BackendKind::Declarative => {
-            write("pack.json", declarative_pack(req, &capability_id))?;
+            write("pack.json", declarative_pack(req, &capability_id, author.as_deref()))?;
             (
                 String::new(),
                 vec![
@@ -191,7 +240,7 @@ pub fn scaffold_extension(req: &ScaffoldRequest) -> Result<ScaffoldReport, ExtHo
             )
         }
         BackendKind::Rune => {
-            write("mod.rn", rune_module(req, &capability_id))?;
+            write("mod.rn", rune_module(req, &capability_id, author.as_deref()))?;
             (
                 String::new(),
                 vec![
@@ -201,9 +250,9 @@ pub fn scaffold_extension(req: &ScaffoldRequest) -> Result<ScaffoldReport, ExtHo
             )
         }
         BackendKind::Wasm | BackendKind::Native => {
-            write("Cargo.toml", crate_manifest(req))?;
-            write("src/lib.rs", native_source(req, &capability_id))?;
-            write("build.ps1", build_script(req))?;
+            write("Cargo.toml", crate_manifest(req, author.as_deref()))?;
+            write("src/lib.rs", native_source(req, &capability_id, author.as_deref()))?;
+            write("build.ps1", build_script(req, author.as_deref()))?;
             // The artefact beside `extension.json` is the thing the host
             // loads, so it is committed; cargo's own tree is not.
             write(
@@ -225,7 +274,7 @@ pub fn scaffold_extension(req: &ScaffoldRequest) -> Result<ScaffoldReport, ExtHo
             )
         }
         BackendKind::Process => {
-            write("mod.py", process_child(req, &capability_id))?;
+            write("mod.py", process_child(req, &capability_id, author.as_deref()))?;
             (
                 String::from("chmod +x mod.py   # on Windows the `.py` association is enough"),
                 vec![
@@ -256,6 +305,12 @@ pub fn scaffold_extension(req: &ScaffoldRequest) -> Result<ScaffoldReport, ExtHo
     write("extension.json", format!("{manifest_json}\n"))?;
 
     let mut next_steps = next_steps;
+    if author.is_none() {
+        next_steps.push(
+            "licence: no author was set, so generated files carry only the Apache-2.0/SPDX lines and no copyright holder — re-scaffold with --author \"<your name>\" (or edit the headers, extension.json authors, and Cargo.toml) before distributing; the files are yours, not Project Blackbird's"
+                .to_string(),
+        );
+    }
     if build_command.is_empty() {
         next_steps.retain(|s| !s.starts_with("blackbird ext build"));
     }
@@ -281,10 +336,15 @@ pub fn native_artifact_name(stem: &str) -> String {
     }
 }
 
-fn declarative_pack(req: &ScaffoldRequest, capability_id: &str) -> String {
+fn declarative_pack(req: &ScaffoldRequest, capability_id: &str, author: Option<&str>) -> String {
     let pack = serde_json::json!({
         "license": "Apache-2.0",
-        "attribution": "Kalpajit Bepary — Project Blackbird (Vayu Dynamics) https://github.com/Vayu-Dynamics/Blackbird — retain this notice in modified copies.",
+        "attribution": match author {
+            Some(author) => format!("{author} — retain this notice in modified copies."),
+            None => "Generated by `blackbird ext scaffold`; set an author before \
+                     distributing — retain this notice in modified copies."
+                .to_string(),
+        },
         "description": req.description.clone().unwrap_or_else(|| {
             format!("{} — generated by `blackbird ext scaffold`", req.id)
         }),
@@ -298,12 +358,9 @@ fn declarative_pack(req: &ScaffoldRequest, capability_id: &str) -> String {
     serde_json::to_string_pretty(&pack).unwrap_or_else(|_| "{}".to_string()) + "\n"
 }
 
-fn rune_module(req: &ScaffoldRequest, capability_id: &str) -> String {
+fn rune_module(req: &ScaffoldRequest, capability_id: &str, author: Option<&str>) -> String {
     format!(
-        r#"// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
-// Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
-// and the NOTICE attribution in modified copies.
-// SPDX-License-Identifier: Apache-2.0
+        r#"{header}
 
 // {id} — generated by `blackbird ext scaffold`.
 //
@@ -332,19 +389,27 @@ pub fn main() {{
 }}
 "#,
         id = req.id,
-        capability_id = capability_id
+        capability_id = capability_id,
+        header = license_header(author, "//")
     )
 }
 
-fn crate_manifest(req: &ScaffoldRequest) -> String {
+fn crate_manifest(req: &ScaffoldRequest, author: Option<&str>) -> String {
     let stem = req.stem();
+    let authors_line = match author {
+        Some(author) => format!(
+            "authors = [\"{}\"]\n",
+            author.replace('\\', "\\\\").replace('"', "\\\"")
+        ),
+        None => String::new(),
+    };
     format!(
         r#"[package]
 name = "{stem}"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-
+{authors_line}
 # An empty `[workspace]` detaches this crate from any workspace above it. A
 # scaffold written into `extensions/<id>` in this repository would otherwise
 # be claimed by the root manifest and fail with "package believes it's in a
@@ -364,11 +429,12 @@ crate-type = ["cdylib"]
 # compiles in about a second rather than pulling the solver stack in.
 blackbird-ext-abi = {{ path = "{abi}" }}
 "#,
-        abi = req.abi_dep()
+        abi = req.abi_dep(),
+        authors_line = authors_line
     )
 }
 
-fn native_source(req: &ScaffoldRequest, capability_id: &str) -> String {
+fn native_source(req: &ScaffoldRequest, capability_id: &str, author: Option<&str>) -> String {
     let wasm = req.backend == BackendKind::Wasm;
     let export_macro = if wasm {
         "export_wasm_extension"
@@ -399,10 +465,7 @@ fn native_source(req: &ScaffoldRequest, capability_id: &str) -> String {
         ),
     };
     format!(
-        r#"// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
-// Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
-// and the NOTICE attribution in modified copies.
-// SPDX-License-Identifier: Apache-2.0
+        r#"{header}
 
 //! {id} — generated by `blackbird ext scaffold`.
 //!
@@ -445,7 +508,8 @@ fn handle(capability: &str, args: &[u8]) -> Result<Vec<u8>, String> {{
 "#,
         id = req.id,
         exported_shape = exported_shape,
-        export_macro = export_macro
+        export_macro = export_macro,
+        header = license_header(author, "//")
     )
 }
 
@@ -454,7 +518,7 @@ fn handle(capability: &str, args: &[u8]) -> Result<Vec<u8>, String> {{
 /// Written with CRLF endings, which is what `.editorconfig` requires of a
 /// `.ps1` in this repository, and what Windows PowerShell expects from a
 /// script with no BOM.
-fn build_script(req: &ScaffoldRequest) -> String {
+fn build_script(req: &ScaffoldRequest, author: Option<&str>) -> String {
     let wasm = req.backend == BackendKind::Wasm;
     let artifact = if wasm {
         "mod.wasm".to_string()
@@ -468,10 +532,7 @@ fn build_script(req: &ScaffoldRequest) -> String {
         format!("target/release/{artifact}")
     };
     let text = format!(
-        r#"# Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
-# Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
-# and the NOTICE attribution in modified copies.
-# SPDX-License-Identifier: Apache-2.0
+        r#"{header}
 
 # Builds {artifact} where extension.json expects it.
 #
@@ -486,18 +547,16 @@ if (-not (Test-Path $out)) {{
 }}
 Copy-Item $out (Join-Path $PSScriptRoot '{artifact}') -Force
 Write-Host "built {artifact}"
-"#
+"#,
+        header = license_header(author, "#")
     );
     text.replace('\n', "\r\n")
 }
 
-fn process_child(req: &ScaffoldRequest, capability_id: &str) -> String {
+fn process_child(req: &ScaffoldRequest, capability_id: &str, author: Option<&str>) -> String {
     format!(
         r#"#!/usr/bin/env python3
-# Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
-# Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
-# and the NOTICE attribution in modified copies.
-# SPDX-License-Identifier: Apache-2.0
+{header}
 
 """{id} — generated by `blackbird ext scaffold`.
 
@@ -534,7 +593,8 @@ def main():
 if __name__ == "__main__":
     main()
 "#,
-        id = req.id
+        id = req.id,
+        header = license_header(author, "#")
     )
 }
 
@@ -584,6 +644,7 @@ mod tests {
                 out_dir: dir.clone(),
                 description: None,
                 abi_path: None,
+                author: None,
             };
             // The file the host will actually open. A native `cdylib` is
             // `libfoo.so` on Linux and `foo.dll` on Windows, so the expected
@@ -644,6 +705,7 @@ mod tests {
             out_dir: dir.clone(),
             description: None,
             abi_path: None,
+            author: None,
         };
         let err = scaffold_extension(&req).unwrap_err().to_string();
         assert!(err.contains("sealed core invariant"), "{err}");
@@ -663,6 +725,7 @@ mod tests {
             out_dir: dir.clone(),
             description: None,
             abi_path: None,
+            author: None,
         };
         assert!(scaffold_extension(&req)
             .unwrap_err()
@@ -689,6 +752,7 @@ mod tests {
             out_dir: dir.clone(),
             description: None,
             abi_path: Some("../abi".to_string()),
+            author: None,
         };
         scaffold_extension(&req).unwrap();
         let cargo = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
@@ -697,10 +761,12 @@ mod tests {
         assert!(cargo.contains(r#"license = "Apache-2.0""#), "{cargo}");
         let src = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
         assert!(src.contains("export_extension!(handle)"), "{src}");
-        assert!(src.starts_with("// Copyright (c) 2026 Kalpajit Bepary"), "{src}");
+        assert!(src.starts_with("// Licensed under the Apache License"), "{src}");
+        assert!(!src.contains("Kalpajit Bepary"), "{src}");
         assert!(src.contains("SPDX-License-Identifier: Apache-2.0"), "{src}");
         let build = std::fs::read_to_string(dir.join("build.ps1")).unwrap();
-        assert!(build.starts_with("# Copyright (c) 2026 Kalpajit Bepary"), "{build}");
+        assert!(build.starts_with("# Licensed under the Apache License"), "{build}");
+        assert!(!build.replace("\r\n", "").contains('\n'), "build.ps1 must be CRLF throughout");
         assert!(src.contains("user.native.demo.main"), "{src}");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -721,6 +787,7 @@ mod tests {
             out_dir: dir.clone(),
             description: None,
             abi_path: Some("../abi".to_string()),
+            author: None,
         };
         scaffold_extension(&req).unwrap();
         let src = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
@@ -736,4 +803,90 @@ mod tests {
         assert!(src.contains("bb_alloc` / `bb_invoke` pair"), "{src}");
         std::fs::remove_dir_all(&dir).ok();
     }
+    fn req_with_author(dir: PathBuf, backend: BackendKind, author: Option<&str>) -> ScaffoldRequest {
+        ScaffoldRequest {
+            id: "user.author.demo".to_string(),
+            name: None,
+            backend,
+            kind: CapabilityKind::McpTool,
+            mode: CapabilityMode::Add,
+            target: None,
+            out_dir: dir,
+            description: None,
+            abi_path: None,
+            author: author.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_named_author_owns_the_scaffolded_extension() {
+        for backend in [
+            BackendKind::Declarative,
+            BackendKind::Rune,
+            BackendKind::Native,
+            BackendKind::Process,
+        ] {
+            let dir = temp("author");
+            let req = req_with_author(dir.clone(), backend, Some("Ada Lovelace"));
+            let report = scaffold_extension(&req).unwrap();
+            let manifest = ExtensionManifest::from_json_str(
+                &std::fs::read_to_string(&report.manifest).unwrap(),
+                "extension.json",
+            )
+            .unwrap();
+            assert_eq!(manifest.authors, vec!["Ada Lovelace".to_string()]);
+            assert!(
+                !report.next_steps.iter().any(|s| s.starts_with("licence:")),
+                "{:?}",
+                report.next_steps
+            );
+            for rel in ["pack.json", "mod.rn", "src/lib.rs", "build.ps1", "mod.py", "Cargo.toml"] {
+                let path = dir.join(rel);
+                if path.is_file() {
+                    let body = std::fs::read_to_string(&path).unwrap();
+                    assert!(!body.contains("Kalpajit Bepary"), "{rel}: {body}");
+                    if rel != "Cargo.toml" && rel != "pack.json" {
+                        assert!(body.contains("Copyright (c) 2026 Ada Lovelace."), "{rel}: {body}");
+                    }
+                }
+            }
+            if backend == BackendKind::Native {
+                let cargo = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+                assert!(cargo.contains(r#"authors = ["Ada Lovelace"]"#), "{cargo}");
+            }
+            if backend == BackendKind::Declarative {
+                let pack = std::fs::read_to_string(dir.join("pack.json")).unwrap();
+                assert!(pack.contains("Ada Lovelace"), "{pack}");
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn an_unset_author_stamps_nobody_and_is_told_to_set_one() {
+        let dir = temp("noauthor");
+        let req = req_with_author(dir.clone(), BackendKind::Rune, None);
+        let report = scaffold_extension(&req).unwrap();
+        let body = std::fs::read_to_string(dir.join("mod.rn")).unwrap();
+        assert!(body.starts_with("// Licensed under the Apache License"), "{body}");
+        assert!(!body.contains("Copyright"), "{body}");
+        assert!(
+            report.next_steps.iter().any(|s| s.starts_with("licence: no author was set")),
+            "{:?}",
+            report.next_steps
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_author_with_a_newline_or_empty_name_is_refused() {
+        for bad in ["Ada\nLovelace", "  ", "Ada\u{7}"] {
+            let dir = temp("badauthor");
+            let req = req_with_author(dir.clone(), BackendKind::Rune, Some(bad));
+            let err = scaffold_extension(&req).unwrap_err().to_string();
+            assert!(err.contains("author must be"), "{err}");
+            assert!(!dir.exists(), "a refused scaffold must not leave a directory");
+        }
+    }
+
 }

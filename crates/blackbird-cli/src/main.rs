@@ -777,6 +777,9 @@ enum ExtCommands {
         /// One-line description for the manifest
         #[arg(long)]
         description: Option<String>,
+        /// Copyright holder named in the manifest, crate and headers
+        #[arg(long)]
+        author: Option<String>,
         /// Overwrite an existing `extension.json`
         #[arg(long)]
         force: bool,
@@ -7885,6 +7888,7 @@ fn cmd_ext(action: ExtCommands, flags: &ExtFlags) -> Result<()> {
             target,
             name,
             description,
+            author,
             force,
         } => cmd_ext_scaffold(
             &id,
@@ -7895,6 +7899,7 @@ fn cmd_ext(action: ExtCommands, flags: &ExtFlags) -> Result<()> {
             target,
             name,
             description,
+            author,
             force,
         ),
         ExtCommands::Build {
@@ -8044,6 +8049,7 @@ fn cmd_ext_scaffold(
     target: Option<String>,
     name: Option<String>,
     description: Option<String>,
+    author: Option<String>,
     force: bool,
 ) -> Result<()> {
     let backend = BackendKind::parse(backend).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -8073,6 +8079,7 @@ fn cmd_ext_scaffold(
         out_dir,
         description,
         abi_path: None,
+        author,
     };
     let report = blackbird_ext_host::scaffold_extension(&req).map_err(|e| anyhow::anyhow!("{e}"))?;
     println!("{}", serde_json::to_string_pretty(&report)?);

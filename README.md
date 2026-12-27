@@ -12,7 +12,7 @@
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" />
   <img alt="Rust 1.98.1" src="https://img.shields.io/badge/rust-1.98.1-orange.svg" />
   <img alt="Workspace: 21 crates" src="https://img.shields.io/badge/crates-21-2f81f7.svg" />
-  <img alt="Strict breadth: 74.4%" src="https://img.shields.io/badge/strict%20breadth-74.4%25%20(58%2F78)-2ea44f.svg" />
+  <img alt="Strict breadth: 73.1%" src="https://img.shields.io/badge/strict%20breadth-73.1%25%20(57%2F78)-2ea44f.svg" />
   <img alt="Weighted breadth: 81.4%" src="https://img.shields.io/badge/weighted%20breadth-81.4%25%20(63.5%2F78)-1f6feb.svg" />
   <img alt="Platforms: Windows & Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-555555.svg" />
 </p>
@@ -27,7 +27,7 @@
 - **Clean-room, literature-backed solvers:** Algorithms are implemented from open published papers (Drela 1989, Lehmann 2022, Ginzburg et al., Guo et al., Smagorinsky 1963 / Lilly 1967, Roache GCI) — never copied from GPL or non-commercial projects.
 - **Strict oracle boundary:** External GPL/LGPL tools (**Gmsh**, **FreeCAD**, **CalculiX**, **SU2**, **OpenFOAM**, **XFOIL**, **AVL**) run solely as separate child processes communicating via files. None are linked or vendored.
 - **Fail loudly, never guess:** Unknown units, non-watertight meshes, out-of-range Mach numbers, missing provenance, or unphysical inputs return structured errors naming the offending field.
-- **Built for modest hardware:** Runs on discrete GPUs (RTX 3050 6 GB baseline with a 5,000 MB hard VRAM ceiling), integrated graphics, or CPU-only headless CI machines.
+- **Built for modest hardware:** Headless CPU solvers need no GPU; the GUI and GPU LBM paths need a wgpu/Vulkan/DX12 adapter (RTX 3050 6 GB baseline, 5,000 MB hard VRAM ceiling; measured on a Dell G15 5530, integrated-graphics performance unmeasured).
 - **Agent-native & scriptable:** Every solver is reachable through one Rust library API, a JSON CLI (`blackbird`), an MCP server (`blackbird-mcp`), a persistent daemon (`blackbird-d`), and a sandboxed Rune scripting runtime.
 
 > **New here?** Start with the 5-minute quickstart: [`docs/ALPHA_QUICKSTART.md`](docs/ALPHA_QUICKSTART.md) (Windows zip via `scripts\package-alpha.ps1`, Linux tarball via `scripts/package-alpha.sh`).
@@ -45,9 +45,9 @@ _Measured directly from `main` (`c2b82b0`) and [`docs/MODULE_MAP.md`](docs/MODUL
 | Rust source files | **260** | `git ls-files -- '*.rs'` |
 | Lines of Rust | **275,001** | tracked `.rs` files |
 | WGSL compute & render shaders | **6** (**2,354 lines**) | `git ls-files -- '*.wgsl'` |
-| Code files passing Apache-2.0 header check | **284 / 284** | `scripts/apply_license_headers.py --check` |
+| Code files passing Apache-2.0 header check | **285 / 285** | `scripts/apply_license_headers.py --check` |
 | Tracked breadth modules | **78** | [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md) |
-| Modules `DONE` / `PARTIAL` / `MISSING` | **58 / 11 / 9** | [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md) |
+| Modules `DONE` / `PARTIAL` / `MISSING` | **57 / 13 / 8** | [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md) |
 
 ---
 
@@ -56,10 +56,10 @@ _Measured directly from `main` (`c2b82b0`) and [`docs/MODULE_MAP.md`](docs/MODUL
 _Source of truth: [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md) (reproducible via §4 PowerShell snippet). "DONE" measures gated breadth, **not** accuracy parity with ANSYS or CATIA._
 
 ```text
-Strict Breadth   (DONE / 78)               [███████████████░░░░░]  74.4%  (58 / 78)
+Strict Breadth   (DONE / 78)               [██████████████░░░░░░]  73.1%  (57 / 78)
 Weighted Breadth ((DONE + 0.5×PARTIAL)/78) [████████████████░░░░]  81.4%  (63.5 / 78)
-In Progress      (PARTIAL / 78)            [███░░░░░░░░░░░░░░░░░]  14.1%  (11 / 78)
-Still Left       (MISSING / 78)            [██░░░░░░░░░░░░░░░░░░]  11.5%  (9 / 78)
+In Progress      (PARTIAL / 78)            [███░░░░░░░░░░░░░░░░░]  16.7%  (13 / 78)
+Still Left       (MISSING / 78)            [██░░░░░░░░░░░░░░░░░░]  10.3%  (8 / 78)
 ```
 
 ### Honest Accuracy Gate Status
@@ -184,20 +184,19 @@ flowchart TB
 
 | Domain | Done | Partial | Missing | Highlights |
 |---|---:|---:|---:|---|
-| **A. CAD & Geometry** | 10 | 2 | 1 | Parametric bodies, STL/PLY/OBJ/3MF/glTF/GLB, repair, 2D sketcher, feature tree, mates, vehicle builder, 3-view SVG; STEP (`A4`) & B-rep edits (`A5`) partial |
+| **A. CAD & Geometry** | 10 | 3 | 0 | Parametric bodies, STL/PLY/OBJ/3MF/glTF/GLB, repair, 2D sketcher, feature tree, mates, vehicle builder, 3-view SVG; STEP (`A4`) & B-rep edits (`A5`) partial |
 | **B. Meshing & Exchange** | 5 | 1 | 1 | Structured meshes, external Gmsh + `MeshReceipt`, VTK/VTU verified externally (`B5`), units contract, named selections |
 | **C. Aero & Fluids** | 13 | 4 | 4 | Panel 2D, VLM + AVL import, viscous VLM, BEMT propwash, unsteady stall, Dryden gust, GPU LBM proofs, 1D compressible, CHT, acoustics, FSI |
 | **D. Structures & Dynamics** | 12 | 0 | 1 | Linear static FEA, modal, thermal, buckling, fatigue, fracture, nonlinear, explicit, composites, SIMP topology, rigid bodies, suspension, terrain |
-| **E. Electromagnetics & Circuits** | 4 | 0 | 1 | 2D/3D magnetostatics, eddy currents, SPICE-style MNA circuits |
+| **E. Electromagnetics & Circuits** | 3 | 1 | 1 | 2D/3D magnetostatics, eddy currents, SPICE-style MNA circuits |
 | **F. Optimization & Design** | 3 | 0 | 1 | Design studies (wing + non-wing), LHS/RBF/NSGA-II |
 | **G. Platform, Workflow & UX** | 11 | 4 | 0 | CLI (~40 subcommands), Rune sandbox, MCP server, daemon, extensions (5 backends), local VCS, materials, weather, live steppers |
-| **Total** | **58** | **11** | **9** | **74.4% strict · 81.4% weighted** |
+| **Total** | **57** | **13** | **8** | **73.1% strict · 81.4% weighted** |
 
-### Planned / Not Yet Implemented (9 `MISSING` Modules)
+### Planned / Not Yet Implemented (8 `MISSING` Modules)
 
 | ID | Module | Domain | Current State |
 |---|---|---|---|
-| `A13` | Interactive CAD modelling UI (full sketch/edit workspace) | CAD | Partial bracket workbench exists; full CAD editor not built |
 | `B4` | Conforming CGNS / HDF5 import & export | Meshing | Deferred (`hdf5` banned by policy) |
 | `C14` | 2D/3D compressible shock-capturing CFD | Fluids | 1D Euler library + CLI seam exists (`C13`) |
 | `C19` | Mesh-coupled aeroelasticity / loads transfer | Fluids | Typical-section FSI only (`C17`) |

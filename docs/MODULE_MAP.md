@@ -21,9 +21,9 @@
 _Counts computed from the table below (rows = modules; see §4 for the command)._
 
 - **Modules total**: 78
-- **DONE**: 58  ·  **PARTIAL**: 11  ·  **MISSING**: 9
-- **Strict breadth (DONE / total)**: 74.4% (58 / 78)
-- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 81.4% (63.5 / 78) — crossed 80% on 2026-12-24 (A3 glTF import, C5 viscous VLM, F4 parametric beyond wing); C4 AVL multi-surface import + B5 VTK/VTU external verification 2026-12-25
+- **DONE**: 57  ·  **PARTIAL**: 13  ·  **MISSING**: 8
+- **Strict breadth (DONE / total)**: 73.1% (57 / 78)
+- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 81.4% (63.5 / 78) — crossed 80% on 2026-12-24 (A3 glTF import, C5 viscous VLM, F4 parametric beyond wing); C4 AVL multi-surface import + B5 VTK/VTU external verification 2026-12-25. Counts corrected 2026-12-27: A13 MISSING→PARTIAL (sketch editor exists) and E4 DONE→PARTIAL (library-only per legend); weighted score unchanged, strict score corrected
 - **Verified accuracy gates currently red**: S2 Ladson RANS drag
   (+45.6 counts vs 5 at 112,640 cells; ~17 h to close), S3 RANS grid study
   (14.86% → 10.80% vs < 3%), S4 GPU-LBM cylinder drag (finest Cd 1.0954,
@@ -51,7 +51,7 @@ breadth works today"); the strict number is the honest "done" count.
 | A10 | Airfoil geometry (NACA 4-digit, UIUC `.dat`, Kulfan CST) | DONE | `blackbird-core` (`airfoil`) | used by panel solver, `polar`, and the `blackbird-cad` wing loft (single source, no duplicate section formulas); crate tests |
 | A11 | Vehicle builder (drone / airplane / blueprint stations): GLB + STL + mass report | DONE | `blackbird-cad` (`vehicles.rs`), `blackbird-cli` `vehicle` | 23 vehicle-module tests (114 cad lib tests); P1 `glb_materials_emit_metallic_and_alpha_blend`; `vehicle` CLI. F10/F11 drone slice: `DroneParams` adds `shell_thickness_m` + component mass estimates (`battery_mass_kg`, `flight_controller_mass_kg`, `esc_mass_kg`, `motor_mass_kg`) with stated defaults; `drone_mass_estimate` reports hollow-shell mass (mesh surface area x thickness x density) plus component breakdown, labelled **estimate, not weighed hardware**, named `mass_implausible_for_size` warning, and CG; default drone total drops from 3.587 kg solid to a sane small-drone estimate (< 2 kg; 1.625 kg at density 2700 in MCP gate). Rotor phases now align (blades along X) and `expected_bbox` matches the measured box per axis within `VEHICLE_BBOX_TOLERANCE_M` (0.005 m); `bbox_gate` reports a failing difference by name (`bbox_out_of_tolerance`, failed axes). Gates `drone_mass_model_is_sane_and_breakdown_sums_to_total`, `thinner_drone_shell_is_lighter_and_implausible_mass_warns`, `drone_bbox_gate_passes_default_and_fails_wrong_expectation_by_name`; CLI integration updated. Estimates only; S2/S3/S4 unchanged. |
 | A12 | 3-view orthographic drawing (SVG) | DONE | `blackbird-cad`, `vehicle --drawing` | cad crate tests |
-| A13 | Interactive CAD modelling UI (sketch/edit in GUI) | MISSING | — | GUI is viewport + panels; no interactive CAD editor |
+| A13 | Interactive CAD modelling UI (sketch/edit in GUI) | PARTIAL | `blackbird-ui` | Interactive parametric sketch editor (`sketch_view.rs` over `blackbird_cad::sketch_editor`) + CAD workspace (`cad_workspace.rs`, `sketch.edit`/`feature.add` actions); PARTIAL because viewport picking hits display-mesh triangles and exact B-rep face picking / curved-wire preview are incomplete (`docs/KNOWN_LIMITATIONS.md` §2) |
 
 ### B. Meshing & exchange formats
 
@@ -116,7 +116,7 @@ breadth works today"); the strict number is the honest "done" count.
 | E1 | 2D magnetostatics FEM (Tri3) + Lorentz force | DONE | `blackbird-emag` | `emag_suite` 5 tests + 7 lib tests; `multiphysics emag` |
 | E2 | Eddy-current skin depth & loss | DONE | `blackbird-emag` | `emag_suite` scaling + refusal tests |
 | E3 | 3D magnetostatics (hex8 scalar potential) | DONE | `blackbird-emag` | two-layer slab test + convergence test |
-| E4 | Circuit MNA / SPICE (DC, transient, AC; diode, BJT, MOSFET, op-amp, logic gates) | DONE | `blackbird-circuit` | 42 lib tests; library only (no CLI subcommand) |
+| E4 | Circuit MNA / SPICE (DC, transient, AC; diode, BJT, MOSFET, op-amp, logic gates) | PARTIAL | `blackbird-circuit` | 42 lib tests; library + guided `scenario motor-esc` only — no general circuit CLI subcommand, so PARTIAL per the legend's library-only rule |
 | E5 | Full-wave / antenna EM | MISSING | — | — |
 
 ### F. Optimisation & design exploration
@@ -136,7 +136,7 @@ breadth works today"); the strict number is the honest "done" count.
 | G2 | Rune scripting sandbox (budgets, `script check/fmt`, 8 modules) | DONE | `blackbird-script` | `scripting_suite` 21 tests |
 | G3 | MCP server (stdio + HTTP JSON-RPC) | DONE | `blackbird-mcp` | 40 lib tests + `http` gates; bearer token for non-loopback |
 | G4 | Headless daemon + persistent job queue + cooperative cancellation | DONE | `blackbird-daemon` | 17 tests; `blackbird-d` |
-| G5 | GUI viewport / workbench / panels | PARTIAL | `blackbird-ui` | built (`eframe`/`egui-wgpu`); probes + screenshots; Solve Current Scene runs the current scene through `run_scene` (receipt into Results/Cp, named refusals), Agent tab shows launcher selection + pending proposal approve/reject + dispatched-action log — headless-tested slice F, GUI screenshot pending; rocket/drone are first-class scene components (core kinds mirroring CAD params, viewport bodies via `build_rocket`/`build_drone_mesh`, outliner + inspector parametric editing with transactional refusals, `aircraft build`/MCP `aircraft.build` + CLI `cad build rocket|drone` + `cad inspect`/`cad render`; no solver consumes rocket/drone — preflight/results name them not-modelled, Barrowman CP stays an estimate); no pixel oracle; no interactive CAD editor |
+| G5 | GUI viewport / workbench / panels | PARTIAL | `blackbird-ui` | built (`eframe`/`egui-wgpu`); probes + screenshots; Solve Current Scene runs the current scene through `run_scene` (receipt into Results/Cp, named refusals), Agent tab shows launcher selection + pending proposal approve/reject + dispatched-action log — headless-tested slice F, GUI screenshot pending; rocket/drone are first-class scene components (core kinds mirroring CAD params, viewport bodies via `build_rocket`/`build_drone_mesh`, outliner + inspector parametric editing with transactional refusals, `aircraft build`/MCP `aircraft.build` + CLI `cad build rocket|drone` + `cad inspect`/`cad render`; no solver consumes rocket/drone — preflight/results name them not-modelled, Barrowman CP stays an estimate); no pixel oracle; interactive CAD editing is the A13 sketch editor/workspace (PARTIAL, see A13) |
 | G6 | Extensions / mods (5 backends, 56 first-party slots, hot reload, sealed targets) | DONE | `blackbird-ext-abi`, `blackbird-ext-host` | 38 `mods_gates`; `docs/KERNEL_MODS.md` |
 | G7 | Local versioning (content-addressed store, branches, diff, merge, fsck) | DONE | `blackbird-vcs` | 20 acceptance tests; `vcs` CLI |
 | G8 | Remote compute (worker, client, verified receipts, Colab notebook generator) | PARTIAL | `blackbird-remote` | built + 7 loopback tests on Windows; Colab notebook not executed on Colab; experimental limits stated |
@@ -150,7 +150,7 @@ breadth works today"); the strict number is the honest "done" count.
 
 ## 3. What the 80%-by-June-2027 set is
 
-Today the weighted score is **81.4%** (58 DONE, 11 PARTIAL, 9 MISSING out of
+Today the weighted score is **81.4%** (57 DONE, 13 PARTIAL, 8 MISSING out of
 78), crossing the **≥ 80% weighted** line on 2026-12-24 via A3, C5 and F4
 (each PARTIAL→DONE is +0.64%), with C4 and B5 following on 2026-12-25. With the weighted score
 as the planning measure, the shortest honest path to **≥ 80% weighted**
@@ -183,7 +183,8 @@ is the following named set — in this order:
 Deliberately **not** in the 80% set before June 2027: 2D/3D compressible
 CFD (C14), mesh-coupled FSI (C19), scale-resolving RANS (C20), multiphase
 (C21), full-wave EM (E5), adjoint optimisation (F3), conforming CGNS (B4),
-interactive CAD UI (A13), crash simulation (D13).
+completing the interactive CAD UI to DONE (A13, currently PARTIAL), crash
+simulation (D13).
 
 ## 4. Reproduce the counts
 

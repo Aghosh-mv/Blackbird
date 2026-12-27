@@ -9,7 +9,7 @@
 //! Single source of truth shared by UI, CLI, MCP and daemon: a
 //! [`LauncherSelection`] (persisted as `launcher.json`) names a profile and
 //! the enabled module ids from the static [`MODULE_REGISTRY`], which mirrors
-//! `docs/MODULE_MAP.md` (78 modules: 58 DONE / 11 PARTIAL / 9 MISSING; the
+//! `docs/MODULE_MAP.md` (78 modules: 57 DONE / 13 PARTIAL / 8 MISSING; the
 //! S2/S3/S4 red gates stay red here too). Dependency closure auto-enables
 //! prerequisites *with a stated reason*; unknown ids are refused by name.
 //!
@@ -77,7 +77,7 @@ impl LauncherModule {
         if self.status == ModuleStatus::Missing {
             0.0
         } else {
-            (FULL_BINARY_MB - KERNEL_BASE_MB) / 69.0
+            (FULL_BINARY_MB - KERNEL_BASE_MB) / 70.0
         }
     }
 }
@@ -108,7 +108,7 @@ pub static MODULE_REGISTRY: &[LauncherModule] = &[
     m("A10", "Airfoil geometry (NACA 4-digit, UIUC `.dat`, Kulfan CST)", Done, "blackbird-core", None),
     m("A11", "Vehicle builder (drone / airplane / blueprint stations): GLB + STL + mass report", Done, "blackbird-cad", None),
     m("A12", "3-view orthographic drawing (SVG)", Done, "blackbird-cad", None),
-    m("A13", "Interactive CAD modelling UI (sketch/edit in GUI)", Missing, "—", None),
+    m("A13", "Interactive CAD modelling UI (sketch/edit in GUI)", Partial, "blackbird-ui", None),
     m("B1", "Code-built structured meshes (RANS step/channel, LBM lattices)", Done, "blackbird-solvers", None),
     m("B2", "External Gmsh meshing from scene mesh spec + `MeshReceipt`", Done, "blackbird-structures", None),
     m("B3", "Gmsh `.msh` v2 import into FVM RANS (S1 letter)", Partial, "blackbird-solvers", None),
@@ -153,7 +153,7 @@ pub static MODULE_REGISTRY: &[LauncherModule] = &[
     m("E1", "2D magnetostatics FEM (Tri3) + Lorentz force", Done, "blackbird-emag", None),
     m("E2", "Eddy-current skin depth & loss", Done, "blackbird-emag", None),
     m("E3", "3D magnetostatics (hex8 scalar potential)", Done, "blackbird-emag", None),
-    m("E4", "Circuit MNA / SPICE (DC, transient, AC; diode, BJT, MOSFET, op-amp, logic gates)", Done, "blackbird-circuit", None),
+    m("E4", "Circuit MNA / SPICE (DC, transient, AC; diode, BJT, MOSFET, op-amp, logic gates)", Partial, "blackbird-circuit", None),
     m("E5", "Full-wave / antenna EM", Missing, "—", None),
     m("F1", "Design studies (sweep / Latin hypercube on wing planform)", Done, "blackbird-core", None),
     m("F2", "NSGA-II + LHS + RBF surrogate", Done, "blackbird-opt", None),
@@ -670,9 +670,9 @@ mod tests {
     fn registry_mirrors_module_map_counts() {
         assert_eq!(MODULE_REGISTRY.len(), 78);
         let count = |s: ModuleStatus| MODULE_REGISTRY.iter().filter(|m| m.status == s).count();
-        assert_eq!(count(ModuleStatus::Done), 58);
-        assert_eq!(count(ModuleStatus::Partial), 11);
-        assert_eq!(count(ModuleStatus::Missing), 9);
+        assert_eq!(count(ModuleStatus::Done), 57);
+        assert_eq!(count(ModuleStatus::Partial), 13);
+        assert_eq!(count(ModuleStatus::Missing), 8);
         // Red gates stay red and partial.
         for id in ["C10", "C11"] {
             let m = module_by_id(id).unwrap();
@@ -693,7 +693,7 @@ mod tests {
             }
         }
         let everything = LauncherSelection::from_profile(LauncherProfile::Everything).unwrap();
-        assert_eq!(everything.enabled_modules.len(), 69);
+        assert_eq!(everything.enabled_modules.len(), 70);
         let kernel = LauncherSelection::from_profile(LauncherProfile::KernelOnly).unwrap();
         assert!(kernel.enabled_modules.is_empty());
         assert_eq!(kernel.summary().boot_profile, "core");
@@ -719,8 +719,8 @@ mod tests {
             LauncherError::UnknownModule("Z9".into())
         );
         assert_eq!(
-            LauncherSelection::from_ids(LauncherProfile::Custom, ["A13".into()]).unwrap_err(),
-            LauncherError::MissingModule("A13".into())
+            LauncherSelection::from_ids(LauncherProfile::Custom, ["B4".into()]).unwrap_err(),
+            LauncherError::MissingModule("B4".into())
         );
     }
 
@@ -732,7 +732,7 @@ mod tests {
         assert_eq!(sel.selection_hash(), back.selection_hash());
         assert_eq!(sel.selection_hash().len(), 64);
         // Hand-edited file with a MISSING id is refused, not smuggled.
-        let bad = sel.to_json().replace("\"A1\"", "\"A13\"");
+        let bad = sel.to_json().replace("\"A1\"", "\"B4\"");
         assert!(LauncherSelection::from_json(&bad).is_err());
     }
 

@@ -109,7 +109,7 @@ Do not run the full suite for a docs-only change.
 
 ## 4. Non-negotiable rules
 
-1. **Licence**: Apache-2.0 single licence. `license = "Apache-2.0"` in `[workspace.package]`, `license.workspace = true` in every crate, full text in `LICENSE`, attribution in `NOTICE`. Everyone may use/edit/redistribute (incl. commercially); copyright headers + `NOTICE` attribution to Kalpajit Bepary — Project Blackbird (Vayu Dynamics) must be retained in modified copies and modified files marked (Apache-2.0 §4). New crates use `license.workspace = true`; extensions/scaffold default `Apache-2.0`. Prior releases keep the terms they were distributed under.
+1. **Licence**: Apache-2.0 single licence. `license = "Apache-2.0"` in `[workspace.package]`, `license.workspace = true` in every crate, full text in `LICENSE`, attribution in `NOTICE`. Everyone may use/edit/redistribute (incl. commercially); copyright headers + `NOTICE` attribution to Kalpajit Bepary — Project Blackbird (Vayu Dynamics) must be retained in modified copies and modified files marked (Apache-2.0 §4). New crates use `license.workspace = true`; extensions/scaffold default `Apache-2.0`; scaffolded user mods are author-owned (`--author` names the holder in manifest/crate/headers, unset stamps nobody beyond the Apache/SPDX lines; the header checker accepts that author variant under `extensions/**` only). Prior releases keep the terms they were distributed under.
 2. **Oracle boundary**: GPL/LGPL tools — SU2, OpenFOAM, OpenLB, waLBerla,
    XFOIL, AVL, Gmsh, FreeCAD — are external validators or separate CLI
    processes only. Never link, vendor, or copy them. Their numbers may be

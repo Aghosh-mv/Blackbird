@@ -71,6 +71,10 @@ try {
 
     $enc = New-Object System.Text.UTF8Encoding($false)
     if ($includeUi) {
+        # Bundled UI fonts are SIL OFL 1.1: ship licence + copyright, fail loudly.
+        New-Item -ItemType Directory -Path (Join-Path $stage "licenses\fonts") -Force | Out-Null
+        Copy-Item -LiteralPath "crates\blackbird-ui\assets\fonts\OFL.txt" -Destination (Join-Path $stage "licenses\fonts\OFL.txt") -ErrorAction Stop
+        Copy-Item -LiteralPath "crates\blackbird-ui\assets\fonts\NOTICE.md" -Destination (Join-Path $stage "licenses\fonts\NOTICE.md") -ErrorAction Stop
         Copy-Item -LiteralPath $uiPath -Destination (Join-Path $stage "blackbird-ui.exe")
         $launch = "@echo off`r`nstart `"`" `"%~dp0blackbird-ui.exe`" %*`r`n"
         [System.IO.File]::WriteAllText((Join-Path $stage "launch-gui.cmd"), $launch, $enc)

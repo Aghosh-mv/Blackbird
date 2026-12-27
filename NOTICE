@@ -19,3 +19,9 @@ files as changed.
 Prior releases: copies distributed under earlier terms (MIT OR
 Apache-2.0, then the short-lived proprietary LICENSE.txt) remain
 governed by the terms accompanying those copies.
+
+Third-party fonts (blackbird-ui only): Inter, IBM Plex Mono, Noto Sans
+Symbols 2 and Noto Sans Math are licensed under the SIL Open Font
+License 1.1, not Apache-2.0. Their copyright notices and the full OFL
+text ship in UI bundles as licenses/fonts/NOTICE.md and
+licenses/fonts/OFL.txt (source: crates/blackbird-ui/assets/fonts/).

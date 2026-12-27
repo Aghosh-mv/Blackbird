@@ -12,10 +12,11 @@ and `AGENTS.md`).
   (`blackbird-mcp`) and GUI (`blackbird-ui`) are adapters over the same
   library APIs. Scripts (`blackbird-script`) orchestrate solves and never run
   inside a solver hot path.
-- **Headless by construction**: every solver path works without a GPU, a
-  display, or the GUI. GUI dependencies exist only in `blackbird-ui`, which is
-  excluded from headless builds. Results go to stdout as JSON; logs go to
-  stderr through `tracing`.
+- **Headless by construction**: the CPU solver paths work without a GPU, a
+  display, or the GUI; the GPU LBM paths (`blackbird-gpu`) need a
+  wgpu/Vulkan/DX12 adapter, as does the GUI. GUI dependencies exist only in
+  `blackbird-ui`, which is excluded from headless builds. Results go to
+  stdout as JSON; logs go to stderr through `tracing`.
 - **Deterministic and replayable**: default seed `0`, canonical SHA-256 scene
   hashing, immutable run receipts, append-only journals, and `float_roundtrip`
   enabled so persisted numbers round-trip bit-exactly.

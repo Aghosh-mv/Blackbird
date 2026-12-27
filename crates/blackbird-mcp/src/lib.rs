@@ -1060,6 +1060,7 @@ fn known_arg_keys(tool: &str, args: &Value) -> Option<&'static [&'static str]> {
             "description",
             "force",
             "abi_path",
+            "author",
         ],
         "ext.build" => &[
             "dir",
@@ -3708,6 +3709,7 @@ impl McpServer {
                     out_dir,
                     description: str_arg(&args, "description")?.map(str::to_string),
                     abi_path: str_arg(&args, "abi_path")?.map(str::to_string),
+                    author: str_arg(&args, "author")?.map(str::to_string),
                 };
                 let report =
                     blackbird_ext_host::scaffold_extension(&req).map_err(|e| e.to_string())?;
@@ -4804,14 +4806,16 @@ mod tests {
         let scaffold = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
             "name":"ext.scaffold","arguments":{
                 "id":"user.mcp.scaffold","backend":"declarative","kind":"solver",
-                "mode":"add","description":"MCP scaffold gate"}}}).to_string();
+                "mode":"add","description":"MCP scaffold gate","author":"Ada Lovelace"}}}).to_string();
         let resp = srv.handle_jsonrpc_line(&scaffold).unwrap();
         assert!(resp.get("error").is_none(), "scaffold: {resp}");
-        assert!(dir
+        let manifest_path = dir
             .join("extensions")
             .join("user.mcp.scaffold")
-            .join("extension.json")
-            .is_file());
+            .join("extension.json");
+        assert!(manifest_path.is_file());
+        let manifest = std::fs::read_to_string(&manifest_path).unwrap();
+        assert!(manifest.contains("\"Ada Lovelace\""), "{manifest}");
 
         // Validation never loads: the directory is valid on its own terms.
         // The server booted before the scaffold, so it names the directory

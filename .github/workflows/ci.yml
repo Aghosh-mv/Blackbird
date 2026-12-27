@@ -31,6 +31,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 scripts/apply_license_headers.py --check
+      - run: test -s LICENSE && test -s NOTICE && test ! -e LICENSE.txt
+      - run: python3 -m unittest scripts.test_apply_license_headers -v
 
   tests:
     name: tests (${{ matrix.os }}, ${{ matrix.group }})
@@ -171,6 +173,8 @@ jobs:
           echo "gui ok: $ui_ver"
           test -f "$stage/blackbird.desktop"
           test -f "$stage/launch-gui.sh"
+          test -f "$stage/licenses/fonts/OFL.txt"
+          test -f "$stage/licenses/fonts/NOTICE.md"
           out="$("$stage/blackbird" run "$stage/examples/first_flight_naca0012.json")"
           echo "$out" | python3 -c 'import json,sys; j=json.load(sys.stdin); assert j["receipt"]["status"]=="completed" and j["receipt"]["solver"]=="panel_2d", j["receipt"]; print("first_flight ok cl=", j["receipt"]["headline_coefficients"]["cl"])'
           out2="$("$stage/blackbird" run "$stage/examples/wing_vlm_re1e6.json")"
@@ -186,6 +190,8 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $uiVer -notmatch '^blackbird-ui ') { throw "gui --version failed: $uiVer" }
           "gui ok: $uiVer"
           if (-not (Test-Path "$stage/launch-gui.cmd")) { throw "launch-gui.cmd missing from stage" }
+          if (-not (Test-Path "$stage/licenses/fonts/OFL.txt")) { throw "licenses/fonts/OFL.txt missing from stage" }
+          if (-not (Test-Path "$stage/licenses/fonts/NOTICE.md")) { throw "licenses/fonts/NOTICE.md missing from stage" }
           $out = & "$stage/blackbird.exe" run "$stage/examples/first_flight_naca0012.json" | Out-String
           if ($LASTEXITCODE -ne 0) { throw "first_flight exited $LASTEXITCODE" }
           $j = $out | ConvertFrom-Json

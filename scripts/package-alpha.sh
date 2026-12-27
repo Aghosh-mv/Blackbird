@@ -70,6 +70,11 @@ done
 
 EXE_BYTES="$(wc -c < "$STAGE/blackbird" | tr -d ' ')"
 if [ "$INCLUDE_UI" = "1" ]; then
+  # Bundled UI fonts are SIL OFL 1.1: ship their licence + copyright.
+  # Fail loudly if missing (unlike the silent-skip licence loop above).
+  mkdir -p "$STAGE/licenses/fonts"
+  cp crates/blackbird-ui/assets/fonts/OFL.txt "$STAGE/licenses/fonts/OFL.txt"
+  cp crates/blackbird-ui/assets/fonts/NOTICE.md "$STAGE/licenses/fonts/NOTICE.md"
   cp "$UI_ABS" "$STAGE/blackbird-ui"
   chmod +x "$STAGE/blackbird-ui"
   UI_BYTES="$(wc -c < "$STAGE/blackbird-ui" | tr -d ' ')"
