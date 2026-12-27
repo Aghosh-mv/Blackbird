@@ -585,6 +585,30 @@ fn scene_validate_and_run_panel_case_deterministically() {
 }
 
 #[test]
+fn run_refuses_ignored_scene_and_token_env_flags_by_name() {
+    let dir = temp_dir("run-ignored-flags");
+    let scene = write(&dir, "scene.json", PANEL_SCENE);
+    let scene_arg = scene.to_str().unwrap();
+    let other = write(&dir, "other.json", PANEL_SCENE);
+    let other_arg = other.to_str().unwrap();
+
+    // --scene only supplies the initial scene for a .rn driver. With a
+    // scene JSON target it used to be silently ignored, solving the
+    // target scene and exiting 0.
+    let out = run(&dir, &["run", scene_arg, "--scene", other_arg]);
+    let err = assert_fails(&out, "run scene JSON with --scene");
+    assert!(err.contains("--scene"), "stderr: {err}");
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+
+    // --token-env only names the remote worker token variable. Without
+    // --remote it used to be silently ignored on a local run.
+    let out = run(&dir, &["run", scene_arg, "--token-env", "BB_TOKEN"]);
+    let err = assert_fails(&out, "run locally with --token-env");
+    assert!(err.contains("--token-env"), "stderr: {err}");
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+}
+
+#[test]
 fn scene_errors_name_the_blocker_and_keep_stdout_parseable() {
     let dir = temp_dir("scene-errors");
 

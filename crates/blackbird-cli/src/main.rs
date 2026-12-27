@@ -4266,12 +4266,31 @@ fn cmd_run(
     remote: RemoteRunOpts<'_>,
     ext_flags: &ExtFlags,
 ) -> Result<()> {
+    let is_rn = target_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("rn"));
+    // Refuse flags this invocation would silently ignore, by name and
+    // before any file is read or anything is solved: --scene only
+    // supplies the initial scene for a .rn driver (with a scene JSON
+    // target the target used to solve and exit 0), and --token-env only
+    // names the remote worker token variable (without --remote a local
+    // run used to drop it). --timeout-s is excluded: its default makes
+    // an explicit value indistinguishable here.
+    if scene_override.is_some() && !is_rn {
+        anyhow::bail!(
+            "--scene supplies the initial scene for a .rn script; it is \
+             not used when running a scene JSON file"
+        );
+    }
+    if remote.token_env.is_some() && remote.host_port.is_none() {
+        anyhow::bail!(
+            "--token-env names the remote worker token variable; pass \
+             --remote HOST:PORT or drop --token-env"
+        );
+    }
     if let Some(host_port) = remote.host_port {
-        if target_file
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("rn"))
-        {
+        if is_rn {
             anyhow::bail!("--remote runs a scene JSON file, not a Rune script");
         }
         return cmd_run_remote(
@@ -4283,11 +4302,7 @@ fn cmd_run(
             remote.timeout_s,
         );
     }
-    if target_file
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("rn"))
-    {
+    if is_rn {
         let source = std::fs::read_to_string(target_file)
             .with_context(|| format!("reading Rune script {}", target_file.display()))?;
         let initial_scene = if let Some(sp) = scene_override {
