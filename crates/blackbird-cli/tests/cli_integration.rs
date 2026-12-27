@@ -4791,3 +4791,90 @@ fn cad_validate_no_write_leaves_directory_unchanged() {
     assert!(v["report_path"].is_null(), "{v}");
     assert!(!dir.join("tet.validation.json").exists());
 }
+
+#[test]
+fn vlm_refuses_ignored_flags_by_name() {
+    let dir = temp_dir("vlm-ignored-flags");
+    let avl = write(
+        &dir,
+        "rect_wing.avl",
+        "Rectangular wing\n0.0\n0 0 0.0\n6.0 1.0 6.0\n0.0 0.0 0.0\nSURFACE\nRectWing\n4 0.0 24 0.0\nYDUPLICATE\n0.0\nSECTION\n0.0 0.0 0.0 1.0 0.0\nNACA\n0012\nSECTION\n0.0 3.0 0.0 1.0 0.0\nNACA\n0012\n",
+    );
+    let avl_arg = avl.to_str().unwrap();
+    let params = write(
+        &dir,
+        "wing.json",
+        r#"{"span_m":6.0,"root_chord_m":1.0,"tip_chord_m":1.0,"thickness_ratio":0.12,"span_stations":8,"chord_points":8}"#,
+    );
+    let params_arg = params.to_str().unwrap();
+
+    // Each flag below used to be silently dropped on the avl/params
+    // paths (and --gust-phase without --gust-amp on the plain path),
+    // exiting 0 with a solve of a different problem than asked.
+    for (args, named) in [
+        (
+            vec!["vlm", "--avl", avl_arg, "--ground-height", "2"],
+            vec!["--avl", "--ground-height"],
+        ),
+        (
+            vec!["vlm", "--avl", avl_arg, "--gust-wavelength", "3"],
+            vec!["--avl", "--gust-wavelength"],
+        ),
+        (
+            vec!["vlm", "--avl", avl_arg, "--gust-phase", "30"],
+            vec!["--avl", "--gust-phase"],
+        ),
+        (
+            vec!["vlm", "--params", params_arg, "--gust-wavelength", "3"],
+            vec!["--params", "--gust-wavelength"],
+        ),
+        (
+            vec!["vlm", "--params", params_arg, "--gust-phase", "30"],
+            vec!["--params", "--gust-phase"],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} should exit 2\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for name in named {
+            assert!(err.contains(name), "{args:?} stderr names {name}: {err}");
+        }
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+
+    // Plain path: --gust-phase without --gust-amp is refused by name
+    // (anyhow ensure, like --gust-wavelength already was).
+    let out = run(&dir, &["vlm", "--gust-phase", "30"]);
+    let err = assert_fails(&out, "vlm --gust-phase without --gust-amp");
+    assert!(err.contains("--gust-phase"), "stderr: {err}");
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+
+    // Positive controls: each path alone, ground effect on params,
+    // and a full gust specification still solve.
+    assert_ok(&run(&dir, &["vlm", "--avl", avl_arg]), "vlm --avl");
+    assert_ok(
+        &run(&dir, &["vlm", "--params", params_arg, "--ground-height", "2"]),
+        "vlm --params --ground-height",
+    );
+    assert_ok(
+        &run(
+            &dir,
+            &[
+                "vlm",
+                "--gust-amp",
+                "2",
+                "--gust-wavelength",
+                "3",
+                "--gust-phase",
+                "30",
+            ],
+        ),
+        "vlm full gust",
+    );
+}

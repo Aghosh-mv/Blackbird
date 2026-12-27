@@ -235,7 +235,7 @@ enum Commands {
     Vlm {
         /// Import an AVL `.avl` geometry file (all surfaces solved
         /// together); conflicts with --span/--chord
-        #[arg(long, conflicts_with_all = ["span", "chord", "gust_amp"])]
+        #[arg(long, conflicts_with_all = ["span", "chord", "gust_amp", "ground_height", "gust_wavelength", "gust_phase"])]
         avl: Option<PathBuf>,
         /// AVL control deflection `name=degrees`, repeatable; requires
         /// --avl. Degrees are of the control variable (flap angle is
@@ -245,7 +245,7 @@ enum Commands {
         /// JSON file of wing parameters matching `cad build wing --params`
         /// (F9 seam: derives the VLM planform and twist from the CAD wing
         /// numbers; airfoil section shape is not used; S2/S3/S4 untouched)
-        #[arg(long, conflicts_with_all = ["avl", "span", "chord", "gust_amp"])]
+        #[arg(long, conflicts_with_all = ["avl", "span", "chord", "gust_amp", "gust_wavelength", "gust_phase"])]
         params: Option<PathBuf>,
         /// Wing span in metres
         #[arg(long, allow_negative_numbers = true, default_value_t = 6.0)]
@@ -3096,6 +3096,10 @@ fn dispatch(cli: Cli) -> Result<()> {
                     anyhow::ensure!(
                         gust_wavelength.is_none(),
                         "--gust-wavelength has no meaning without --gust-amp"
+                    );
+                    anyhow::ensure!(
+                        gust_phase == 0.0,
+                        "--gust-phase has no meaning without --gust-amp"
                     );
                     blackbird_solvers::solve_vlm_wing(&cfg)?
                 }
