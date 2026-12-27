@@ -40,8 +40,8 @@ use std::path::{Path, PathBuf};
 
 use blackbird_cad::document::{CadDocument, CadOperation, DocumentError, NameResolution};
 use blackbird_cad::document_kernel::{
-    AnalysisRecord, EngineeringModel, ExactRecomputeReport, MeshSettings, StructuralSetup,
-    SurfaceLoadKind, ENGINEERING_SCHEMA_VERSION,
+    AnalysisBinding, AnalysisRecord, EngineeringModel, ExactRecomputeReport, MeshSettings,
+    StructuralSetup, SurfaceLoadKind, ENGINEERING_SCHEMA_VERSION,
 };
 use blackbird_cad::kernel::{GeometryKernel, KernelTopology};
 use blackbird_core::cancel::CancelToken;
@@ -560,11 +560,8 @@ impl AnalysisProvenance {
     /// itself invalidate that result. Callers checking freshness must hash
     /// the current document through this same normalisation.
     pub fn document_hash_for(doc: &CadDocument) -> String {
-        let mut normalised = doc.clone();
-        if let Some(engineering) = &mut normalised.engineering {
-            engineering.last_analysis = None;
-        }
-        normalised.document_hash()
+        // Single normalisation authority lives with the record binding.
+        AnalysisRecord::document_hash_for(doc)
     }
 
     /// Whether this result no longer describes the given current document /
@@ -583,6 +580,27 @@ impl AnalysisProvenance {
     pub fn is_current_for(&self, document_hash: &str, body_hash: Option<&str>) -> bool {
         !self.is_stale_for(document_hash, body_hash)
     }
+}
+
+/// Whether a persisted record's binding is exactly this provenance's
+/// identity (document/body/part/setup/scene/results hashes). A legacy
+/// record without a binding never matches: record↔results agreement
+/// cannot be claimed from headline fields alone.
+pub fn record_binding_matches_provenance(
+    record: &AnalysisRecord,
+    provenance: &AnalysisProvenance,
+) -> bool {
+    let Some(binding) = &record.binding else {
+        return false;
+    };
+    binding.document_hash == provenance.document_hash
+        && binding.body_hash == provenance.body_hash
+        && binding.part_id == provenance.part_id
+        && binding.engineering_setup_hash == provenance.engineering_setup_hash
+        && binding.solver_scene_hash == provenance.solver_scene_hash
+        && binding.results_hash == provenance.results_hash
+        && record.results_hash == provenance.results_hash
+        && record.run_id == provenance.run_id
 }
 
 /// Outputs of one complete workflow run.
@@ -2069,6 +2087,16 @@ fn run_structural_stages(
         applied_load_sum_n: run.results.applied_load_sum_n,
         results_hash: run.receipt.results_hash.clone(),
         results_path: Some(results_path.to_string_lossy().replace('\\', "/")),
+        // Bind the record to the exact input identity provenance carries,
+        // so freshness survives save/reopen without the results file.
+        binding: Some(AnalysisBinding {
+            document_hash: provenance.document_hash.clone(),
+            body_hash: provenance.body_hash.clone(),
+            part_id: provenance.part_id.clone(),
+            engineering_setup_hash: provenance.engineering_setup_hash.clone(),
+            solver_scene_hash: provenance.solver_scene_hash.clone(),
+            results_hash: provenance.results_hash.clone(),
+        }),
     };
     let mut updated: EngineeringModel = engineering;
     updated.last_analysis = Some(record);
@@ -2456,6 +2484,23 @@ mod tests {
         assert_eq!(record.reaction_sum_n, reaction);
         assert!(record.results_path.is_some());
         assert_eq!(eng.structural.as_ref().unwrap(), &structural);
+        // Record is bound to the run's input identity: binding matches
+        // provenance exactly, the persisted document reads Current, and
+        // an edit stales it without loading the results file.
+        assert!(record_binding_matches_provenance(record, &report.provenance));
+        assert_eq!(
+            doc.analysis_freshness(),
+            blackbird_cad::document_kernel::AnalysisFreshness::Current
+        );
+        let mut edited = doc.clone();
+        edited.name = "edited-after-run".into();
+        assert!(matches!(
+            edited.analysis_freshness(),
+            blackbird_cad::document_kernel::AnalysisFreshness::Stale { .. }
+        ));
+        let mut legacy = record.clone();
+        legacy.binding = None;
+        assert!(!record_binding_matches_provenance(&legacy, &report.provenance));
     }
 
     #[test]

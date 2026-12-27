@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use blackbird_cad::document::{CadDocument, FeatureState};
-use blackbird_cad::document_kernel::ExactRecomputeReport;
+use blackbird_cad::document_kernel::{AnalysisFreshness, ExactRecomputeReport};
 use blackbird_cad::kernel::discover_external_kernel;
 use blackbird_cad::picking::{pick_face, FacePick, PickRay};
 use blackbird_cad::selection::SelectionKind;
@@ -1530,7 +1530,26 @@ impl CadPanelState {
         // rather than retaining under a false badge (accept-or-fix 14-b).
         self.loaded_results = None;
         self.mesh_study_report = None;
-        self.analysis_status = AnalysisStatus::NoAnalysis;
+        // Reconstruct freshness from the persisted record binding alone
+        // (slice 07 §5.2): bound+matching => Current, bound+moved =>
+        // Stale naming the axis, legacy unbound => Unverified, no
+        // record => NoAnalysis. Results numbers are not loaded here.
+        self.analysis_status = match self.doc.analysis_freshness() {
+            AnalysisFreshness::NoAnalysis => AnalysisStatus::NoAnalysis,
+            AnalysisFreshness::Current => AnalysisStatus::Current {
+                geometry_hash: self.geometry_hash(),
+                setup_hash: self.setup_hash(),
+            },
+            AnalysisFreshness::Stale { reasons } => AnalysisStatus::Stale {
+                reason: reasons.join("; "),
+            },
+            AnalysisFreshness::Unverified { missing } => AnalysisStatus::Unverified {
+                reason: format!(
+                    "Stored analysis record cannot be verified: {}.",
+                    missing.join("; ")
+                ),
+            },
+        };
         self.mesh_study_status = AnalysisStatus::NoAnalysis;
         self.invalidate_exact_report();
         self.is_dirty = false;
@@ -3569,6 +3588,83 @@ mod tests {
         match panel.snapshot_freshness(&snapshot) {
             SnapshotFreshness::Stale { reason } => {
                 assert!(reason.contains("previous document"), "{reason}")
+            }
+            other => panic!("expected Stale, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn open_document_reconstructs_status_from_record_binding() {
+        use blackbird_cad::document_kernel::{
+            AnalysisBinding, AnalysisRecord, EngineeringModel, ENGINEERING_SCHEMA_VERSION,
+        };
+        let mut panel = CadPanelState::new();
+        let record = |doc: &CadDocument, binding: Option<AnalysisBinding>| AnalysisRecord {
+            run_id: "run-1".into(),
+            solver: "linear_static".into(),
+            material: "Al".into(),
+            mesh_size_m: 0.004,
+            node_count: 10,
+            element_count: 4,
+            max_displacement_m: 1.0e-6,
+            max_von_mises_pa: 1.0e6,
+            min_safety_factor_yield: Some(2.0),
+            reaction_sum_n: [0.0; 3],
+            applied_load_sum_n: [0.0; 3],
+            results_hash: "results-hash".into(),
+            results_path: None,
+            binding: binding.map(|mut b| {
+                b.document_hash = AnalysisRecord::document_hash_for(doc);
+                b
+            }),
+        };
+        let binding = AnalysisBinding {
+            document_hash: String::new(),
+            body_hash: None,
+            part_id: panel.part_id.clone(),
+            engineering_setup_hash: Some("setup-hash".into()),
+            solver_scene_hash: "scene-hash".into(),
+            results_hash: "results-hash".into(),
+        };
+        let dir = save_test_dir("record-binding-open");
+        let path = dir.join("doc.bbdoc.json");
+        let install = |panel: &mut CadPanelState, binding: Option<AnalysisBinding>| {
+            panel.doc.engineering = Some(EngineeringModel {
+                schema_version: ENGINEERING_SCHEMA_VERSION.into(),
+                material: Some("Al".into()),
+                mesh: None,
+                structural: None,
+                last_analysis: None,
+            });
+            let rec = record(&panel.doc.clone(), binding);
+            panel.doc.engineering.as_mut().unwrap().last_analysis = Some(rec);
+            panel.save_document(&path).unwrap();
+        };
+
+        // Bound record matching the saved document reopens Current.
+        install(&mut panel, Some(binding.clone()));
+        panel.open_document(&path).unwrap();
+        assert!(matches!(
+            panel.analysis_status,
+            AnalysisStatus::Current { .. }
+        ));
+
+        // Legacy unbound record reopens Unverified, never Current.
+        install(&mut panel, None);
+        panel.open_document(&path).unwrap();
+        assert!(matches!(
+            panel.analysis_status,
+            AnalysisStatus::Unverified { .. }
+        ));
+
+        // Bound record whose document moved after the run reopens Stale.
+        install(&mut panel, Some(binding));
+        panel.doc.name = "edited-after-run".into();
+        panel.save_document(&path).unwrap();
+        panel.open_document(&path).unwrap();
+        match &panel.analysis_status {
+            AnalysisStatus::Stale { reason } => {
+                assert!(reason.contains("document"), "{reason}")
             }
             other => panic!("expected Stale, got {other:?}"),
         }

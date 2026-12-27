@@ -489,6 +489,123 @@ pub struct AnalysisRecord {
     /// Path to the full result JSON relative to the document file, when saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub results_path: Option<String>,
+    /// Identity of the input that produced this record (slice 07 §5.2):
+    /// the same hashes the results-file provenance carries, persisted in
+    /// the document so freshness survives save/reopen without loading the
+    /// results file. Additive: legacy records have no binding and read
+    /// `Unverified`, never current.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<AnalysisBinding>,
+}
+
+/// Input identity bound to an [`AnalysisRecord`] at run time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisBinding {
+    /// [`CadDocument::document_hash`] with `engineering.last_analysis`
+    /// cleared (see [`AnalysisRecord::document_hash_for`]), so recording
+    /// the result does not stale itself; any geometry/setup edit does.
+    pub document_hash: String,
+    /// Exact kernel body hash when reported, else `None` — never invented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_hash: Option<String>,
+    /// Part the analysis ran on.
+    pub part_id: String,
+    /// Hash of (material record, mesh settings, structural setup) when it
+    /// could be computed; `None` is recorded, not fabricated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engineering_setup_hash: Option<String>,
+    /// Hash of the exact solver scene (mesh + BCs + loads): the input hash.
+    pub solver_scene_hash: String,
+    /// Results hash duplicated from the record so a hand-edit of either
+    /// copy is detectable as an inconsistency, not a silent rebind.
+    pub results_hash: String,
+}
+
+/// Freshness of a persisted [`AnalysisRecord`] against the live document
+/// (slice 14 invariants I4/I5: absent ⇒ Unverified, mismatch ⇒ Stale with
+/// named reasons, green only for Current).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnalysisFreshness {
+    NoAnalysis,
+    Current,
+    Stale { reasons: Vec<String> },
+    Unverified { missing: Vec<String> },
+}
+
+impl AnalysisRecord {
+    /// The document hash a binding is recorded against: the document with
+    /// `engineering.last_analysis` cleared. Single normalisation shared
+    /// with the structures provenance writer; callers checking freshness
+    /// must hash through this, never the raw document.
+    pub fn document_hash_for(doc: &CadDocument) -> String {
+        let mut normalised = doc.clone();
+        if let Some(engineering) = &mut normalised.engineering {
+            engineering.last_analysis = None;
+        }
+        normalised.document_hash()
+    }
+
+    /// Judge this record against the current document. Legacy records
+    /// (no binding), empty hashes, and a binding whose results hash
+    /// disagrees with the record's are `Unverified` (fail closed);
+    /// a document-hash mismatch is `Stale` naming
+    /// the axis. String equality alone never yields `Current` unless
+    /// the live document re-hashes to the bound value.
+    pub fn freshness_for(&self, doc: &CadDocument) -> AnalysisFreshness {
+        let Some(binding) = &self.binding else {
+            return AnalysisFreshness::Unverified {
+                missing: vec!["binding (legacy record: input identity not recorded)".into()],
+            };
+        };
+        let mut missing = Vec::new();
+        for (field, value) in [
+            ("binding.document_hash", &binding.document_hash),
+            ("binding.part_id", &binding.part_id),
+            ("binding.solver_scene_hash", &binding.solver_scene_hash),
+            ("binding.results_hash", &binding.results_hash),
+            ("results_hash", &self.results_hash),
+        ] {
+            if value.trim().is_empty() {
+                missing.push(format!("{field} is empty"));
+            }
+        }
+        if binding.results_hash != self.results_hash {
+            missing.push(
+                "binding.results_hash does not match record results_hash".into(),
+            );
+        }
+        if !missing.is_empty() {
+            return AnalysisFreshness::Unverified { missing };
+        }
+        let mut reasons = Vec::new();
+        if binding.document_hash != Self::document_hash_for(doc) {
+            reasons.push(
+                "document changed since the recorded analysis (document_hash differs)".into(),
+            );
+        }
+        if reasons.is_empty() {
+            AnalysisFreshness::Current
+        } else {
+            AnalysisFreshness::Stale { reasons }
+        }
+    }
+}
+
+impl CadDocument {
+    /// Freshness of the persisted `last_analysis` record against this
+    /// document, without loading any results file. `NoAnalysis` when no
+    /// record is stored; legacy records are `Unverified`, never current.
+    pub fn analysis_freshness(&self) -> AnalysisFreshness {
+        match self
+            .engineering
+            .as_ref()
+            .and_then(|engineering| engineering.last_analysis.as_ref())
+        {
+            Some(record) => record.freshness_for(self),
+            None => AnalysisFreshness::NoAnalysis,
+        }
+    }
 }
 
 /// Engineering configuration attached to the CAD document.
@@ -546,6 +663,27 @@ impl EngineeringModel {
                     "last_analysis.mesh_size_m",
                     format!("must be finite and positive, got {}", record.mesh_size_m),
                 ));
+            }
+            if let Some(binding) = &record.binding {
+                for (field, value) in [
+                    ("binding.document_hash", &binding.document_hash),
+                    ("binding.part_id", &binding.part_id),
+                    ("binding.solver_scene_hash", &binding.solver_scene_hash),
+                    ("binding.results_hash", &binding.results_hash),
+                ] {
+                    if value.trim().is_empty() {
+                        return Err(engineering_err(
+                            &format!("last_analysis.{field}"),
+                            "must not be empty when a binding is recorded".into(),
+                        ));
+                    }
+                }
+                if binding.results_hash != record.results_hash {
+                    return Err(engineering_err(
+                        "last_analysis.binding.results_hash",
+                        "does not match last_analysis.results_hash".into(),
+                    ));
+                }
             }
             if let Some(sf) = record.min_safety_factor_yield {
                 if !sf.is_finite() || sf < 0.0 {
@@ -1841,5 +1979,112 @@ mod tests {
         s.max_elements = None;
         s.max_nodes = Some(0);
         assert_eq!(mesh_error_field(&s), "mesh.max_nodes");
+    }
+
+    fn bound_record(doc: &CadDocument, part: &str) -> AnalysisRecord {
+        AnalysisRecord {
+            run_id: "run-1".into(),
+            solver: "linear_static".into(),
+            material: "Al".into(),
+            mesh_size_m: 0.004,
+            node_count: 10,
+            element_count: 4,
+            max_displacement_m: 1.0e-6,
+            max_von_mises_pa: 1.0e6,
+            min_safety_factor_yield: Some(2.0),
+            reaction_sum_n: [0.0; 3],
+            applied_load_sum_n: [0.0; 3],
+            results_hash: "results-hash".into(),
+            results_path: None,
+            binding: Some(AnalysisBinding {
+                document_hash: AnalysisRecord::document_hash_for(doc),
+                body_hash: Some("body-hash".into()),
+                part_id: part.into(),
+                engineering_setup_hash: Some("setup-hash".into()),
+                solver_scene_hash: "scene-hash".into(),
+                results_hash: "results-hash".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn analysis_record_binding_current_stale_unverified() {
+        let mut doc = CadDocument::new("bound-doc");
+        let part = doc.add_part("Part1");
+        doc.engineering = Some(EngineeringModel {
+            schema_version: ENGINEERING_SCHEMA_VERSION.into(),
+            material: Some("Al".into()),
+            mesh: None,
+            structural: None,
+            last_analysis: None,
+        });
+        let record = bound_record(&doc, &part);
+        // Recording the record itself must not stale it (normalised hash).
+        doc.engineering.as_mut().unwrap().last_analysis = Some(record.clone());
+        assert_eq!(record.freshness_for(&doc), AnalysisFreshness::Current);
+        assert_eq!(doc.analysis_freshness(), AnalysisFreshness::Current);
+
+        // Any document edit after the run stales, naming the axis.
+        let mut edited = doc.clone();
+        edited.name = "renamed".into();
+        match record.freshness_for(&edited) {
+            AnalysisFreshness::Stale { reasons } => {
+                assert!(reasons.iter().any(|r| r.contains("document")), "{reasons:?}")
+            }
+            other => panic!("expected Stale, got {other:?}"),
+        }
+
+        // Legacy record without binding: Unverified, never Current.
+        let mut legacy = record.clone();
+        legacy.binding = None;
+        match legacy.freshness_for(&doc) {
+            AnalysisFreshness::Unverified { missing } => {
+                assert!(missing.iter().any(|m| m.contains("binding")), "{missing:?}")
+            }
+            other => panic!("expected Unverified, got {other:?}"),
+        }
+        // Legacy JSON (no binding field) parses to the same Unverified state.
+        let json = serde_json::to_value(&legacy).unwrap();
+        assert!(json.get("binding").is_none());
+        let parsed: AnalysisRecord = serde_json::from_value(json).unwrap();
+        assert!(matches!(
+            parsed.freshness_for(&doc),
+            AnalysisFreshness::Unverified { .. }
+        ));
+
+        // Tampered/empty binding hashes fail closed as Unverified.
+        let mut tampered = record.clone();
+        tampered.binding.as_mut().unwrap().results_hash = "other".into();
+        assert!(matches!(
+            tampered.freshness_for(&doc),
+            AnalysisFreshness::Unverified { .. }
+        ));
+        let mut empty = record.clone();
+        empty.binding.as_mut().unwrap().document_hash = String::new();
+        assert!(matches!(
+            empty.freshness_for(&doc),
+            AnalysisFreshness::Unverified { .. }
+        ));
+
+        // No record at all is its own state.
+        let bare = CadDocument::new("bare");
+        assert_eq!(bare.analysis_freshness(), AnalysisFreshness::NoAnalysis);
+    }
+
+    #[test]
+    fn analysis_binding_validation_refuses_empty_hashes() {
+        let mut doc = CadDocument::new("bound-doc");
+        let part = doc.add_part("Part1");
+        let mut record = bound_record(&doc, &part);
+        record.binding.as_mut().unwrap().solver_scene_hash = "  ".into();
+        let model = EngineeringModel {
+            schema_version: ENGINEERING_SCHEMA_VERSION.into(),
+            material: None,
+            mesh: None,
+            structural: None,
+            last_analysis: Some(record),
+        };
+        let err = model.validate().unwrap_err().to_string();
+        assert!(err.contains("binding.solver_scene_hash"), "{err}");
     }
 }

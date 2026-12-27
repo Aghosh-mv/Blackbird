@@ -1857,6 +1857,7 @@ mod tests {
                 applied_load_sum_n: [0.0; 3],
                 results_hash: "h".into(),
                 results_path: None,
+                binding: None,
             },
             nodes_m: vec![[0.0, 0.0, 0.0]],
             nodal_displacements_m: vec![[3.0e-6, 0.0, 0.0]],
