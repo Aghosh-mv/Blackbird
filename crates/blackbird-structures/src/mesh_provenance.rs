@@ -50,10 +50,13 @@
 //! `Known` face id against live CAD remains the caller's job (e.g.
 //! `FaceMeshMapping::validate_against`).
 //!
-//! This slice deliberately does not embed the record into any existing
-//! persisted struct (`StructScene`, `MeshReceipt`, workflow reports), so old
-//! JSON loads exactly as before. Embedding it — with `#[serde(default)]` so
-//! pre-existing files still parse — is a follow-up gap, not done here.
+//! The record is embedded additively (`#[serde(default)]`, skipped when
+//! `None`, so pre-existing files load exactly as before) in
+//! `workflow::WorkflowResults` — populated from the actual solved scene
+//! mesh and re-validated against that embedded mesh on load — and in
+//! `mesh_study::MeshStudyLevelResult`, carried per refinement level from
+//! the level's workflow run. It is not embedded in `StructScene` or
+//! `MeshReceipt`.
 
 use std::collections::{BTreeMap, BTreeSet};
 

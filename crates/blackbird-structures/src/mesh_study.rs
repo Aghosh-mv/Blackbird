@@ -40,6 +40,7 @@ use crate::convergence::{
     assess_convergence, ConvergenceError, ConvergenceReport, ConvergenceSample, ConvergenceStatus,
 };
 use crate::mesh::{MeshQualityReport, DEFAULT_MAX_MESH_ELEMENTS, DEFAULT_MAX_MESH_NODES};
+use crate::mesh_provenance::{MeshProvenance, MESH_PROVENANCE_SCHEMA};
 use crate::workflow::{run_structural_workflow, WorkflowError};
 
 pub const MESH_STUDY_SCHEMA: &str = "bb-mesh-study/1";
@@ -54,6 +55,8 @@ pub const MAX_MESH_STUDY_LEVELS: usize = 8;
 pub enum MeshStudyError {
     #[error("invalid mesh study configuration field '{field}': {reason}")]
     InvalidConfig { field: &'static str, reason: String },
+    #[error("invalid mesh study level '{label}': {reason}")]
+    InvalidLevel { label: String, reason: String },
     #[error(transparent)]
     Convergence(#[from] ConvergenceError),
     #[error(transparent)]
@@ -268,6 +271,15 @@ pub struct MeshStudyLevelResult {
     /// Additive like `characteristic_size_m`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<MeshQualityReport>,
+    /// Geometry-to-mesh association record of this level's actual
+    /// solved mesh (PLAN_55 P1/P3), carried from the level's workflow
+    /// run — the same record persisted in its `results.json`.
+    /// Additive like `characteristic_size_m`: absent in older reports,
+    /// which still load with `None`. `None` on a fresh level only when
+    /// building the record failed for a mesh that solved (named in
+    /// that level's workflow provenance warnings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_provenance: Option<MeshProvenance>,
 }
 
 /// Richardson extrapolation and GCI uncertainty estimate (Roache, factor of
@@ -427,6 +439,39 @@ pub fn evaluate_mesh_study_samples(
     levels: Vec<MeshStudyLevelResult>,
 ) -> Result<MeshStudyReport, MeshStudyError> {
     config.validate()?;
+    // A level carrying mesh provenance must describe that level's own
+    // mesh: schema plus node/element counts bind it here (the mesh
+    // itself is not embedded in the study report, so the hash can
+    // only be re-derived from the level's `results.json`, where load
+    // does exactly that). A mismatch is grafted/stale, refused by name.
+    for level in &levels {
+        if let Some(mesh_provenance) = &level.mesh_provenance {
+            if mesh_provenance.schema != MESH_PROVENANCE_SCHEMA {
+                return Err(MeshStudyError::InvalidLevel {
+                    label: level.label.clone(),
+                    reason: format!(
+                        "mesh_provenance schema '{}' is not supported ('{MESH_PROVENANCE_SCHEMA}')",
+                        mesh_provenance.schema
+                    ),
+                });
+            }
+            if mesh_provenance.node_count != level.node_count
+                || mesh_provenance.element_count != level.element_count
+            {
+                return Err(MeshStudyError::InvalidLevel {
+                    label: level.label.clone(),
+                    reason: format!(
+                        "mesh_provenance node_count/element_count {}/{} do not \
+                         match the level's {}/{}",
+                        mesh_provenance.node_count,
+                        mesh_provenance.element_count,
+                        level.node_count,
+                        level.element_count
+                    ),
+                });
+            }
+        }
+    }
     let samples: Vec<ConvergenceSample> = levels
         .iter()
         .map(|l| ConvergenceSample {
@@ -668,6 +713,7 @@ pub fn run_mesh_study(
                 results_path: Some(rep.results_path.to_string_lossy().replace('\\', "/")),
                 characteristic_size_m,
                 quality: Some(quality),
+                mesh_provenance: rep.mesh_provenance.clone(),
             });
         }
         Ok(level_results)
@@ -712,6 +758,7 @@ mod tests {
             results_path: None,
             characteristic_size_m: None,
             quality: None,
+            mesh_provenance: None,
         }
     }
 
@@ -1096,10 +1143,12 @@ mod tests {
         .unwrap();
         assert!(level.characteristic_size_m.is_none());
         assert!(level.quality.is_none());
+        assert!(level.mesh_provenance.is_none());
         // Re-serializing an old level does not invent the new fields.
         let text = serde_json::to_string(&level).unwrap();
         assert!(!text.contains("characteristic_size_m"), "{text}");
         assert!(!text.contains("quality"), "{text}");
+        assert!(!text.contains("mesh_provenance"), "{text}");
 
         let estimate: RichardsonEstimate = serde_json::from_str(
             r#"{"refinement_ratio":2.0,"observed_order":2.0,
@@ -1111,6 +1160,60 @@ mod tests {
             estimate.ratio_basis, "element_count",
             "pre-Phase-F estimates were always count-based"
         );
+    }
+
+    #[test]
+    fn level_mesh_provenance_round_trips_and_counts_are_bound() {
+        let cfg = MeshStudyConfig {
+            initial_size_m: 0.008,
+            refinement_factor: 2.0,
+            levels: 3,
+            min_size_m: 0.001,
+            max_size_m: 0.02,
+            ..Default::default()
+        };
+        let provenance_for = |level: &MeshStudyLevelResult| {
+            let mut record: crate::mesh_provenance::MeshProvenance =
+                serde_json::from_value(serde_json::json!({
+                    "mesh_hash": "a".repeat(64),
+                    "node_count": level.node_count,
+                    "element_count": level.element_count,
+                }))
+                .unwrap();
+            record.source_part_id = Some("part-0001".to_string());
+            record
+        };
+        let mut levels = vec![
+            lvl("level_0", 0.008, 1_000, 99.0, 198.0),
+            lvl("level_1", 0.004, 8_000, 99.75, 199.5),
+            lvl("level_2", 0.002, 64_000, 99.9375, 199.875),
+        ];
+        for level in &mut levels {
+            level.mesh_provenance = Some(provenance_for(level));
+        }
+        let report =
+            evaluate_mesh_study_samples(&cfg, "g1", "b1", "Al 7075-T6", levels.clone()).unwrap();
+        assert_eq!(report.levels, levels);
+        let back: MeshStudyReport =
+            serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(back, report);
+        assert_eq!(
+            back.levels[2]
+                .mesh_provenance
+                .as_ref()
+                .unwrap()
+                .element_count,
+            64_000
+        );
+
+        // A level whose mesh provenance counts disagree with the level
+        // itself is grafted/stale and refuses by field name.
+        let mut tampered = levels;
+        tampered[1].mesh_provenance.as_mut().unwrap().node_count = 999;
+        let err = evaluate_mesh_study_samples(&cfg, "g1", "b1", "Al 7075-T6", tampered)
+            .expect_err("mismatched mesh_provenance counts must refuse");
+        assert!(err.to_string().contains("mesh_provenance"), "{err}");
+        assert!(err.to_string().contains("node_count"), "{err}");
     }
 
     #[test]

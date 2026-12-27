@@ -26,7 +26,9 @@
     - Equilibrium is reported as an `EquilibriumReport` (§9.6, thresholds
       unchanged) and every result carries `AnalysisProvenance` (§9.7) with
       document/body/setup hashes and stale/current semantics; both persist
-      additively in `results.json` (old files load with `None`).
+      additively in `results.json` (old files load with `None`), as does the
+      `MeshProvenance` record of the actual solved scene mesh (PLAN_55
+      P1/P3), re-validated against that embedded mesh on load.
     - `run_structural_workflow_with_ledger` records the exact failing stage at the raise
       site; earlier stages remain `Completed` and later stages remain `Pending`.
 */
@@ -59,6 +61,7 @@ use crate::failure::{
 };
 use crate::material::{load_material, MaterialError, MaterialRecord};
 use crate::mesh::{MeshError, MeshResourceLimits};
+use crate::mesh_provenance::{MeshProvenance, MeshProvenanceInputs};
 use crate::recover::{
     run_struct_scene_with_material, validate_struct_results, RecoverError, StructAnalysisKind,
     StructRunOutput, StructScene,
@@ -623,6 +626,12 @@ pub struct WorkflowReport {
     pub equilibrium: EquilibriumReport,
     /// §9.7 provenance of this result.
     pub provenance: AnalysisProvenance,
+    /// Geometry-to-mesh association record of the actual solved scene
+    /// mesh, as persisted in `results.json`. `None` only when building
+    /// it failed for a mesh that solved; that failure is then named in
+    /// `provenance.warnings` (`mesh_provenance_unavailable: ...`)
+    /// instead of discarding a valid solve (see `run_structural_stages`).
+    pub mesh_provenance: Option<MeshProvenance>,
     pub results_path: PathBuf,
     /// Ordered stage ledger of this run; on a successful run every stage is
     /// Completed in WorkflowStage::ORDER.
@@ -651,6 +660,12 @@ pub struct WorkflowResults {
     /// §9.7 analysis provenance. Additive, same `None`-for-old-files rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<AnalysisProvenance>,
+    /// Geometry-to-mesh association record of the embedded scene mesh
+    /// (PLAN_55 P1/P3). Additive, same `None`-for-old-files rule; when
+    /// present, load re-validates it against the embedded mesh and the
+    /// analysis provenance's part/body identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_provenance: Option<MeshProvenance>,
 }
 
 impl WorkflowResults {
@@ -1211,6 +1226,45 @@ impl WorkflowResults {
                      established"
                         .to_string(),
                 ));
+            }
+        }
+        if let Some(mesh_provenance) = &self.mesh_provenance {
+            // Bind the record to the embedded scene mesh itself: schema
+            // plus every mesh-derived field (mesh_hash, counts, groups,
+            // sets, boundary trace) re-derives from that mesh, so a
+            // stale or hand-edited record refuses by field name.
+            mesh_provenance
+                .validate_against(&self.scene.mesh)
+                .map_err(|e| {
+                    invalid(format!(
+                        "mesh_provenance does not match the embedded scene mesh: {e}"
+                    ))
+                })?;
+            // The sole producer writes mesh provenance only alongside
+            // the analysis provenance whose part/body identity it
+            // carries; a record without that anchor, or naming another
+            // part/body, is grafted and its identity cannot be checked.
+            let Some(p) = &self.provenance else {
+                return Err(invalid(
+                    "mesh_provenance is present without provenance; the \
+                     producer writes both together, so its part/body \
+                     identity cannot be established"
+                        .to_string(),
+                ));
+            };
+            if mesh_provenance.source_part_id.as_deref() != Some(p.part_id.as_str()) {
+                return Err(invalid(format!(
+                    "mesh_provenance source_part_id {:?} does not match \
+                     provenance part_id '{}'",
+                    mesh_provenance.source_part_id, p.part_id
+                )));
+            }
+            if mesh_provenance.geometry_hash != p.body_hash {
+                return Err(invalid(format!(
+                    "mesh_provenance geometry_hash {:?} does not match \
+                     provenance body_hash {:?}",
+                    mesh_provenance.geometry_hash, p.body_hash
+                )));
             }
         }
         Ok(())
@@ -2459,7 +2513,7 @@ fn run_structural_stages(
     // document hash is taken over the document carrying this run's
     // engineering setup with `last_analysis` cleared, so recording the
     // result below does not make it stale (see AnalysisProvenance).
-    let provenance = {
+    let mut provenance = {
         let mut engineering_for_hash = engineering.clone();
         engineering_for_hash.last_analysis = None;
         let mut doc_for_hash = doc.clone();
@@ -2498,6 +2552,43 @@ fn run_structural_stages(
             recorded_at_unix_seconds: None,
         }
     };
+    // Geometry-to-mesh association record of the actual mesh handed to
+    // the solver (`scene.mesh`, the clone `run` solved). Identity is
+    // copied from the analysis provenance just built — part id, and
+    // geometry hash = the kernel body hash (`None` when the kernel
+    // reported none) — never invented; no geometry/mesh revision is
+    // known here, so both stay `None`. CAD-face association stays
+    // `Unavailable`: the scene mesh is volume-only Tet4 (boundary
+    // Tri3/Quad4 were split into surface node sets / connectivity in
+    // `step_mesh`), so there are no boundary elements whose physical
+    // group could carry a kernel face id, and the real face bindings
+    // persist separately in `face_bindings` below. The surface groups
+    // themselves are still recorded, as node sets with counts.
+    //
+    // Failure policy: a provenance-only failure (e.g. duplicate element
+    // ids in a mesh that nevertheless solved) must not discard a valid
+    // solve. That mirrors the existing provenance pattern above —
+    // `engineering_setup_hash` degrades to `None` on serialisation
+    // failure rather than failing the run — except the absence is
+    // named in `provenance.warnings` instead of silent.
+    let mesh_provenance = match MeshProvenance::from_mesh(
+        &scene.mesh,
+        &MeshProvenanceInputs {
+            source_part_id: Some(provenance.part_id.clone()),
+            geometry_revision: None,
+            geometry_hash: provenance.body_hash.clone(),
+            mesh_revision: None,
+            cad_face_by_physical_group: Default::default(),
+        },
+    ) {
+        Ok(record) => Some(record),
+        Err(err) => {
+            provenance
+                .warnings
+                .push(format!("mesh_provenance_unavailable: {err}"));
+            None
+        }
+    };
     let results_path = out_dir.join("results.json");
     let saved = WorkflowResults {
         schema_version: WORKFLOW_RESULTS_SCHEMA.into(),
@@ -2507,6 +2598,7 @@ fn run_structural_stages(
         face_bindings: bindings.values().cloned().collect(),
         equilibrium: Some(equilibrium.clone()),
         provenance: Some(provenance.clone()),
+        mesh_provenance: mesh_provenance.clone(),
     };
     saved.save(&results_path)?;
 
@@ -2562,6 +2654,7 @@ fn run_structural_stages(
         failure,
         equilibrium,
         provenance,
+        mesh_provenance,
         results_path,
         stages,
     })
@@ -4075,6 +4168,49 @@ mod tests {
         assert_eq!(saved.equilibrium.as_ref(), Some(&report.equilibrium));
         assert_eq!(saved.provenance.as_ref(), Some(&report.provenance));
 
+        // Mesh provenance is populated from the actual solved scene mesh
+        // and persisted additively: identity comes from the analysis
+        // provenance (part id; geometry hash = kernel body hash, `None`
+        // here because the kernel reported none — never invented), the
+        // hash/counts re-derive from the embedded mesh, and CAD-face
+        // association stays unavailable because the scene mesh is
+        // volume-only (boundary groups survive as node sets, recorded
+        // below, not as Tri3/Quad4 elements to trace).
+        let mesh_provenance = report
+            .mesh_provenance
+            .as_ref()
+            .expect("mesh provenance populated");
+        assert_eq!(saved.mesh_provenance.as_ref(), Some(mesh_provenance));
+        assert_eq!(mesh_provenance.source_part_id.as_deref(), Some("part-0001"));
+        assert_eq!(mesh_provenance.geometry_hash, None);
+        assert_eq!(mesh_provenance.geometry_revision, None);
+        assert_eq!(mesh_provenance.mesh_revision, None);
+        assert_eq!(mesh_provenance.node_count, 8);
+        assert_eq!(mesh_provenance.element_count, 6);
+        assert_eq!(mesh_provenance.element_counts_by_kind["tet4"], 6);
+        assert_eq!(mesh_provenance.untagged_element_count, 6);
+        assert!(mesh_provenance.physical_groups.is_empty());
+        assert!(mesh_provenance.boundary_elements.is_empty());
+        assert_eq!(mesh_provenance.node_sets.len(), 6);
+        assert!(mesh_provenance
+            .node_sets
+            .iter()
+            .all(|set| set.name.starts_with("face_") && set.count == 4));
+        let rederived = crate::mesh_provenance::MeshProvenance::from_mesh(
+            &saved.scene.mesh,
+            &crate::mesh_provenance::MeshProvenanceInputs {
+                source_part_id: Some("part-0001".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(mesh_provenance.mesh_hash, rederived.mesh_hash);
+        assert_eq!(mesh_provenance, &rederived);
+        // Serde round-trip of the whole results record keeps it exact.
+        let round_tripped: WorkflowResults =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(round_tripped.mesh_provenance, saved.mesh_provenance);
+
         // A pre-E2 results.json (no equilibrium/provenance keys) still loads,
         // with both explicitly None rather than assumed.
         let text = std::fs::read_to_string(&report.results_path).unwrap();
@@ -4082,11 +4218,13 @@ mod tests {
         let object = value.as_object_mut().unwrap();
         assert!(object.remove("equilibrium").is_some());
         assert!(object.remove("provenance").is_some());
+        assert!(object.remove("mesh_provenance").is_some());
         let old_path = out_dir.join("old-results.json");
         std::fs::write(&old_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
         let old = WorkflowResults::load(&old_path).expect("old results must load");
         assert_eq!(old.equilibrium, None);
         assert_eq!(old.provenance, None);
+        assert_eq!(old.mesh_provenance, None);
         assert_eq!(old.run.receipt.run_id, saved.run.receipt.run_id);
 
         // A hand-edited results.json must not present a false passed
@@ -4251,6 +4389,7 @@ mod tests {
                     let object = v.as_object_mut().unwrap();
                     object.remove("equilibrium");
                     object.remove("provenance");
+                    object.remove("mesh_provenance");
                     v["run"]["results"]["reaction_sum_n"] = serde_json::json!([0.0, 0.0, 0.0]);
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
@@ -4386,6 +4525,53 @@ mod tests {
                     v["provenance"]["material"]["yield_strength_pa"] = serde_json::Value::Null;
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
+            // Mesh-provenance binding: present, it must describe the
+            // embedded scene mesh (validate_against) and carry the
+            // analysis provenance's part/body identity; grafted or
+            // hand-edited records refuse by field name.
+            (
+                "mesh-provenance-hash",
+                &(|v: &mut serde_json::Value| {
+                    v["mesh_provenance"]["mesh_hash"] = serde_json::json!("0".repeat(64));
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "mesh-provenance-node-count",
+                &(|v: &mut serde_json::Value| {
+                    v["mesh_provenance"]["node_count"] = serde_json::json!(999);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "mesh-provenance-element-count",
+                &(|v: &mut serde_json::Value| {
+                    v["mesh_provenance"]["element_count"] = serde_json::json!(999);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "mesh-provenance-schema",
+                &(|v: &mut serde_json::Value| {
+                    v["mesh_provenance"]["schema"] =
+                        serde_json::json!("blackbird.mesh_provenance.v99");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "mesh-provenance-source-part",
+                &(|v: &mut serde_json::Value| {
+                    v["mesh_provenance"]["source_part_id"] = serde_json::json!("other-part");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "mesh-provenance-geometry-hash-invented",
+                &(|v: &mut serde_json::Value| {
+                    v["mesh_provenance"]["geometry_hash"] = serde_json::json!("invented");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "mesh-provenance-without-provenance",
+                &(|v: &mut serde_json::Value| {
+                    v.as_object_mut().unwrap().remove("provenance");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
             // Face-bindings binding: the top-level face_bindings block
             // is covered by no hash; the sole producer persists the
             // BTreeMap values of the CAD-face mapping (non-empty,
@@ -4444,6 +4630,7 @@ mod tests {
         let mut legacy = base.clone();
         legacy.as_object_mut().unwrap().remove("equilibrium");
         legacy.as_object_mut().unwrap().remove("provenance");
+        legacy.as_object_mut().unwrap().remove("mesh_provenance");
         for field in ["material_name", "material_hash", "input_hash"] {
             legacy["run"]["receipt"][field] = serde_json::json!("");
         }
