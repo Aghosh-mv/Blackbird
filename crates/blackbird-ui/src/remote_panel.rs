@@ -21,8 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use blackbird_remote::{
-    generate_colab_notebook, notebook_json, token_from_env, validate_notebook, verify_result_bundle,
-    CaseBundle, ResultBundle, VerificationReport, WorkerClient, DEFAULT_TOKEN_ENV, HONEST_LIMITS,
+    generate_colab_notebook, notebook_json, token_from_env, validate_notebook,
+    verify_result_bundle, CaseBundle, ResultBundle, VerificationReport, WorkerClient,
+    DEFAULT_TOKEN_ENV, HONEST_LIMITS,
 };
 use eframe::egui;
 use serde_json::Value;
@@ -73,9 +74,9 @@ impl ActionKind {
 enum PanelUpdate {
     Health(Result<Value, String>),
     Jobs(Result<Value, String>),
-    Submit(Result<String, String>),
-    Status(Result<Value, String>),
-    Cancel(Result<Value, String>),
+    Submit(Result<(String, Vec<String>), String>),
+    Status(String, Result<Value, String>),
+    Cancel(String, Result<Value, String>),
     Result(Box<Result<VerifiedResult, String>>),
     Notebook(Result<PathBuf, String>),
 }
@@ -92,7 +93,10 @@ pub struct RemotePanel {
     pub queue_depth: Option<u64>,
     pub selected_job: String,
     pub job_status: Option<Value>,
+    /// Wire progress kept for compat/probe; GUI never displays it as a
+    /// percentage (worker stage mapping is coarse, not measured work).
     pub progress: f32,
+    pub status_fetched_at: Option<std::time::Instant>,
     pub verified: Option<VerifiedResult>,
     pub verification_error: Option<String>,
     pub error: Option<String>,
@@ -129,6 +133,7 @@ impl RemotePanel {
             selected_job: String::new(),
             job_status: None,
             progress: 0.0,
+            status_fetched_at: None,
             verified: None,
             verification_error: None,
             error: None,
@@ -148,6 +153,20 @@ impl RemotePanel {
             let drop = self.log.len() - 64;
             self.log.drain(0..drop);
         }
+    }
+
+    /// Selecting a different job clears every per-job display field so a
+    /// previous job's status/result can never show under the new job.
+    pub fn select_job(&mut self, job_id: String) {
+        if self.selected_job == job_id {
+            return;
+        }
+        self.selected_job = job_id;
+        self.job_status = None;
+        self.progress = 0.0;
+        self.status_fetched_at = None;
+        self.verified = None;
+        self.verification_error = None;
     }
 
     fn apply_update(&mut self, update: PanelUpdate) {
@@ -170,7 +189,8 @@ impl RemotePanel {
                     self.queue_depth = v.get("queue_depth").and_then(Value::as_u64);
                     if self.selected_job.is_empty() {
                         if let Some(j) = self.jobs.first() {
-                            self.selected_job = j.job_id.clone();
+                            let id = j.job_id.clone();
+                            self.select_job(id);
                         }
                     }
                     self.error = None;
@@ -182,15 +202,15 @@ impl RemotePanel {
                 }
             },
             PanelUpdate::Submit(res) => match res {
-                Ok(job_id) => {
-                    self.selected_job = job_id.clone();
-                    self.job_status = None;
-                    self.progress = 0.0;
-                    self.verified = None;
-                    self.verification_error = None;
+                Ok((job_id, warnings)) => {
+                    self.selected_job = String::new();
+                    self.select_job(job_id.clone());
                     self.error = None;
                     self.status_text = format!("submitted job {job_id}");
                     self.push_log(format!("submitted job {job_id}"));
+                    for w in warnings {
+                        self.push_log(format!("preflight warning: {w}"));
+                    }
                 }
                 Err(e) => {
                     self.error = Some(format!("submit: {e}"));
@@ -198,54 +218,67 @@ impl RemotePanel {
                     self.push_log(format!("submit refused: {e}"));
                 }
             },
-            PanelUpdate::Status(res) => match res {
-                Ok(v) => {
-                    self.progress = v
-                        .get("progress")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0) as f32;
-                    let state = v
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let err = v.get("error").and_then(Value::as_str);
-                    if let Some(row) = self
-                        .jobs
-                        .iter_mut()
-                        .find(|r| r.job_id == self.selected_job)
-                    {
-                        row.status = state.clone();
-                        row.progress = self.progress;
+            PanelUpdate::Status(job_id, res) => {
+                if job_id != self.selected_job {
+                    self.status_text = format!("ignored stale status update for job {job_id}");
+                    self.push_log(self.status_text.clone());
+                } else {
+                    match res {
+                        Ok(v) => {
+                            self.progress =
+                                v.get("progress").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                            let state = v
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown")
+                                .to_string();
+                            let err = v.get("error").and_then(Value::as_str);
+                            if let Some(row) =
+                                self.jobs.iter_mut().find(|r| r.job_id == self.selected_job)
+                            {
+                                row.status = state.clone();
+                                row.progress = self.progress;
+                            }
+                            // No percentage: worker progress is a coarse stage
+                            // mapping, not measured completion (PLAN_55 P4).
+                            self.status_text = match err {
+                                Some(e) => format!("job {}: {state} ({e})", self.selected_job),
+                                None => format!("job {}: {state}", self.selected_job),
+                            };
+                            self.job_status = Some(v);
+                            self.status_fetched_at = Some(std::time::Instant::now());
+                            self.error = None;
+                        }
+                        Err(e) => {
+                            self.error = Some(format!("status: {e}"));
+                            self.status_text = self.error.clone().unwrap_or_default();
+                        }
                     }
-                    self.status_text = match err {
-                        Some(e) => format!("job {}: {state} ({e})", self.selected_job),
-                        None => format!("job {}: {state} {:.0}%", self.selected_job, self.progress * 100.0),
-                    };
-                    self.job_status = Some(v);
-                    self.error = None;
                 }
-                Err(e) => {
-                    self.error = Some(format!("status: {e}"));
-                    self.status_text = self.error.clone().unwrap_or_default();
-                }
-            },
-            PanelUpdate::Cancel(res) => match res {
-                Ok(v) => {
-                    self.status_text = format!(
-                        "cancel requested for {}: {}",
-                        self.selected_job,
-                        v.get("status").and_then(Value::as_str).unwrap_or("unknown")
-                    );
+            }
+            PanelUpdate::Cancel(job_id, res) => {
+                if job_id != self.selected_job {
+                    self.status_text = format!("ignored stale cancel update for job {job_id}");
                     self.push_log(self.status_text.clone());
-                    self.error = None;
+                } else {
+                    match res {
+                        Ok(v) => {
+                            self.status_text = format!(
+                                "cancel requested for {}: {}",
+                                self.selected_job,
+                                v.get("status").and_then(Value::as_str).unwrap_or("unknown")
+                            );
+                            self.push_log(self.status_text.clone());
+                            self.error = None;
+                        }
+                        Err(e) => {
+                            self.error = Some(format!("cancel: {e}"));
+                            self.status_text = self.error.clone().unwrap_or_default();
+                            self.push_log(self.status_text.clone());
+                        }
+                    }
                 }
-                Err(e) => {
-                    self.error = Some(format!("cancel: {e}"));
-                    self.status_text = self.error.clone().unwrap_or_default();
-                    self.push_log(self.status_text.clone());
-                }
-            },
+            }
             PanelUpdate::Result(res) => match *res {
                 Ok(r) => {
                     self.status_text = format!(
@@ -330,7 +363,10 @@ impl RemotePanel {
             Err(TryRecvError::Disconnected) => {
                 self.busy_action = None;
                 self.busy = false;
-                self.error = Some(format!("{}: action thread stopped without a message", kind.label()));
+                self.error = Some(format!(
+                    "{}: action thread stopped without a message",
+                    kind.label()
+                ));
                 self.status_text = self.error.clone().unwrap_or_default();
             }
         }
@@ -360,16 +396,18 @@ impl RemotePanel {
     }
 
     pub fn status_sync(&mut self) -> bool {
-        let res = do_status(&self.url, &self.token_env, &self.selected_job);
+        let job = self.selected_job.clone();
+        let res = do_status(&self.url, &self.token_env, &job);
         let ok = res.is_ok();
-        self.apply_update(PanelUpdate::Status(res));
+        self.apply_update(PanelUpdate::Status(job, res));
         ok
     }
 
     pub fn cancel_sync(&mut self) -> bool {
-        let res = do_cancel(&self.url, &self.token_env, &self.selected_job);
+        let job = self.selected_job.clone();
+        let res = do_cancel(&self.url, &self.token_env, &job);
         let ok = res.is_ok();
-        self.apply_update(PanelUpdate::Cancel(res));
+        self.apply_update(PanelUpdate::Cancel(job, res));
         ok
     }
 
@@ -443,7 +481,14 @@ impl RemotePanel {
                 });
                 if let Some(h) = &self.health {
                     ui.separator();
-                    ui.colored_label(egui::Color32::from_rgb(120, 220, 120), "Worker health: OK");
+                    if health_is_ok(h) {
+                        ui.colored_label(egui::Color32::from_rgb(120, 220, 120), "Worker health: OK");
+                    } else {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(240, 190, 90),
+                            "Worker health: status not ok (see below)",
+                        );
+                    }
                     ui.label(format!(
                         "status {} | version {} | profile {} | adapter {} | queue depth {} | loaded extensions {}",
                         h.get("status").and_then(Value::as_str).unwrap_or("?"),
@@ -494,24 +539,22 @@ impl RemotePanel {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         egui::Grid::new("remote_jobs_grid")
-                            .num_columns(5)
+                            .num_columns(4)
                             .striped(true)
                             .show(ui, |ui| {
                                 ui.strong("Job");
                                 ui.strong("Status");
-                                ui.strong("Progress");
                                 ui.strong("Solver");
                                 ui.strong("Scene hash");
                                 ui.end_row();
-                                for j in &self.jobs {
+                                for j in self.jobs.clone() {
                                     if ui
                                         .selectable_label(self.selected_job == j.job_id, &j.job_id)
                                         .clicked()
                                     {
-                                        self.selected_job = j.job_id.clone();
+                                        self.select_job(j.job_id.clone());
                                     }
                                     ui.label(&j.status);
-                                    ui.label(format!("{:.0}%", j.progress * 100.0));
                                     ui.label(&j.solver);
                                     ui.label(&j.scene_hash[..j.scene_hash.len().min(16)]);
                                     ui.end_row();
@@ -520,10 +563,16 @@ impl RemotePanel {
                     });
                 ui.horizontal(|ui| {
                     ui.label("Selected job:");
+                    let before = self.selected_job.clone();
                     ui.add(
                         egui::TextEdit::singleline(&mut self.selected_job)
                             .desired_width(240.0),
                     );
+                    if self.selected_job != before {
+                        let id = self.selected_job.clone();
+                        self.selected_job = before;
+                        self.select_job(id);
+                    }
                     if ui
                         .add_enabled(!self.busy, egui::Button::new("Refresh status"))
                         .clicked()
@@ -532,7 +581,7 @@ impl RemotePanel {
                         let env = self.token_env.clone();
                         let job = self.selected_job.clone();
                         self.start(ActionKind::Status, move || {
-                            PanelUpdate::Status(do_status(&url, &env, &job))
+                            PanelUpdate::Status(job.clone(), do_status(&url, &env, &job))
                         });
                     }
                     if ui
@@ -546,7 +595,7 @@ impl RemotePanel {
                         let env = self.token_env.clone();
                         let job = self.selected_job.clone();
                         self.start(ActionKind::Cancel, move || {
-                            PanelUpdate::Cancel(do_cancel(&url, &env, &job))
+                            PanelUpdate::Cancel(job.clone(), do_cancel(&url, &env, &job))
                         });
                     }
                     if ui
@@ -565,11 +614,22 @@ impl RemotePanel {
                         });
                     }
                 });
-                if self.job_status.is_some() || self.progress > 0.0 {
-                    ui.add(
-                        egui::ProgressBar::new(self.progress.clamp(0.0, 1.0))
-                            .show_percentage(),
-                    );
+                if let Some(st) = &self.job_status {
+                    let state = st.get("status").and_then(Value::as_str).unwrap_or("unknown");
+                    if matches!(state, "queued" | "running" | "cancelling") {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!(
+                                "job {state} (indeterminate; no measured percentage)"
+                            ));
+                        });
+                    }
+                    if let Some(at) = self.status_fetched_at {
+                        ui.small(format!(
+                            "status fetched {}s ago; refresh for current state",
+                            at.elapsed().as_secs()
+                        ));
+                    }
                 }
                 if let Some(st) = &self.job_status {
                     let state = st.get("status").and_then(Value::as_str).unwrap_or("?");
@@ -718,6 +778,23 @@ impl RemotePanel {
     }
 }
 
+/// Green health only when the payload itself says ok.
+fn health_is_ok(value: &Value) -> bool {
+    value.get("status").and_then(Value::as_str) == Some("ok")
+}
+
+/// Every blocker and warning, beside the submit action — never first-only.
+fn format_preflight_issues(blockers: &[(String, String)], warnings: &[(String, String)]) -> String {
+    let mut out = format!("preflight refused: {} blocker(s)", blockers.len());
+    for (code, message) in blockers {
+        out.push_str(&format!("\n- blocker {code}: {message}"));
+    }
+    for (code, message) in warnings {
+        out.push_str(&format!("\n- warning {code}: {message}"));
+    }
+    out
+}
+
 fn parse_job_rows(value: &Value) -> Vec<JobRow> {
     value
         .get("jobs")
@@ -728,7 +805,7 @@ fn parse_job_rows(value: &Value) -> Vec<JobRow> {
                     job_id: j
                         .get("job_id")
                         .and_then(Value::as_str)
-                        .unwrap_or("")
+                        .unwrap_or("unknown")
                         .to_string(),
                     status: j
                         .get("status")
@@ -763,7 +840,11 @@ fn do_jobs(url: &str, token_env: &str) -> Result<Value, String> {
     client.jobs().map_err(|e| e.to_string())
 }
 
-fn do_submit(scene_path: &Path, url: &str, token_env: &str) -> Result<String, String> {
+fn do_submit(
+    scene_path: &Path,
+    url: &str,
+    token_env: &str,
+) -> Result<(String, Vec<String>), String> {
     let raw = std::fs::read_to_string(scene_path)
         .map_err(|e| format!("reading scene {}: {e}", scene_path.display()))?;
     let scene = blackbird_core::CaseScene::from_json_str(&raw)
@@ -775,12 +856,29 @@ fn do_submit(scene_path: &Path, url: &str, token_env: &str) -> Result<String, St
     // The same local preflight the CLI runs before sending anything: a sealed
     // blocker stops here with the identical code and message.
     let report = blackbird_solvers::preflight_scene(&scene, &base_dir);
-    if let Some(blocker) = report.blockers.first() {
-        return Err(format!("preflight blocker {}: {}", blocker.code, blocker.message));
+    let blockers: Vec<(String, String)> = report
+        .blockers
+        .iter()
+        .map(|b| (b.code.clone(), b.message.clone()))
+        .collect();
+    let warnings: Vec<(String, String)> = report
+        .warnings
+        .iter()
+        .map(|w| (w.code.clone(), w.message.clone()))
+        .collect();
+    if !blockers.is_empty() {
+        return Err(format_preflight_issues(&blockers, &warnings));
     }
     let bundle = CaseBundle::from_scene_json(&raw, &base_dir).map_err(|e| e.to_string())?;
     let client = WorkerClient::from_env(url, token_env).map_err(|e| e.to_string())?;
-    client.submit(&bundle).map_err(|e| e.to_string())
+    let job_id = client.submit(&bundle).map_err(|e| e.to_string())?;
+    Ok((
+        job_id,
+        warnings
+            .into_iter()
+            .map(|(code, message)| format!("{code}: {message}"))
+            .collect(),
+    ))
 }
 
 fn do_status(url: &str, token_env: &str, job_id: &str) -> Result<Value, String> {
@@ -810,10 +908,10 @@ fn do_result(
     }
     let client = WorkerClient::from_env(url, token_env).map_err(|e| e.to_string())?;
     let (bundle, raw) = client.result(job_id).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| format!("creating {}: {e}", out_dir.display()))?;
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("creating {}: {e}", out_dir.display()))?;
     let quarantine = out_dir.join(format!("{job_id}.result.quarantine.json"));
-    let verification = verify_result_bundle(&bundle, &raw, &quarantine).map_err(|e| e.to_string())?;
+    let verification =
+        verify_result_bundle(&bundle, &raw, &quarantine).map_err(|e| e.to_string())?;
     let saved = out_dir.join(format!("{job_id}.result.json"));
     std::fs::write(&saved, &raw).map_err(|e| format!("writing {}: {e}", saved.display()))?;
     Ok(VerifiedResult {
@@ -852,14 +950,23 @@ fn do_notebook(scene_path: &Path, out: &Path) -> Result<PathBuf, String> {
 pub fn validate_notebook_text(text: &str) -> Result<String, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("notebook is not JSON: {e}"))?;
     validate_notebook(&v).map_err(|e| e.to_string())?;
-    let cells = v.get("cells").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
-    Ok(format!("nbformat {} with {cells} cell(s)", v.get("nbformat").and_then(Value::as_u64).unwrap_or(0)))
+    let cells = v
+        .get("cells")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    Ok(format!(
+        "nbformat {} with {cells} cell(s)",
+        v.get("nbformat").and_then(Value::as_u64).unwrap_or(0)
+    ))
 }
 
 /// Read the token from `env_name` without storing it; exposed so callers can
 /// show the same "variable is not set" refusal as `WorkerClient::from_env`.
 pub fn token_env_present(env_name: &str) -> Result<(), String> {
-    token_from_env(env_name).map(|_| ()).map_err(|e| e.to_string())
+    token_from_env(env_name)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -888,7 +995,10 @@ mod tests {
         panel.token_env = "BLACKBIRD_UI_TEST_TOKEN_THAT_IS_NOT_SET".to_string();
         assert!(!panel.refresh_jobs_sync());
         let err = panel.error.clone().expect("error");
-        assert!(err.contains("BLACKBIRD_UI_TEST_TOKEN_THAT_IS_NOT_SET"), "{err}");
+        assert!(
+            err.contains("BLACKBIRD_UI_TEST_TOKEN_THAT_IS_NOT_SET"),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -916,7 +1026,11 @@ mod tests {
         panel.out_dir = root.join("remote_out").display().to_string();
         panel.notebook_out = root.join("trainer_colab.ipynb").display().to_string();
 
-        assert!(panel.check_health_sync(), "health: {:?}", panel.health_error);
+        assert!(
+            panel.check_health_sync(),
+            "health: {:?}",
+            panel.health_error
+        );
         let health = panel.health.clone().expect("health");
         assert_eq!(health.get("status").and_then(Value::as_str), Some("ok"));
         assert_eq!(health.get("profile").and_then(Value::as_str), Some("core"));
@@ -946,7 +1060,11 @@ mod tests {
         assert_eq!(state, "done", "job did not finish: {:?}", panel.job_status);
         assert_eq!(panel.progress, 1.0);
 
-        assert!(panel.fetch_result_sync(), "result: {:?}", panel.verification_error);
+        assert!(
+            panel.fetch_result_sync(),
+            "result: {:?}",
+            panel.verification_error
+        );
         let v = panel.verified.clone().expect("verified result");
         assert!(v.verification.verified);
         assert_eq!(v.verification.artifacts.len(), 2);
@@ -965,7 +1083,11 @@ mod tests {
             .as_ref()
             .is_some_and(|e| e.contains("404") || e.contains("not found")));
 
-        assert!(panel.generate_notebook_sync(), "notebook: {:?}", panel.error);
+        assert!(
+            panel.generate_notebook_sync(),
+            "notebook: {:?}",
+            panel.error
+        );
         let text = std::fs::read_to_string(root.join("trainer_colab.ipynb")).expect("notebook");
         let summary = validate_notebook_text(&text).expect("valid notebook");
         assert!(summary.contains("nbformat 4"), "{summary}");
@@ -974,5 +1096,80 @@ mod tests {
         drop(worker);
         std::env::remove_var(&token_env);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p4_selection_change_clears_stale_status_and_result() {
+        let mut panel = RemotePanel::new();
+        panel.selected_job = "job-a".into();
+        panel.job_status = Some(serde_json::json!({"status":"done","progress":0.95}));
+        panel.progress = 0.95;
+        panel.verification_error = Some("old".into());
+        panel.select_job("job-b".into());
+        assert_eq!(panel.selected_job, "job-b");
+        assert!(panel.job_status.is_none());
+        assert_eq!(panel.progress, 0.0);
+        assert!(panel.verified.is_none() && panel.verification_error.is_none());
+    }
+
+    #[test]
+    fn p4_status_update_for_other_job_is_ignored() {
+        let mut panel = RemotePanel::new();
+        panel.selected_job = "job-b".into();
+        panel.apply_update(PanelUpdate::Status(
+            "job-a".into(),
+            Ok(serde_json::json!({"status":"done","progress":1.0})),
+        ));
+        assert!(panel.job_status.is_none());
+        assert!(
+            panel.status_text.contains("ignored stale"),
+            "{}",
+            panel.status_text
+        );
+    }
+
+    #[test]
+    fn p4_status_text_never_invents_percent() {
+        let mut panel = RemotePanel::new();
+        panel.selected_job = "job-a".into();
+        panel.apply_update(PanelUpdate::Status(
+            "job-a".into(),
+            Ok(serde_json::json!({"status":"running","progress":0.8})),
+        ));
+        assert!(!panel.status_text.contains('%'), "{}", panel.status_text);
+        assert!(
+            panel.status_text.contains("running"),
+            "{}",
+            panel.status_text
+        );
+    }
+
+    #[test]
+    fn p4_preflight_message_lists_all_blockers_and_warnings() {
+        let msg = format_preflight_issues(
+            &[
+                ("a_code".into(), "first".into()),
+                ("b_code".into(), "second".into()),
+            ],
+            &[("w_code".into(), "careful".into())],
+        );
+        for needle in [
+            "a_code",
+            "first",
+            "b_code",
+            "second",
+            "w_code",
+            "careful",
+            "2 blocker",
+        ] {
+            assert!(msg.contains(needle), "{needle} missing in {msg}");
+        }
+    }
+
+    #[test]
+    fn p4_health_ok_only_when_status_ok() {
+        assert!(health_is_ok(&serde_json::json!({"status":"ok"})));
+        assert!(!health_is_ok(&serde_json::json!({"status":"degraded"})));
+        assert!(!health_is_ok(&serde_json::json!({})));
     }
 }
