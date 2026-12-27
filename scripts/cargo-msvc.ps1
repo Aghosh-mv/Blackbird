@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
+﻿# Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
 # Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
 # and the NOTICE attribution in modified copies.
 # SPDX-License-Identifier: Apache-2.0
@@ -39,6 +39,12 @@ $varsToClear = @(
 
 foreach ($v in $varsToClear) {
     Remove-Item -Path "Env:$v" -ErrorAction SilentlyContinue
+}
+
+# Keep all compiled artifacts and binaries on E: on this host when available
+# so F: (repo drive) never fills up. Callers can still override CARGO_TARGET_DIR.
+if (-not $env:CARGO_TARGET_DIR -and (Test-Path 'E:\')) {
+    $env:CARGO_TARGET_DIR = 'E:\bb-target'
 }
 
 & cargo @CargoArgs
