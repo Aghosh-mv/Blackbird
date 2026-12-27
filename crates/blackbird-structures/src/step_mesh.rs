@@ -269,9 +269,14 @@ pub enum SurfaceLoad {
     TotalForce([f64; 3]),
     /// Uniform pressure in pascals [Pa] (N/m²). Positive pressure is
     /// compressive and acts inward, opposite the outward face normal. Each
-    /// element receives `-p * n_out * A_e`; `n_out` is the element normal
-    /// oriented to agree with [Self::UniformPressure]'s supplied CAD face
-    /// normal, so reversed mesh winding does not change the physical load.
+    /// element receives `-p * n_out * A_e`. The supplied CAD face normal is
+    /// a hint for the whole face: every sub-triangle's area vector must lie
+    /// on the same side of it (uniform sign of the dot product), in which
+    /// case a uniformly reversed winding is flipped as one and does not
+    /// change the physical load. A face wrapping past 90° from the hint (or
+    /// inconsistently wound) has mixed signs and is refused by element
+    /// name, as is an element exactly perpendicular to the hint, which the
+    /// hint cannot orient.
     UniformPressure {
         pressure_pa: f64,
         outward_normal: [f64; 3],
@@ -366,24 +371,42 @@ pub fn integrate_surface_load(
                     "surface load face has no Tri3/Quad4 elements to integrate over".into(),
                 ));
             }
-            let mut forces: BTreeMap<usize, [f64; 3]> = BTreeMap::new();
-            let mut add_sub = |sub: [usize; 3], label: String| -> Result<(), MeshError> {
-                let mut nv = tri_area_vector(nodes, sub, &label)?;
+            // Collect every sub-triangle first: the hint orients the face
+            // as a whole, so all area vectors must share one sign of
+            // dot(area_vector, hint). Flipping elements independently
+            // would turn a face wrapping past 90 degrees from the hint
+            // (or an inconsistently wound group) into silently outward
+            // pressure on the far side.
+            let mut subs: Vec<([usize; 3], [f64; 3])> = Vec::new();
+            let mut hint_sign: Option<f64> = None;
+            let mut collect_sub = |sub: [usize; 3], label: String| -> Result<(), MeshError> {
+                let nv = tri_area_vector(nodes, sub, &label)?;
                 let dot = nv[0] * hint[0] + nv[1] * hint[1] + nv[2] * hint[2];
-                if dot < 0.0 {
-                    nv = [-nv[0], -nv[1], -nv[2]];
+                if dot == 0.0 {
+                    return Err(MeshError::InvalidMesh(format!(
+                        "{label} is exactly perpendicular to the outward normal hint, \
+                         so the hint cannot orient its pressure load; split the face \
+                         or supply a hint for this element's own face"
+                    )));
                 }
-                // Compressive pressure = -p * n_out; distribute A/3 to each vertex.
-                for &nid in &sub {
-                    let f = forces.entry(nid).or_insert([0.0; 3]);
-                    for d in 0..3 {
-                        f[d] += -pressure_pa * nv[d] / 3.0;
+                let sign = dot.signum();
+                match hint_sign {
+                    None => hint_sign = Some(sign),
+                    Some(first) if first != sign => {
+                        return Err(MeshError::InvalidMesh(format!(
+                            "{label} has mixed sign against the outward normal hint \
+                             compared with the preceding surface elements (the face \
+                             wraps past 90 degrees from the hint or is inconsistently \
+                             wound); split the face at the wrap or fix the winding"
+                        )));
                     }
+                    Some(_) => {}
                 }
+                subs.push((sub, nv));
                 Ok(())
             };
             for (ti, tri) in triangles.iter().enumerate() {
-                add_sub(*tri, format!("surface triangle {ti}"))?;
+                collect_sub(*tri, format!("surface triangle {ti}"))?;
             }
             for (qi, quad) in quads.iter().enumerate() {
                 for &nid in quad {
@@ -394,14 +417,27 @@ pub fn integrate_surface_load(
                         )));
                     }
                 }
-                add_sub(
+                collect_sub(
                     [quad[0], quad[1], quad[2]],
                     format!("surface quad {qi} half-triangle 0"),
                 )?;
-                add_sub(
+                collect_sub(
                     [quad[0], quad[2], quad[3]],
                     format!("surface quad {qi} half-triangle 1"),
                 )?;
+            }
+            // Uniform sign established above: flip the whole face once if
+            // the winding is uniformly reversed against the hint.
+            let flip = if hint_sign == Some(-1.0) { -1.0 } else { 1.0 };
+            let mut forces: BTreeMap<usize, [f64; 3]> = BTreeMap::new();
+            for (sub, nv) in subs {
+                // Compressive pressure = -p * n_out; distribute A/3 to each vertex.
+                for &nid in &sub {
+                    let f = forces.entry(nid).or_insert([0.0; 3]);
+                    for d in 0..3 {
+                        f[d] += -pressure_pa * flip * nv[d] / 3.0;
+                    }
+                }
             }
             Ok(forces.into_iter().collect())
         }
@@ -1743,6 +1779,152 @@ mod tests {
         .unwrap();
         let sum_z: f64 = flipped.iter().map(|(_, f)| f[2]).sum();
         assert!((sum_z - 250.0 * 4.0).abs() < 1e-9, "sum_z {sum_z}");
+    }
+
+    #[test]
+    fn uniform_pressure_refuses_mixed_sign_and_perpendicular_hint() {
+        // One planar tri (normal +z) plus one tri in the xz-plane whose
+        // normal is -y: dot with hint +z is exactly 0 (perpendicular).
+        let nodes = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let load = SurfaceLoad::UniformPressure {
+            pressure_pa: 10.0,
+            outward_normal: [0.0, 0.0, 1.0],
+        };
+        let err = integrate_surface_load(&nodes, &[[0, 1, 2], [0, 1, 3]], &[], load).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("surface triangle 1"), "{msg}");
+        assert!(msg.contains("perpendicular"), "{msg}");
+        // Mixed sign: second tri wound opposite (normal -z) while first +z.
+        let err = integrate_surface_load(&nodes, &[[0, 1, 2], [0, 2, 1]], &[], load).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("surface triangle 1"), "{msg}");
+        assert!(msg.contains("mixed"), "{msg}");
+        // Curved wrap >90 deg: tri normal has negative z while hint +z and
+        // the other tri positive -> mixed, named.
+        let curved = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, -1.0],
+        ];
+        let err = integrate_surface_load(&curved, &[[0, 1, 2], [1, 2, 3]], &[], load).unwrap_err();
+        assert!(format!("{err}").contains("mixed"), "{err}");
+        // All-negative (uniform reversed winding) still integrates, flipped.
+        let loads = integrate_surface_load(&nodes, &[[0, 2, 1]], &[], load).unwrap();
+        let sum_z: f64 = loads.iter().map(|(_, f)| f[2]).sum();
+        assert!((sum_z + 5.0).abs() < 1e-12, "sum_z {sum_z}");
+    }
+
+    #[test]
+    fn uniform_pressure_refuses_mixed_sign_wrap_against_hint() {
+        // First triangle's area vector is +z, second is -z, hint is +z: the
+        // face wraps past 90 degrees (or is inconsistently wound). Flipping
+        // the second element independently would silently apply outward
+        // pressure there, so the whole load is refused naming that element.
+        let nodes = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        let tris = [[0usize, 1, 2], [0, 3, 2]];
+        let err = integrate_surface_load(
+            &nodes,
+            &tris,
+            &[],
+            SurfaceLoad::UniformPressure {
+                pressure_pa: 100.0,
+                outward_normal: [0.0, 0.0, 1.0],
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, MeshError::InvalidMesh(_)), "{err:?}");
+        let msg = format!("{err}");
+        assert!(msg.contains("surface triangle 1"), "{msg}");
+    }
+
+    #[test]
+    fn uniform_pressure_refuses_quad_halves_straddling_hint() {
+        // Quad half-triangle 0 has a +z area vector, half-triangle 1 a -z
+        // one; the mixed sign must refuse naming the second half.
+        let nodes = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [2.0, 0.0, 0.0],
+        ];
+        let err = integrate_surface_load(
+            &nodes,
+            &[],
+            &[[0usize, 1, 2, 3]],
+            SurfaceLoad::UniformPressure {
+                pressure_pa: 100.0,
+                outward_normal: [0.0, 0.0, 1.0],
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, MeshError::InvalidMesh(_)), "{err:?}");
+        let msg = format!("{err}");
+        assert!(msg.contains("surface quad 0 half-triangle 1"), "{msg}");
+    }
+
+    #[test]
+    fn uniform_pressure_refuses_element_perpendicular_to_hint() {
+        // Triangle in the xz-plane: its area vector is -y, exactly
+        // perpendicular to the +z hint, so the hint cannot orient it.
+        let nodes = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let err = integrate_surface_load(
+            &nodes,
+            &[[0usize, 1, 2]],
+            &[],
+            SurfaceLoad::UniformPressure {
+                pressure_pa: 100.0,
+                outward_normal: [0.0, 0.0, 1.0],
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, MeshError::InvalidMesh(_)), "{err:?}");
+        let msg = format!("{err}");
+        assert!(msg.contains("surface triangle 0"), "{msg}");
+        assert!(msg.contains("perpendicular"), "{msg}");
+    }
+
+    #[test]
+    fn uniform_pressure_curved_face_within_90_degrees_is_exact() {
+        // Two triangles whose area vectors sit at +45 and -45 degrees from
+        // the +z hint (each 0.5 * (sin45, 0, cos45) mirrored in x), so the
+        // vector area is exactly (0, 0, cos45) and the resultant is
+        // -p * vector-area. Reversing both windings (uniform negative sign)
+        // must give the identical resultant.
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let nodes = [
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-c, 0.0, c],
+            [2.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [2.0 - c, 0.0, -c],
+        ];
+        let load = SurfaceLoad::UniformPressure {
+            pressure_pa: 100.0,
+            outward_normal: [0.0, 0.0, 1.0],
+        };
+        for tris in [[[0usize, 1, 2], [3, 4, 5]], [[0usize, 2, 1], [3, 5, 4]]] {
+            let loads = integrate_surface_load(&nodes, &tris, &[], load).unwrap();
+            let sum = [
+                loads.iter().map(|(_, f)| f[0]).sum::<f64>(),
+                loads.iter().map(|(_, f)| f[1]).sum::<f64>(),
+                loads.iter().map(|(_, f)| f[2]).sum::<f64>(),
+            ];
+            assert!(sum[0].abs() < 1e-12, "sum {sum:?}");
+            assert!(sum[1].abs() < 1e-12, "sum {sum:?}");
+            assert!((sum[2] + 100.0 * c).abs() < 1e-12, "sum {sum:?}");
+        }
     }
 
     #[test]
