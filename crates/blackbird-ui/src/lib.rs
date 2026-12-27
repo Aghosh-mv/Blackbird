@@ -11,6 +11,7 @@ pub mod app_helpers;
 pub mod bracket_results;
 pub mod cad_jobs;
 pub mod cad_panel;
+pub mod cad_rows;
 pub mod camera;
 pub mod design;
 pub mod edit_history;

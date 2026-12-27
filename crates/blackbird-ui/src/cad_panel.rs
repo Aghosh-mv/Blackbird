@@ -2232,6 +2232,9 @@ impl CadPanelState {
                         SelectionResolveStatus::Ambiguous => BadgeTone::Warning,
                         SelectionResolveStatus::Lost => BadgeTone::Error,
                     };
+                    if let Some(why) = crate::cad_rows::selection_blocker(sel) {
+                        ui.label(egui::RichText::new(format!("⛔ {why}")).small().color(t.error));
+                    }
                     ui.horizontal(|ui| {
                         ui.monospace(&sel.name);
                         ui_kit::status_badge(ui, &format!("{:?}", sel.status), tone, t);
@@ -2262,6 +2265,24 @@ impl CadPanelState {
                 }
             });
             ui.small("No fake placeholder IDs (`F0`/`F1`) are pre-seeded. Unresolved/Ambiguous selections block analysis preflight.");
+            let blocker_rows = crate::cad_rows::topology_blocker_rows(
+                &self.selection.named_selections,
+                &self.preflight_issues,
+            );
+            if blocker_rows.is_empty() {
+                ui.small("No topology/preflight blockers recorded. Run Preflight Checks in Sim Setup to refresh.");
+            } else {
+                ui.label(egui::RichText::new("BLOCKERS").small().color(t.error));
+                for r in &blocker_rows {
+                    let color = match r.tone {
+                        crate::cad_rows::RowTone::Error => t.error,
+                        crate::cad_rows::RowTone::Warning => t.warning,
+                        crate::cad_rows::RowTone::Ok => t.success,
+                        crate::cad_rows::RowTone::Neutral => t.text_secondary,
+                    };
+                    ui.label(egui::RichText::new(format!("{}: {}", r.label, r.value)).small().color(color));
+                }
+            }
         });
     }
 
@@ -2546,6 +2567,19 @@ impl CadPanelState {
                     acc_text
                 ));
                 ui.small("Stress values shown directly from elemental Tet4 outputs (unaveraged).");
+                ui.separator();
+                for r in crate::cad_rows::equilibrium_rows(res.equilibrium.as_ref())
+                    .into_iter()
+                    .chain(crate::cad_rows::provenance_rows(res.provenance.as_ref()))
+                {
+                    let color = match r.tone {
+                        crate::cad_rows::RowTone::Error => t.error,
+                        crate::cad_rows::RowTone::Warning => t.warning,
+                        crate::cad_rows::RowTone::Ok => t.success,
+                        crate::cad_rows::RowTone::Neutral => t.text_secondary,
+                    };
+                    ui.label(egui::RichText::new(format!("{}: {}", r.label, r.value)).small().color(color));
+                }
             }
             ui.add_space(4.0);
             ui.small("Note: Independent CalculiX (ccx) verification is not yet executed on hosts without ccx.");
