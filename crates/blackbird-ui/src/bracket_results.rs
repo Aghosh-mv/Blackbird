@@ -16,6 +16,17 @@
 //! Principal stresses are taken from the real computed stress tensor of each
 //! element (`voigt_stress_pa`) through `principal_stresses_pa` and checked
 //! against the solver's stored principal values.
+//!
+//! The factor-of-safety field (plan 12H §11.1) is derived, not invented:
+//! the saved failure report assesses every element under the von Mises yield
+//! criterion against the material record's `strength.yield_pa` allowable
+//! (the results-file loader pins exactly that), so element FoS is
+//! `yield / von_mises`. `from_parts` re-checks the failure rows (ids,
+//! criterion, allowable, utilisation, stored safety factor) before deriving
+//! anything, and refuses by name if they do not support the field. Display
+//! values are capped at [`FOS_DISPLAY_CAP`]; a zero-stress element has
+//! infinite FoS and is shown at the cap, labelled as capped — never as a
+//! finite measured value, and never NaN/inf in the legend.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -25,7 +36,7 @@ use blackbird_cad::document::CadDocument;
 use blackbird_cad::document_kernel::AnalysisRecord;
 use blackbird_cad::kernel::{discover_external_kernel, GeometryKernel};
 use blackbird_core::cancel::CancelToken;
-use blackbird_structures::failure::principal_stresses_pa;
+use blackbird_structures::failure::{principal_stresses_pa, FailureCriterion};
 use blackbird_structures::workflow::{
     build_bracket_document, run_structural_workflow, WorkflowResults,
 };
@@ -38,6 +49,13 @@ use crate::mesh_field::{map_scalar, ColorMap};
 
 /// Schema written by the results view when it reports a readout (not a file).
 pub const BRACKET_VIEW_SCHEMA: &str = "bb-bracket-results-view/1";
+
+/// Display cap for the factor-of-safety field. FoS is unbounded above
+/// (zero von Mises stress means infinite FoS), so the contour/legend cap
+/// display values here and label capped elements as `>= cap`; the uncapped
+/// value stays available in the probe and the stored minimum. The cap is a
+/// display bound only — it never feeds a safety verdict.
+pub const FOS_DISPLAY_CAP: f64 = 10.0;
 
 /// Named failures of the bracket results view. Every message starts with a
 /// stable code so a caller or a test can identify the cause.
@@ -106,14 +124,18 @@ impl std::error::Error for BracketViewError {}
 #[derive(Debug, Clone)]
 pub struct BracketField {
     pub kind: FieldKind,
-    /// Smallest value in the field, in SI units (m for displacement, Pa for stress).
+    /// Smallest value in the field, in SI units (m for displacement, Pa for
+    /// stress, unitless for factor of safety).
     pub min_si: f64,
-    /// Largest value in the field, in SI units.
+    /// Largest value in the field, in SI units. For factor of safety this is
+    /// the display-capped maximum (see [`FOS_DISPLAY_CAP`]).
     pub max_si: f64,
     /// One value per Tet4 element in `BracketDisplayData::elements` order.
     /// For stress fields this is the element value itself. For displacement
     /// it is the mean of the magnitudes at the element's four nodes; the
-    /// legend and min/max come from the nodal magnitude field.
+    /// legend and min/max come from the nodal magnitude field. For factor
+    /// of safety it is `min(yield / von_mises, FOS_DISPLAY_CAP)`, with a
+    /// zero-stress element at the cap.
     pub element_values: Vec<f64>,
 }
 
@@ -138,14 +160,18 @@ pub enum FieldKind {
     VonMises,
     MaxPrincipal,
     MinPrincipal,
+    /// Element factor of safety against yield, `yield / von_mises`,
+    /// display-capped at [`FOS_DISPLAY_CAP`]. Low is critical.
+    FactorOfSafety,
 }
 
 impl FieldKind {
-    pub const ALL: [FieldKind; 4] = [
+    pub const ALL: [FieldKind; 5] = [
         Self::DisplacementMagnitude,
         Self::VonMises,
         Self::MaxPrincipal,
         Self::MinPrincipal,
+        Self::FactorOfSafety,
     ];
 
     pub fn index(self) -> usize {
@@ -154,6 +180,7 @@ impl FieldKind {
             Self::VonMises => 1,
             Self::MaxPrincipal => 2,
             Self::MinPrincipal => 3,
+            Self::FactorOfSafety => 4,
         }
     }
 
@@ -163,6 +190,7 @@ impl FieldKind {
             Self::VonMises => "von Mises stress",
             Self::MaxPrincipal => "Max principal stress",
             Self::MinPrincipal => "Min principal stress",
+            Self::FactorOfSafety => "Factor of safety (yield / von Mises)",
         }
     }
 
@@ -172,6 +200,7 @@ impl FieldKind {
             Self::VonMises => "von Mises",
             Self::MaxPrincipal => "Max principal",
             Self::MinPrincipal => "Min principal",
+            Self::FactorOfSafety => "Factor of safety",
         }
     }
 
@@ -179,14 +208,17 @@ impl FieldKind {
         match self {
             Self::DisplacementMagnitude => "mm",
             Self::VonMises | Self::MaxPrincipal | Self::MinPrincipal => "MPa",
+            Self::FactorOfSafety => "unitless",
         }
     }
 
-    /// Converts a value from SI (m or Pa) to the display unit of this field.
+    /// Converts a value from SI (m or Pa; FoS is already unitless) to the
+    /// display unit of this field.
     pub fn to_display(self, si: f64) -> f64 {
         match self {
             Self::DisplacementMagnitude => si * 1.0e3,
             Self::VonMises | Self::MaxPrincipal | Self::MinPrincipal => si * 1.0e-6,
+            Self::FactorOfSafety => si,
         }
     }
 
@@ -195,7 +227,27 @@ impl FieldKind {
         match self {
             Self::DisplacementMagnitude => display * 1.0e-3,
             Self::VonMises | Self::MaxPrincipal | Self::MinPrincipal => display * 1.0e6,
+            Self::FactorOfSafety => display,
         }
+    }
+
+    /// Colour-map parameter in `0..=1` for `value` within `[min, max]`
+    /// (Turbo: 0 is the low/cool end, 1 the high/hot end). Factor of
+    /// safety is inverted — low FoS is critical and must render hot —
+    /// every other field maps low to cool as before. A degenerate or
+    /// non-finite range maps to the middle, never NaN.
+    pub fn colour_t(self, value: f64, min: f64, max: f64) -> f32 {
+        let range = max - min;
+        if !value.is_finite() || !range.is_finite() || range <= 0.0 {
+            return 0.5;
+        }
+        let t = ((value - min) / range).clamp(0.0, 1.0);
+        let t = if self == Self::FactorOfSafety {
+            1.0 - t
+        } else {
+            t
+        };
+        t as f32
     }
 }
 
@@ -224,6 +276,12 @@ pub struct DisplayedReadout {
     pub min_principal_pa: f64,
     pub principal_max_abs_pa: f64,
     pub min_safety_factor: Option<f64>,
+    /// Yield strength the FoS field was derived from (`strength.yield_pa`
+    /// allowable in the saved failure report).
+    pub yield_strength_pa: Option<f64>,
+    /// Elements whose true FoS is at/above [`FOS_DISPLAY_CAP`] (including
+    /// zero-stress elements with infinite FoS), shown at the cap.
+    pub fos_capped_elements: usize,
     pub material: String,
     pub node_count: usize,
     pub element_count: usize,
@@ -262,6 +320,10 @@ pub struct ElementProbe {
     pub von_mises_pa: f64,
     pub max_principal_pa: f64,
     pub min_principal_pa: f64,
+    /// Uncapped element factor of safety `yield / von_mises`; `None` when
+    /// the element has zero von Mises stress (FoS is infinite) or no yield
+    /// strength backs the data. Never a capped display value.
+    pub safety_factor: Option<f64>,
     pub run_id: String,
 }
 
@@ -346,8 +408,16 @@ fn point_in_triangle(point: [f32; 2], tri: [[f32; 2]; 3]) -> bool {
 pub struct BracketDisplayData {
     pub document_name: String,
     pub material: String,
-    /// Factor of safety from the stored `AnalysisRecord` (not recomputed here).
+    /// Minimum factor of safety from the stored `AnalysisRecord`, checked
+    /// against the failure report and the derived FoS field in `from_parts`.
     pub safety_factor: Option<f64>,
+    /// Yield strength (Pa) from the failure report's `strength.yield_pa`
+    /// allowable; backs the per-element FoS field. `None` only for
+    /// hand-built data, which `validate` then refuses.
+    pub yield_strength_pa: Option<f64>,
+    /// Elements shown at [`FOS_DISPLAY_CAP`] because their true FoS is
+    /// at/above the cap or infinite (zero von Mises stress).
+    pub fos_capped_elements: usize,
     pub solver: String,
     pub run_id: String,
     pub results_hash: String,
@@ -359,7 +429,7 @@ pub struct BracketDisplayData {
     pub elements: Vec<[usize; 4]>,
     pub element_ids: Vec<usize>,
     pub surface_triangles: Vec<SurfaceTriangle>,
-    fields: [BracketField; 4],
+    fields: [BracketField; 5],
     pub bbox_min: [f64; 3],
     pub bbox_max: [f64; 3],
     pub bbox_diagonal_m: f64,
@@ -368,6 +438,18 @@ pub struct BracketDisplayData {
     pub max_von_mises_pa: f64,
     pub max_principal_pa: f64,
     pub min_principal_pa: f64,
+}
+
+/// Display value of one element's factor of safety: `yield / von_mises`
+/// capped at [`FOS_DISPLAY_CAP`]. Zero von Mises stress means infinite FoS
+/// and displays at the cap. Callers validate `yield_pa` finite/positive and
+/// `von_mises_pa` finite/non-negative first; anything else also lands on
+/// the cap rather than producing NaN/inf for the legend.
+pub fn fos_display_value(yield_pa: f64, von_mises_pa: f64) -> f64 {
+    if !(yield_pa.is_finite() && yield_pa > 0.0) || von_mises_pa.is_nan() || von_mises_pa <= 0.0 {
+        return FOS_DISPLAY_CAP;
+    }
+    (yield_pa / von_mises_pa).min(FOS_DISPLAY_CAP)
 }
 
 fn rel_close(a: f64, b: f64, rel: f64, abs: f64) -> bool {
@@ -448,6 +530,12 @@ impl BracketDisplayData {
         {
             return None;
         }
+        let safety_factor = match self.yield_strength_pa {
+            Some(yield_pa) if yield_pa.is_finite() && yield_pa > 0.0 && von_mises_pa > 0.0 => {
+                Some(yield_pa / von_mises_pa)
+            }
+            _ => None,
+        };
         Some(ElementProbe {
             element_index,
             element_id,
@@ -462,6 +550,7 @@ impl BracketDisplayData {
             von_mises_pa,
             max_principal_pa,
             min_principal_pa,
+            safety_factor,
             run_id: self.run_id.clone(),
         })
     }
@@ -494,6 +583,274 @@ impl BracketDisplayData {
         }
         let (index, distance) = best?;
         Some((self.node_probe(index)?, distance))
+    }
+
+    /// Field-correctness invariants of the display data itself (plan 12H
+    /// §11.2), independent of where it came from: array lengths agree with
+    /// the mesh, every value is finite, element/surface indices are in
+    /// range, each field's min/max match its element values (displacement
+    /// min/max match the nodal magnitudes its element means derive from),
+    /// nodal magnitudes match the displacement vectors, headline values
+    /// match the fields, and the FoS field matches `yield / von_mises`
+    /// capped at [`FOS_DISPLAY_CAP`]. `from_parts` runs this on the data it
+    /// built; hand-built or tampered data is refused by name instead of
+    /// drawing a plausible-looking but incorrect contour.
+    pub fn validate(&self) -> Result<(), String> {
+        let bad = |reason: String| format!("bracket_display_data_invalid: {reason}");
+        let n_nodes = self.nodes_m.len();
+        let n_elements = self.elements.len();
+        if n_nodes == 0 || n_elements == 0 {
+            return Err(bad(format!(
+                "mesh is empty (nodes={n_nodes}, elements={n_elements})"
+            )));
+        }
+        if self.nodal_displacements_m.len() != n_nodes {
+            return Err(bad(format!(
+                "nodal displacement count {} does not match node count {n_nodes}",
+                self.nodal_displacements_m.len()
+            )));
+        }
+        if self.nodal_displacement_magnitudes_m.len() != n_nodes {
+            return Err(bad(format!(
+                "nodal displacement magnitude count {} does not match node count {n_nodes}",
+                self.nodal_displacement_magnitudes_m.len()
+            )));
+        }
+        if self.element_ids.len() != n_elements {
+            return Err(bad(format!(
+                "element id count {} does not match element count {n_elements}",
+                self.element_ids.len()
+            )));
+        }
+        for (i, node) in self.nodes_m.iter().enumerate() {
+            if node.iter().any(|v| !v.is_finite()) {
+                return Err(bad(format!("node {i} has a non-finite coordinate: {node:?}")));
+            }
+            let u = self.nodal_displacements_m[i];
+            if u.iter().any(|v| !v.is_finite()) {
+                return Err(bad(format!("node {i} has a non-finite displacement: {u:?}")));
+            }
+            let mag = self.nodal_displacement_magnitudes_m[i];
+            let expected = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+            if !mag.is_finite() || !rel_close(mag, expected, 1.0e-9, 1.0e-15) {
+                return Err(bad(format!(
+                    "node {i} displacement magnitude {mag:e} m does not match its displacement vector ({expected:e} m)"
+                )));
+            }
+        }
+        for (i, element) in self.elements.iter().enumerate() {
+            for &n in element {
+                if n >= n_nodes {
+                    return Err(bad(format!(
+                        "element {i} references node {n} outside 0..{n_nodes}"
+                    )));
+                }
+            }
+        }
+        for (i, tri) in self.surface_triangles.iter().enumerate() {
+            if tri.element_index >= n_elements {
+                return Err(bad(format!(
+                    "surface triangle {i} references element {} outside 0..{n_elements}",
+                    tri.element_index
+                )));
+            }
+            for &n in &tri.nodes {
+                if n >= n_nodes {
+                    return Err(bad(format!(
+                        "surface triangle {i} references node {n} outside 0..{n_nodes}"
+                    )));
+                }
+            }
+        }
+        if self.surface_triangles.is_empty() {
+            return Err(bad("volume mesh has no boundary triangles".to_string()));
+        }
+        for kind in FieldKind::ALL {
+            let field = self.field(kind);
+            if field.kind != kind {
+                return Err(bad(format!(
+                    "field slot {} holds {:?}, not {kind:?}",
+                    kind.index(),
+                    field.kind
+                )));
+            }
+            if field.element_values.len() != n_elements {
+                return Err(bad(format!(
+                    "field '{}' has {} element values for {n_elements} elements",
+                    kind.label(),
+                    field.element_values.len()
+                )));
+            }
+            if !field.min_si.is_finite() || !field.max_si.is_finite() || field.min_si > field.max_si
+            {
+                return Err(bad(format!(
+                    "field '{}' has invalid min/max {} .. {}",
+                    kind.label(),
+                    field.min_si,
+                    field.max_si
+                )));
+            }
+            for (i, &v) in field.element_values.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(bad(format!(
+                        "field '{}' element {i} value is non-finite ({v})",
+                        kind.label()
+                    )));
+                }
+            }
+            // Min/max must be the extremes of the values they legend.
+            // Displacement is the one documented exception: its legend
+            // extremes are nodal, its element values are nodal means, so
+            // check the nodal extremes and that every mean lies inside.
+            let (lo, hi) = if kind == FieldKind::DisplacementMagnitude {
+                self.nodal_displacement_magnitudes_m
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+                        (lo.min(v), hi.max(v))
+                    })
+            } else {
+                field
+                    .element_values
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+                        (lo.min(v), hi.max(v))
+                    })
+            };
+            if !rel_close(field.min_si, lo, 1.0e-12, 1.0e-15)
+                || !rel_close(field.max_si, hi, 1.0e-12, 1.0e-15)
+            {
+                return Err(bad(format!(
+                    "field '{}' legend min/max {} .. {} do not match its values {} .. {}",
+                    kind.label(),
+                    field.min_si,
+                    field.max_si,
+                    lo,
+                    hi
+                )));
+            }
+            if kind == FieldKind::DisplacementMagnitude {
+                for (i, &v) in field.element_values.iter().enumerate() {
+                    if v < field.min_si || v > field.max_si {
+                        return Err(bad(format!(
+                            "field '{}' element {i} mean {v:e} m lies outside the nodal range {} .. {} m",
+                            kind.label(),
+                            field.min_si,
+                            field.max_si
+                        )));
+                    }
+                }
+            }
+        }
+        // Headlines must be the fields they summarise.
+        let disp = self.field(FieldKind::DisplacementMagnitude);
+        if !rel_close(self.max_displacement_m, disp.max_si, 1.0e-12, 1.0e-15) {
+            return Err(bad(format!(
+                "max displacement {:e} m does not match the displacement field max {:e} m",
+                self.max_displacement_m, disp.max_si
+            )));
+        }
+        let vm = self.field(FieldKind::VonMises);
+        if !rel_close(self.max_von_mises_pa, vm.max_si, 1.0e-12, 1.0e-9) {
+            return Err(bad(format!(
+                "max von Mises {:e} Pa does not match the von Mises field max {:e} Pa",
+                self.max_von_mises_pa, vm.max_si
+            )));
+        }
+        if vm.element_values.iter().any(|&v| v < 0.0) {
+            return Err(bad("von Mises field has a negative element value".to_string()));
+        }
+        let p1 = self.field(FieldKind::MaxPrincipal);
+        let p3 = self.field(FieldKind::MinPrincipal);
+        if !rel_close(self.max_principal_pa, p1.max_si, 1.0e-12, 1.0e-9)
+            || !rel_close(self.min_principal_pa, p3.min_si, 1.0e-12, 1.0e-9)
+        {
+            return Err(bad(format!(
+                "principal headlines {} .. {} Pa do not match the principal fields {} .. {} Pa",
+                self.min_principal_pa, self.max_principal_pa, p3.min_si, p1.max_si
+            )));
+        }
+        // The FoS field must be backed by a yield strength and match it.
+        let yield_pa = match self.yield_strength_pa {
+            Some(y) if y.is_finite() && y > 0.0 => y,
+            other => {
+                return Err(bad(format!(
+                    "factor-of-safety field is not backed by a finite positive yield strength (got {other:?}); refusing to display an underived FoS field"
+                )))
+            }
+        };
+        let fos = self.field(FieldKind::FactorOfSafety);
+        let mut capped = 0_usize;
+        for (i, (&value, &vm_pa)) in fos
+            .element_values
+            .iter()
+            .zip(vm.element_values.iter())
+            .enumerate()
+        {
+            let expected = fos_display_value(yield_pa, vm_pa);
+            if !rel_close(value, expected, 1.0e-12, 1.0e-15) {
+                return Err(bad(format!(
+                    "factor-of-safety element {i} value {value} does not match yield/von_mises capped at {FOS_DISPLAY_CAP} ({expected})"
+                )));
+            }
+            if vm_pa <= 0.0 || yield_pa / vm_pa >= FOS_DISPLAY_CAP {
+                capped += 1;
+            }
+        }
+        if capped != self.fos_capped_elements {
+            return Err(bad(format!(
+                "fos_capped_elements is {} but {capped} elements are at/above the display cap",
+                self.fos_capped_elements
+            )));
+        }
+        if let Some(sf) = self.safety_factor {
+            if !sf.is_finite() || sf <= 0.0 {
+                return Err(bad(format!("invalid minimum factor of safety {sf}")));
+            }
+            // The stored minimum is the uncapped field minimum whenever any
+            // element is below the cap; if every element is capped the
+            // stored minimum is at/above the cap.
+            if fos.min_si < FOS_DISPLAY_CAP
+                && !rel_close(sf, fos.min_si, 1.0e-9, 1.0e-12)
+            {
+                return Err(bad(format!(
+                    "minimum factor of safety {sf} does not match the FoS field minimum {}",
+                    fos.min_si
+                )));
+            }
+            if fos.min_si >= FOS_DISPLAY_CAP && sf < FOS_DISPLAY_CAP {
+                return Err(bad(format!(
+                    "minimum factor of safety {sf} is below the display cap but every FoS element displays at the cap"
+                )));
+            }
+        }
+        if self.bbox_min.iter().chain(&self.bbox_max).any(|v| !v.is_finite())
+            || (0..3).any(|k| self.bbox_min[k] > self.bbox_max[k])
+        {
+            return Err(bad(format!(
+                "bounding box {:?} .. {:?} is invalid",
+                self.bbox_min, self.bbox_max
+            )));
+        }
+        let diag = (0..3)
+            .map(|k| (self.bbox_max[k] - self.bbox_min[k]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if !self.bbox_diagonal_m.is_finite()
+            || self.bbox_diagonal_m <= 0.0
+            || !rel_close(self.bbox_diagonal_m, diag, 1.0e-9, 1.0e-15)
+        {
+            return Err(bad(format!(
+                "bounding-box diagonal {} m does not match the bounding box ({diag} m)",
+                self.bbox_diagonal_m
+            )));
+        }
+        if !self.auto_deformation_scale.is_finite() || self.auto_deformation_scale < 0.0 {
+            return Err(bad(format!(
+                "auto deformation scale {} is invalid",
+                self.auto_deformation_scale
+            )));
+        }
+        Ok(())
     }
 
     /// Builds validated display data. Every length, id, finite check and
@@ -695,8 +1052,119 @@ impl BracketDisplayData {
             )));
         }
 
-        // Factor of safety: shown from the stored analysis record and checked
-        // against the failure assessment saved with the same run.
+        // Factor of safety: the per-element field is derived from the saved
+        // failure report, which assesses every element under the von Mises
+        // yield criterion against the material's `strength.yield_pa`
+        // allowable (the results loader pins exactly that; re-checked here
+        // because `from_parts` can be handed unloaded data). Every row must
+        // agree with the mesh element, the von Mises field and the stored
+        // safety factor before any FoS value is derived.
+        if results.failure.criterion != FailureCriterion::VonMisesYield {
+            return Err(bad(format!(
+                "failure criterion '{}' is not 'von_mises_yield'; no factor-of-safety field can be derived from it",
+                results.failure.criterion.as_str()
+            )));
+        }
+        if results.failure.elements.len() != n_elements {
+            return Err(bad(format!(
+                "failure assessment count {} does not match element count {n_elements}; no per-element factor of safety is available",
+                results.failure.elements.len()
+            )));
+        }
+        let mut yield_strength_pa: Option<f64> = None;
+        for (i, assessment) in results.failure.elements.iter().enumerate() {
+            if assessment.element_id != element_ids[i] {
+                return Err(bad(format!(
+                    "failure assessment {i} is for element {} but mesh element is {}",
+                    assessment.element_id, element_ids[i]
+                )));
+            }
+            if assessment.criterion != FailureCriterion::VonMisesYield {
+                return Err(bad(format!(
+                    "failure assessment {i} criterion '{}' is not 'von_mises_yield'",
+                    assessment.criterion.as_str()
+                )));
+            }
+            if assessment.allowables.len() != 1 {
+                return Err(bad(format!(
+                    "failure assessment {i} has {} allowables, not the single strength.yield_pa allowable",
+                    assessment.allowables.len()
+                )));
+            }
+            let allowable = &assessment.allowables[0];
+            if allowable.property != "strength.yield_pa" {
+                return Err(bad(format!(
+                    "failure allowable property for element {i} is '{}', not 'strength.yield_pa'; yield strength is unavailable",
+                    allowable.property
+                )));
+            }
+            if allowable.material != results.scene.material {
+                return Err(bad(format!(
+                    "failure allowable material for element {i} is '{}', not the results material '{}'",
+                    allowable.material, results.scene.material
+                )));
+            }
+            if !allowable.value_pa.is_finite() || allowable.value_pa <= 0.0 {
+                return Err(bad(format!(
+                    "failure allowable yield strength for element {i} is {} Pa, not finite and positive",
+                    allowable.value_pa
+                )));
+            }
+            match yield_strength_pa {
+                Some(y) if y != allowable.value_pa => {
+                    return Err(bad(format!(
+                        "failure allowable yield strength for element {i} is {} Pa, not the {y} Pa recorded for the other elements",
+                        allowable.value_pa
+                    )));
+                }
+                _ => yield_strength_pa = Some(allowable.value_pa),
+            }
+            if !rel_close(
+                assessment.governing_stress_pa,
+                vm_values[i],
+                1.0e-9,
+                1.0e-6,
+            ) {
+                return Err(bad(format!(
+                    "failure governing stress for element {i} is {:e} Pa, not its von Mises stress {:e} Pa",
+                    assessment.governing_stress_pa, vm_values[i]
+                )));
+            }
+            let expected_utilisation = vm_values[i] / allowable.value_pa;
+            if !assessment.utilisation.is_finite()
+                || !rel_close(assessment.utilisation, expected_utilisation, 1.0e-9, 1.0e-15)
+            {
+                return Err(bad(format!(
+                    "failure utilisation for element {i} is {}, not von_mises/yield ({expected_utilisation})",
+                    assessment.utilisation
+                )));
+            }
+            match assessment.safety_factor {
+                Some(sf) => {
+                    if vm_values[i] <= 0.0
+                        || !sf.is_finite()
+                        || !rel_close(sf, allowable.value_pa / vm_values[i], 1.0e-9, 1.0e-15)
+                    {
+                        return Err(bad(format!(
+                            "failure safety factor for element {i} is {sf}, not yield/von_mises"
+                        )));
+                    }
+                }
+                None => {
+                    if vm_values[i] > 0.0 {
+                        return Err(bad(format!(
+                            "failure safety factor for element {i} is missing although its von Mises stress is {:e} Pa",
+                            vm_values[i]
+                        )));
+                    }
+                }
+            }
+        }
+        let yield_strength_pa = yield_strength_pa.ok_or_else(|| {
+            bad("no yield strength allowable in the failure report; factor-of-safety field unavailable".to_string())
+        })?;
+        // Headline factor of safety: shown from the stored analysis record
+        // and checked against the failure assessment saved with the same run.
         match (record.min_safety_factor_yield, results.failure.min_safety_factor) {
             (Some(a), Some(b)) => {
                 if !a.is_finite() || a <= 0.0 || !b.is_finite() || b <= 0.0 {
@@ -743,6 +1211,18 @@ impl BracketDisplayData {
         let (vm_min, vm_max) = stress_range(&vm_values);
         let (p1_min, p1_max) = stress_range(&max_principal_values);
         let (p3_min, p3_max) = stress_range(&min_principal_values);
+        // FoS element values: yield / von_mises, display-capped; a
+        // zero-stress element (infinite FoS) displays at the cap and is
+        // counted so the legend/probe can label it capped.
+        let fos_values: Vec<f64> = vm_values
+            .iter()
+            .map(|&vm| fos_display_value(yield_strength_pa, vm))
+            .collect();
+        let fos_capped_elements = vm_values
+            .iter()
+            .filter(|&&vm| vm <= 0.0 || yield_strength_pa / vm >= FOS_DISPLAY_CAP)
+            .count();
+        let (fos_min, fos_max) = stress_range(&fos_values);
 
         let fields = [
             BracketField {
@@ -768,6 +1248,12 @@ impl BracketDisplayData {
                 min_si: p3_min,
                 max_si: p3_max,
                 element_values: min_principal_values,
+            },
+            BracketField {
+                kind: FieldKind::FactorOfSafety,
+                min_si: fos_min,
+                max_si: fos_max,
+                element_values: fos_values,
             },
         ];
 
@@ -795,10 +1281,12 @@ impl BracketDisplayData {
         let auto_scale = 0.08 * diagonal / max_disp.max(f64::MIN_POSITIVE);
 
         let _ = document_path;
-        Ok(Self {
+        let data = Self {
             document_name: document_name.to_string(),
             material: record.material.clone(),
             safety_factor: record.min_safety_factor_yield,
+            yield_strength_pa: Some(yield_strength_pa),
+            fos_capped_elements,
             solver: record.solver.clone(),
             run_id: record.run_id.clone(),
             results_hash: record.results_hash.clone(),
@@ -819,7 +1307,11 @@ impl BracketDisplayData {
             max_von_mises_pa: max_vm,
             max_principal_pa: max_principal,
             min_principal_pa: min_principal,
-        })
+        };
+        // §11.2: the built display data must satisfy its own invariants
+        // before anything is drawn from it.
+        data.validate().map_err(bad)?;
+        Ok(data)
     }
 
     pub fn readout(&self, field: FieldKind) -> DisplayedReadout {
@@ -840,6 +1332,8 @@ impl BracketDisplayData {
             min_principal_pa: self.min_principal_pa,
             principal_max_abs_pa: self.max_principal_pa.abs().max(self.min_principal_pa.abs()),
             min_safety_factor: self.safety_factor,
+            yield_strength_pa: self.yield_strength_pa,
+            fos_capped_elements: self.fos_capped_elements,
             material: self.material.clone(),
             node_count: self.nodes_m.len(),
             element_count: self.elements.len(),
@@ -885,9 +1379,14 @@ fn format_number(value: f64) -> String {
     }
 }
 
-/// Formats a display-unit value with its field unit (for example `3.5854 MPa`).
+/// Formats a display-unit value with its field unit (for example `3.5854 MPa`;
+/// factor of safety is unitless and prints as the bare number).
 pub fn format_quantity(kind: FieldKind, display_value: f64) -> String {
-    format!("{} {}", format_number(display_value), kind.unit())
+    if kind == FieldKind::FactorOfSafety {
+        format_number(display_value)
+    } else {
+        format!("{} {}", format_number(display_value), kind.unit())
+    }
 }
 
 fn resolve_results_path(doc_path: &Path, results_path: &str) -> PathBuf {
@@ -1106,6 +1605,153 @@ fn build_job(
 
 type WorkerResult = Result<(Option<PathBuf>, BracketDisplayData), BracketViewError>;
 
+/// Identity of the data a cached buffer was derived from (plan 12H §11.4):
+/// the run and its results hash, plus mesh sizes so a same-named reload
+/// with a different mesh cannot hit a stale buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DataIdentity {
+    run_id: String,
+    results_hash: String,
+    node_count: usize,
+    element_count: usize,
+}
+
+impl DataIdentity {
+    fn of(data: &BracketDisplayData) -> Self {
+        Self {
+            run_id: data.run_id.clone(),
+            results_hash: data.results_hash.clone(),
+            node_count: data.nodes_m.len(),
+            element_count: data.elements.len(),
+        }
+    }
+}
+
+/// Cache of deformed node positions `x + scale * u`, recomputed only when
+/// the data identity or the effective scale (by bit pattern, so `0.0` vs
+/// `-0.0` and NaN payloads cannot alias) changes.
+#[derive(Debug, Default)]
+struct DeformedCache {
+    key: Option<(DataIdentity, u64)>,
+    positions: Vec<[f64; 3]>,
+    recomputes: usize,
+}
+
+impl DeformedCache {
+    fn positions(&mut self, data: &BracketDisplayData, scale: f64) -> &[[f64; 3]] {
+        let key = (DataIdentity::of(data), scale.to_bits());
+        if self.key.as_ref() != Some(&key) {
+            self.positions = (0..data.nodes_m.len())
+                .map(|i| data.deformed_node(i, scale))
+                .collect();
+            self.key = Some(key);
+            self.recomputes += 1;
+        }
+        &self.positions
+    }
+
+    fn clear(&mut self) {
+        self.key = None;
+        self.positions.clear();
+    }
+}
+
+/// View parameters a projection depends on, by bit pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ViewKey {
+    yaw_bits: u32,
+    pitch_bits: u32,
+    px_per_m_bits: u32,
+    center_x_bits: u32,
+    center_y_bits: u32,
+}
+
+/// Cache of projected node positions (screen point + view depth, larger
+/// depth nearer the camera) for the deformed surface and the undeformed
+/// wireframe. The deformed slot also keys on the deformation scale; the
+/// undeformed slot does not, so changing exaggeration alone does not
+/// reproject the wireframe.
+#[derive(Debug)]
+struct ProjectedSlot {
+    identity: DataIdentity,
+    /// Deformation scale bits; `None` for the undeformed wireframe.
+    scale_bits: Option<u64>,
+    view: ViewKey,
+    projected: Vec<(Pos2, f32)>,
+}
+
+#[derive(Debug, Default)]
+struct ProjectedCache {
+    deformed: Option<ProjectedSlot>,
+    undeformed: Option<ProjectedSlot>,
+    recomputes: usize,
+}
+
+impl ProjectedCache {
+    fn deformed(
+        &mut self,
+        data: &BracketDisplayData,
+        scale: f64,
+        view: ViewKey,
+        deformed: &[[f64; 3]],
+        project: impl Fn([f64; 3]) -> (Pos2, f32),
+    ) {
+        let identity = DataIdentity::of(data);
+        let hit = matches!(
+            &self.deformed,
+            Some(slot) if slot.identity == identity
+                && slot.scale_bits == Some(scale.to_bits())
+                && slot.view == view
+        );
+        if !hit {
+            let projected = deformed.iter().map(|&p| project(p)).collect();
+            self.deformed = Some(ProjectedSlot {
+                identity,
+                scale_bits: Some(scale.to_bits()),
+                view,
+                projected,
+            });
+            self.recomputes += 1;
+        }
+    }
+
+    fn deformed_slice(&self) -> &[(Pos2, f32)] {
+        self.deformed.as_ref().map_or(&[], |slot| &slot.projected)
+    }
+
+    fn undeformed(
+        &mut self,
+        data: &BracketDisplayData,
+        view: ViewKey,
+        project: impl Fn([f64; 3]) -> (Pos2, f32),
+    ) {
+        let identity = DataIdentity::of(data);
+        let hit = matches!(
+            &self.undeformed,
+            Some(slot) if slot.identity == identity && slot.view == view
+        );
+        if !hit {
+            let projected = data.nodes_m.iter().map(|&p| project(p)).collect();
+            self.undeformed = Some(ProjectedSlot {
+                identity,
+                scale_bits: None,
+                view,
+                projected,
+            });
+            self.recomputes += 1;
+        }
+    }
+
+    fn undeformed_slice(&self) -> &[(Pos2, f32)] {
+        self.undeformed.as_ref().map_or(&[], |slot| &slot.projected)
+    }
+
+    fn clear(&mut self) {
+        self.deformed = None;
+        self.undeformed = None;
+    }
+}
+
 /// Application state for the bracket structural results window.
 pub struct BracketResultsState {
     /// Window visible flag.
@@ -1126,6 +1772,10 @@ pub struct BracketResultsState {
     pub auto_deformation: bool,
     /// Multiplier on the auto deformation scale.
     pub exaggeration: f32,
+    /// Show the deformed mesh surface (the coloured contour). Independent
+    /// of the undeformed wireframe overlay; hiding the surface also
+    /// disables click probing of it.
+    pub show_mesh: bool,
     /// Overlay the undeformed mesh wireframe.
     pub show_undeformed: bool,
     /// Last click probe (mesh element + nearest mesh node), if any.
@@ -1133,6 +1783,10 @@ pub struct BracketResultsState {
     pub yaw: f32,
     pub pitch: f32,
     pub zoom: f32,
+    /// §11.4 derived-buffer caches; taken out during `ui` so the data
+    /// borrow and the cache borrow do not fight.
+    deformed_cache: DeformedCache,
+    projected_cache: ProjectedCache,
     pending: Option<Receiver<WorkerResult>>,
     running: bool,
     job_label: String,
@@ -1157,11 +1811,14 @@ impl BracketResultsState {
             selected_field: FieldKind::DisplacementMagnitude,
             auto_deformation: true,
             exaggeration: 1.0,
+            show_mesh: true,
             show_undeformed: false,
             probe: None,
             yaw: 0.62,
             pitch: 0.42,
             zoom: 1.0,
+            deformed_cache: DeformedCache::default(),
+            projected_cache: ProjectedCache::default(),
             pending: None,
             running: false,
             job_label: String::new(),
@@ -1221,6 +1878,8 @@ impl BracketResultsState {
         self.data = Some(data);
         self.probe = None;
         self.error = None;
+        self.deformed_cache.clear();
+        self.projected_cache.clear();
     }
 
     fn apply_failure(&mut self, message: String) {
@@ -1242,6 +1901,8 @@ impl BracketResultsState {
             Err(e) => {
                 let msg = e.to_string();
                 self.data = None;
+                self.deformed_cache.clear();
+                self.projected_cache.clear();
                 self.error = Some(msg.clone());
                 self.status = "No structural results loaded.".to_string();
                 Err(e)
@@ -1552,7 +2213,11 @@ impl BracketResultsState {
         let mut choose_field = self.selected_field;
         let mut auto_deformation = self.auto_deformation;
         let mut exaggeration = self.exaggeration;
+        let mut show_mesh = self.show_mesh;
         let mut show_undeformed = self.show_undeformed;
+        // §11.4 caches live outside the `data` borrow for this frame.
+        let mut deformed_cache = std::mem::take(&mut self.deformed_cache);
+        let mut projected_cache = std::mem::take(&mut self.projected_cache);
         let mut probe = self.probe.clone();
         let mut yaw = self.yaw;
         let mut pitch = self.pitch;
@@ -1658,7 +2323,10 @@ impl BracketResultsState {
                 )
                 .on_hover_text("Multiplier on the automatic deformation scale");
             }
-            ui.checkbox(&mut show_undeformed, "Undeformed wireframe");
+            ui.checkbox(&mut show_mesh, "Show mesh (deformed surface)")
+                .on_hover_text("Coloured deformed boundary surface; hiding it also disables click probing");
+            ui.checkbox(&mut show_undeformed, "Undeformed wireframe")
+                .on_hover_text("Original (undeformed) mesh edges, independent of the deformed surface");
         });
 
         let effective_scale = if auto_deformation {
@@ -1666,12 +2334,33 @@ impl BracketResultsState {
         } else {
             1.0
         };
+        let display_mode = match (show_mesh, show_undeformed) {
+            (true, true) => "deformed surface + undeformed wireframe overlay",
+            (true, false) => "deformed surface",
+            (false, true) => "undeformed wireframe only (deformed surface hidden)",
+            (false, false) => "mesh hidden (surface and wireframe off)",
+        };
+        let fos_note = if choose_field == FieldKind::FactorOfSafety {
+            format!(
+                "   | yield {} MPa, low FoS is critical (hot), {} element(s) at/above display cap {} (incl. zero-stress)",
+                readout
+                    .yield_strength_pa
+                    .map(|y| format!("{:.1}", y * 1.0e-6))
+                    .unwrap_or_else(|| "unavailable".to_string()),
+                readout.fos_capped_elements,
+                format_number(FOS_DISPLAY_CAP)
+            )
+        } else {
+            String::new()
+        };
         ui.label(
             egui::RichText::new(format!(
-                "Field: {}   min {}   max {}   | deformation {} (real nodal |u|, 1 unit = {:.3} mm of display)",
+                "Field: {}   min {}   max {}{}   | display: {}   | deformation {} (real nodal |u|, 1 unit = {:.3} mm of display)",
                 readout.field_label,
                 format_quantity(choose_field, readout.legend_min_display),
                 format_quantity(choose_field, readout.legend_max_display),
+                fos_note,
+                display_mode,
                 if auto_deformation {
                     format!("auto x{effective_scale:.3e}")
                 } else {
@@ -1711,7 +2400,6 @@ impl BracketResultsState {
         }
 
         let active = data.field(choose_field);
-        let range = active.max_si - active.min_si;
         let center = [
             0.5 * (data.bbox_min[0] + data.bbox_max[0]),
             0.5 * (data.bbox_min[1] + data.bbox_max[1]),
@@ -1745,17 +2433,40 @@ impl BracketResultsState {
             )
         };
 
-        let deformed: Vec<[f64; 3]> = (0..data.nodes_m.len())
-            .map(|i| data.deformed_node(i, effective_scale))
-            .collect();
-        let undeformed_proj: Vec<Pos2> = data.nodes_m.iter().map(|&p| project(p).0).collect();
-        let deformed_proj: Vec<Pos2> = deformed.iter().map(|&p| project(p).0).collect();
+        // §11.4: deformed positions and both projections are cached and
+        // recomputed only when data identity, scale or view changes.
+        let view_key = ViewKey {
+            yaw_bits: yaw.to_bits(),
+            pitch_bits: pitch.to_bits(),
+            px_per_m_bits: px_per_m.to_bits(),
+            center_x_bits: view_center.x.to_bits(),
+            center_y_bits: view_center.y.to_bits(),
+        };
+        // Copy the (small) deformed slice reference out of the cache
+        // borrow by filling projections first, then re-borrowing both.
+        {
+            let deformed = deformed_cache.positions(data, effective_scale);
+            projected_cache.deformed(data, effective_scale, view_key, deformed, project);
+        }
+        if show_undeformed {
+            projected_cache.undeformed(data, view_key, project);
+        }
+        let deformed: &[[f64; 3]] = deformed_cache.positions(data, effective_scale);
+        let deformed_proj: &[(Pos2, f32)] = projected_cache.deformed_slice();
+        let undeformed_proj: &[(Pos2, f32)] = projected_cache.undeformed_slice();
 
         // Painter's algorithm: far triangles first.
         let mut tris: Vec<(f32, [Pos2; 3], Color32, ProjectedTriangle)> =
             Vec::with_capacity(data.surface_triangles.len());
         let light = glam::Vec3::new(0.35, 0.75, 0.55).normalize();
-        for tri in &data.surface_triangles {
+        // Hidden surface: no triangle build, paint or click-probe; the
+        // undeformed wireframe below stays independent.
+        let surface: &[SurfaceTriangle] = if show_mesh {
+            &data.surface_triangles
+        } else {
+            &[]
+        };
+        for tri in surface {
             let n = tri.nodes;
             let a3 = glam::Vec3::new(
                 (deformed[n[0]][0] - center[0]) as f32,
@@ -1787,11 +2498,8 @@ impl BracketResultsState {
             let diffuse = view_n.dot(light).abs().clamp(0.0, 1.0);
 
             let value = active.element_values[tri.element_index];
-            let t = if range > 0.0 {
-                ((value - active.min_si) / range).clamp(0.0, 1.0) as f32
-            } else {
-                0.5
-            };
+            // FoS inverts inside colour_t: low FoS (critical) renders hot.
+            let t = choose_field.colour_t(value, active.min_si, active.max_si);
             let mut rgba = map_scalar(t, &ColorMap::Turbo);
             let shade = 0.42 + 0.58 * diffuse;
             rgba[0] = (rgba[0] * shade).clamp(0.0, 1.0);
@@ -1802,13 +2510,12 @@ impl BracketResultsState {
                 (rgba[1] * 255.0) as u8,
                 (rgba[2] * 255.0) as u8,
             );
-            let d = {
-                let p0 = project(deformed[n[0]]).1;
-                let p1 = project(deformed[n[1]]).1;
-                let p2 = project(deformed[n[2]]).1;
-                (p0 + p1 + p2) / 3.0
-            };
-            let pts = [deformed_proj[n[0]], deformed_proj[n[1]], deformed_proj[n[2]]];
+            let d = (deformed_proj[n[0]].1 + deformed_proj[n[1]].1 + deformed_proj[n[2]].1) / 3.0;
+            let pts = [
+                deformed_proj[n[0]].0,
+                deformed_proj[n[1]].0,
+                deformed_proj[n[2]].0,
+            ];
             tris.push((
                 d,
                 pts,
@@ -1836,7 +2543,7 @@ impl BracketResultsState {
                 let n = tri.nodes;
                 for (i, j) in [(n[0], n[1]), (n[1], n[2]), (n[2], n[0])] {
                     painter.line_segment(
-                        [undeformed_proj[i], undeformed_proj[j]],
+                        [undeformed_proj[i].0, undeformed_proj[j].0],
                         Stroke::new(0.7, wire),
                     );
                 }
@@ -1845,7 +2552,7 @@ impl BracketResultsState {
 
         // Click (not drag) probes the front-most boundary element under the
         // pointer; mesh ids are labelled as mesh ids, not CAD topology ids.
-        if response.clicked() {
+        if show_mesh && response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
                 let projected: Vec<ProjectedTriangle> =
                     tris.iter().map(|(_, _, _, t)| *t).collect();
@@ -1857,8 +2564,8 @@ impl BracketResultsState {
                             .nodes
                             .iter()
                             .min_by(|&&a, &&b| {
-                                let da = deformed_proj[a].distance_sq(pos);
-                                let db = deformed_proj[b].distance_sq(pos);
+                                let da = deformed_proj[a].0.distance_sq(pos);
+                                let db = deformed_proj[b].0.distance_sq(pos);
                                 da.total_cmp(&db)
                             })
                             .copied()?;
@@ -1884,7 +2591,7 @@ impl BracketResultsState {
             }
         }
         if let Some(pr) = &probe {
-            let node_pos = deformed_proj[pr.nearest_node.node_index];
+            let node_pos = deformed_proj[pr.nearest_node.node_index].0;
             let marker = Color32::from_rgb(255, 210, 63);
             painter.circle_stroke(node_pos, 7.0, Stroke::new(2.0, marker));
             painter.line_segment(
@@ -1903,7 +2610,7 @@ impl BracketResultsState {
                 let n = tri.nodes;
                 for (i, j) in [(n[0], n[1]), (n[1], n[2]), (n[2], n[0])] {
                     painter.line_segment(
-                        [deformed_proj[i], deformed_proj[j]],
+                        [deformed_proj[i].0, deformed_proj[j].0],
                         Stroke::new(1.8, marker),
                     );
                 }
@@ -1920,7 +2627,15 @@ impl BracketResultsState {
         for k in 0..steps {
             let t0 = k as f32 / steps as f32;
             let t1 = (k + 1) as f32 / steps as f32;
-            let rgba = map_scalar(0.5 * (t0 + t1), &ColorMap::Turbo);
+            // Fraction up the bar -> field value -> colour, so the FoS
+            // legend inverts with the contour (critical minimum at the
+            // bottom renders hot); other fields are unchanged.
+            let frac = 0.5 * (t0 + t1) as f64;
+            let value = active.min_si + frac * (active.max_si - active.min_si);
+            let rgba = map_scalar(
+                choose_field.colour_t(value, active.min_si, active.max_si),
+                &ColorMap::Turbo,
+            );
             let color = Color32::from_rgb(
                 (rgba[0] * 255.0) as u8,
                 (rgba[1] * 255.0) as u8,
@@ -1967,7 +2682,11 @@ impl BracketResultsState {
         painter.text(
             Pos2::new(legend_x + bar_w + 6.0, bar_top),
             egui::Align2::LEFT_CENTER,
-            format_number(readout.legend_max_display),
+            if choose_field == FieldKind::FactorOfSafety && readout.fos_capped_elements > 0 {
+                format!(">={}", format_number(readout.legend_max_display))
+            } else {
+                format_number(readout.legend_max_display)
+            },
             label_font.clone(),
             text_color,
         );
@@ -2000,10 +2719,21 @@ impl BracketResultsState {
         if let Some(pr) = &probe {
             let e = &pr.element;
             let n = &pr.nearest_node;
+            // Uncapped FoS, with the display cap / infinite case named.
+            let fos_text = match e.safety_factor {
+                Some(sf) if sf >= FOS_DISPLAY_CAP => {
+                    format!("FoS {} (shown capped at {})", format_number(sf), format_number(FOS_DISPLAY_CAP))
+                }
+                Some(sf) => format!("FoS {}", format_number(sf)),
+                None if e.von_mises_pa <= 0.0 => {
+                    format!("FoS infinite (zero von Mises stress, shown capped at {})", format_number(FOS_DISPLAY_CAP))
+                }
+                None => "FoS not available (no yield strength)".to_string(),
+            };
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(format!(
-                        "PROBE mesh element {} ({} #{}, nodes {:?}) centroid [{:.2}, {:.2}, {:.2}] mm: {} = {} | von Mises {} | principal {} .. {} | nearest mesh node {} at [{:.2}, {:.2}, {:.2}] mm, u = [{:.4}, {:.4}, {:.4}] mm, |u| = {} | run {}",
+                        "PROBE mesh element {} ({} #{}, nodes {:?}) centroid [{:.2}, {:.2}, {:.2}] mm: {} = {} | von Mises {} | principal {} .. {} | {} | nearest mesh node {} at [{:.2}, {:.2}, {:.2}] mm, u = [{:.4}, {:.4}, {:.4}] mm, |u| = {} | run {}",
                         e.element_index,
                         e.element_kind,
                         e.element_id,
@@ -2016,6 +2746,7 @@ impl BracketResultsState {
                         format_quantity(FieldKind::VonMises, FieldKind::VonMises.to_display(e.von_mises_pa)),
                         format_quantity(FieldKind::MinPrincipal, FieldKind::MinPrincipal.to_display(e.min_principal_pa)),
                         format_quantity(FieldKind::MaxPrincipal, FieldKind::MaxPrincipal.to_display(e.max_principal_pa)),
+                        fos_text,
                         n.node_index,
                         n.coordinates_m[0] * 1.0e3,
                         n.coordinates_m[1] * 1.0e3,
@@ -2044,7 +2775,10 @@ impl BracketResultsState {
         self.selected_field = choose_field;
         self.auto_deformation = auto_deformation;
         self.exaggeration = exaggeration;
+        self.show_mesh = show_mesh;
         self.show_undeformed = show_undeformed;
+        self.deformed_cache = deformed_cache;
+        self.projected_cache = projected_cache;
         self.probe = probe;
         self.yaw = yaw;
         self.pitch = pitch;
@@ -2140,7 +2874,8 @@ mod tests {
         }
         assert_eq!(FieldKind::DisplacementMagnitude.unit(), "mm");
         assert_eq!(FieldKind::VonMises.unit(), "MPa");
-        assert_eq!(FieldKind::ALL.len(), 4);
+        assert_eq!(FieldKind::ALL.len(), 5);
+        assert_eq!(FieldKind::FactorOfSafety.unit(), "unitless");
     }
 
     #[test]
@@ -2176,6 +2911,8 @@ mod tests {
             document_name: "d".into(),
             material: "m".into(),
             safety_factor: Some(2.0),
+            yield_strength_pa: Some(2.0e6),
+            fos_capped_elements: 0,
             solver: "linear_static".into(),
             run_id: "run".into(),
             results_hash: "h".into(),
@@ -2203,10 +2940,11 @@ mod tests {
             element_ids: vec![0],
             surface_triangles: vec![],
             fields: [
-                BracketField { kind: FieldKind::DisplacementMagnitude, min_si: 0.0, max_si: 3.0e-6, element_values: vec![3.0e-6] },
-                BracketField { kind: FieldKind::VonMises, min_si: 0.0, max_si: 1.0e6, element_values: vec![1.0e6] },
-                BracketField { kind: FieldKind::MaxPrincipal, min_si: 0.0, max_si: 2.0e6, element_values: vec![2.0e6] },
-                BracketField { kind: FieldKind::MinPrincipal, min_si: -1.0e6, max_si: 0.0, element_values: vec![-1.0e6] },
+                BracketField { kind: FieldKind::DisplacementMagnitude, min_si: 3.0e-6, max_si: 3.0e-6, element_values: vec![3.0e-6] },
+                BracketField { kind: FieldKind::VonMises, min_si: 1.0e6, max_si: 1.0e6, element_values: vec![1.0e6] },
+                BracketField { kind: FieldKind::MaxPrincipal, min_si: 2.0e6, max_si: 2.0e6, element_values: vec![2.0e6] },
+                BracketField { kind: FieldKind::MinPrincipal, min_si: -1.0e6, max_si: -1.0e6, element_values: vec![-1.0e6] },
+                BracketField { kind: FieldKind::FactorOfSafety, min_si: 2.0, max_si: 2.0, element_values: vec![2.0] },
             ],
             bbox_min: [0.0; 3],
             bbox_max: [0.01; 3],
@@ -2228,6 +2966,8 @@ mod tests {
             document_name: "d".into(),
             material: "m".into(),
             safety_factor: Some(2.0),
+            yield_strength_pa: Some(2.0e6),
+            fos_capped_elements: 0,
             solver: "linear_static".into(),
             run_id: "run-7".into(),
             results_hash: "h".into(),
@@ -2266,9 +3006,10 @@ mod tests {
             surface_triangles: vec![],
             fields: [
                 BracketField { kind: FieldKind::DisplacementMagnitude, min_si: 0.0, max_si: 5.0e-6, element_values: vec![1.25e-6] },
-                BracketField { kind: FieldKind::VonMises, min_si: 0.0, max_si: 1.0e6, element_values: vec![1.0e6] },
-                BracketField { kind: FieldKind::MaxPrincipal, min_si: 0.0, max_si: 2.0e6, element_values: vec![2.0e6] },
-                BracketField { kind: FieldKind::MinPrincipal, min_si: -1.0e6, max_si: 0.0, element_values: vec![-1.0e6] },
+                BracketField { kind: FieldKind::VonMises, min_si: 1.0e6, max_si: 1.0e6, element_values: vec![1.0e6] },
+                BracketField { kind: FieldKind::MaxPrincipal, min_si: 2.0e6, max_si: 2.0e6, element_values: vec![2.0e6] },
+                BracketField { kind: FieldKind::MinPrincipal, min_si: -1.0e6, max_si: -1.0e6, element_values: vec![-1.0e6] },
+                BracketField { kind: FieldKind::FactorOfSafety, min_si: 2.0, max_si: 2.0, element_values: vec![2.0] },
             ],
             bbox_min: [0.0; 3],
             bbox_max: [0.01; 3],
@@ -2331,5 +3072,164 @@ mod tests {
         assert_eq!(pick_projected_triangle([500.0, 500.0], &tris, 24.0), None);
         assert_eq!(pick_projected_triangle([f32::NAN, 0.0], &tris, 24.0), None);
         assert_eq!(pick_projected_triangle([10.0, 10.0], &[], 24.0), None);
+    }
+
+    #[test]
+    fn fos_field_derivation_cap_and_colour_direction() {
+        // yield / von_mises, capped; zero stress is infinite -> cap, never inf.
+        assert_eq!(fos_display_value(200.0e6, 100.0e6), 2.0);
+        assert_eq!(fos_display_value(200.0e6, 1.0e6), FOS_DISPLAY_CAP);
+        assert_eq!(fos_display_value(200.0e6, 0.0), FOS_DISPLAY_CAP);
+        assert!(fos_display_value(200.0e6, 0.0).is_finite());
+        // Low FoS is critical and renders hot (t=1); high FoS cool (t=0).
+        let fos = FieldKind::FactorOfSafety;
+        assert_eq!(fos.colour_t(1.0, 1.0, 10.0), 1.0);
+        assert_eq!(fos.colour_t(10.0, 1.0, 10.0), 0.0);
+        assert_eq!(fos.colour_t(5.5, 1.0, 10.0), 0.5);
+        // Other fields keep low=cool, high=hot; degenerate range is mid.
+        assert_eq!(FieldKind::VonMises.colour_t(1.0, 1.0, 10.0), 0.0);
+        assert_eq!(FieldKind::VonMises.colour_t(10.0, 1.0, 10.0), 1.0);
+        assert_eq!(fos.colour_t(2.0, 2.0, 2.0), 0.5);
+        assert_eq!(fos.colour_t(f64::NAN, 1.0, 10.0), 0.5);
+        assert_eq!(format_quantity(fos, 2.5), "2.5000");
+
+        // Probe: capped display value, uncapped safety factor.
+        let d = probe_fixture();
+        let el = d.element_probe(0, FieldKind::FactorOfSafety).unwrap();
+        assert_eq!(el.field_value_display, 2.0);
+        assert_eq!(el.unit, "unitless");
+        assert_eq!(el.safety_factor, Some(2.0));
+        let readout = d.readout(FieldKind::FactorOfSafety);
+        assert_eq!(readout.legend_min_display, 2.0);
+        assert_eq!(readout.yield_strength_pa, Some(2.0e6));
+        assert_eq!(readout.fos_capped_elements, 0);
+
+        // Zero-stress element: infinite FoS shown at the cap, labelled by
+        // the capped count; probe safety factor is None, not a number.
+        let mut zero = probe_fixture();
+        zero.fields[FieldKind::VonMises.index()].element_values = vec![0.0];
+        zero.fields[FieldKind::VonMises.index()].min_si = 0.0;
+        zero.fields[FieldKind::VonMises.index()].max_si = 0.0;
+        zero.max_von_mises_pa = 0.0;
+        zero.fields[FieldKind::FactorOfSafety.index()].element_values = vec![FOS_DISPLAY_CAP];
+        zero.fields[FieldKind::FactorOfSafety.index()].min_si = FOS_DISPLAY_CAP;
+        zero.fields[FieldKind::FactorOfSafety.index()].max_si = FOS_DISPLAY_CAP;
+        zero.fos_capped_elements = 1;
+        zero.safety_factor = None;
+        zero.validate().unwrap();
+        let el = zero.element_probe(0, FieldKind::FactorOfSafety).unwrap();
+        assert_eq!(el.field_value_display, FOS_DISPLAY_CAP);
+        assert_eq!(el.safety_factor, None);
+    }
+
+    #[test]
+    fn validate_refuses_tampered_display_data_by_name() {
+        let d = probe_fixture();
+        d.validate().unwrap();
+
+        let mut t = d.clone();
+        t.fields[FieldKind::VonMises.index()].element_values.pop();
+        assert!(t.validate().unwrap_err().contains("element values"), "field length");
+
+        let mut t = d.clone();
+        t.nodal_displacements_m.pop();
+        assert!(t.validate().unwrap_err().contains("nodal displacement count"));
+
+        let mut t = d.clone();
+        t.nodal_displacement_magnitudes_m.pop();
+        assert!(t.validate().unwrap_err().contains("magnitude count"));
+
+        let mut t = d.clone();
+        t.nodes_m[0][0] = f64::NAN;
+        assert!(t.validate().unwrap_err().contains("non-finite coordinate"));
+
+        let mut t = d.clone();
+        t.nodal_displacements_m[1][0] = f64::INFINITY;
+        assert!(t.validate().unwrap_err().contains("non-finite displacement"));
+
+        let mut t = d.clone();
+        t.elements[0][3] = 99;
+        assert!(t.validate().unwrap_err().contains("references node 99"));
+
+        let mut t = d.clone();
+        t.fields[FieldKind::VonMises.index()].min_si = 0.0;
+        assert!(t.validate().unwrap_err().contains("legend min/max"));
+
+        let mut t = d.clone();
+        t.fields[FieldKind::VonMises.index()].element_values[0] = f64::NAN;
+        assert!(t.validate().unwrap_err().contains("non-finite"));
+
+        let mut t = d.clone();
+        t.surface_triangles[0].element_index = 7;
+        assert!(t.validate().unwrap_err().contains("surface triangle 0"));
+
+        // FoS value inconsistent with yield/von_mises (min/max kept
+        // consistent so the FoS check itself is what refuses).
+        let mut t = d.clone();
+        let fos = &mut t.fields[FieldKind::FactorOfSafety.index()];
+        fos.element_values = vec![3.0];
+        fos.min_si = 3.0;
+        fos.max_si = 3.0;
+        t.safety_factor = Some(3.0);
+        assert!(t.validate().unwrap_err().contains("does not match yield/von_mises"));
+
+        let mut t = d.clone();
+        t.yield_strength_pa = None;
+        assert!(t.validate().unwrap_err().contains("not backed by"));
+
+        let mut t = d.clone();
+        t.fos_capped_elements = 1;
+        assert!(t.validate().unwrap_err().contains("fos_capped_elements"));
+    }
+
+    #[test]
+    fn caches_recompute_only_when_their_key_changes() {
+        let d = probe_fixture();
+        let mut cache = DeformedCache::default();
+        assert_eq!(cache.positions(&d, 100.0).len(), 4);
+        let _ = cache.positions(&d, 100.0);
+        assert_eq!(cache.recomputes, 1, "same identity+scale is a hit");
+        let _ = cache.positions(&d, 200.0);
+        assert_eq!(cache.recomputes, 2, "scale change recomputes");
+        let _ = cache.positions(&d, 200.0);
+        assert_eq!(cache.recomputes, 2);
+        let mut other = d.clone();
+        other.run_id = "run-8".into();
+        let _ = cache.positions(&other, 200.0);
+        assert_eq!(cache.recomputes, 3, "data identity change recomputes");
+        // Cached values are the real deformed positions.
+        assert_eq!(cache.positions(&d, 100.0)[1], d.deformed_node(1, 100.0));
+
+        let view = ViewKey {
+            yaw_bits: 0.62_f32.to_bits(),
+            pitch_bits: 0.42_f32.to_bits(),
+            px_per_m_bits: 1000.0_f32.to_bits(),
+            center_x_bits: 400.0_f32.to_bits(),
+            center_y_bits: 300.0_f32.to_bits(),
+        };
+        let project = |p: [f64; 3]| (Pos2::new(p[0] as f32, p[1] as f32), p[2] as f32);
+        let deformed: Vec<[f64; 3]> = (0..4).map(|i| d.deformed_node(i, 100.0)).collect();
+        let mut proj = ProjectedCache::default();
+        proj.deformed(&d, 100.0, view, &deformed, project);
+        proj.deformed(&d, 100.0, view, &deformed, project);
+        assert_eq!(proj.recomputes, 1, "same view+scale is a hit");
+        assert_eq!(proj.deformed_slice().len(), 4);
+        proj.undeformed(&d, view, project);
+        proj.undeformed(&d, view, project);
+        assert_eq!(proj.recomputes, 2);
+        // Scale change reprojects the deformed surface only.
+        proj.deformed(&d, 200.0, view, &deformed, project);
+        assert_eq!(proj.recomputes, 3);
+        proj.undeformed(&d, view, project);
+        assert_eq!(proj.recomputes, 3, "wireframe ignores exaggeration");
+        // View change reprojects both.
+        let view2 = ViewKey { yaw_bits: 0.63_f32.to_bits(), ..view };
+        proj.deformed(&d, 200.0, view2, &deformed, project);
+        proj.undeformed(&d, view2, project);
+        assert_eq!(proj.recomputes, 5);
+
+        // Mesh surface is shown by default (current visuals preserved).
+        assert!(BracketResultsState::new().show_mesh);
+        assert!(!BracketResultsState::new().show_undeformed);
     }
 }
