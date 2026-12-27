@@ -609,6 +609,86 @@ fn run_refuses_ignored_scene_and_token_env_flags_by_name() {
 }
 
 #[test]
+fn vcs_branch_refuses_conflicting_modes_by_name() {
+    let dir = temp_dir("vcs-branch-conflicts");
+    write(&dir, "scene.json", PANEL_SCENE);
+    assert_ok(&run(&dir, &["vcs", "init"]), "vcs init");
+    assert_ok(
+        &run(&dir, &["vcs", "commit", "-m", "seed", "--allow-empty"]),
+        "vcs commit",
+    );
+
+    // Each combination used to silently drop all but the handler's
+    // highest-precedence mode (delete > force > create > list), and a
+    // bare --start was ignored. Clap must refuse, exit 2, naming both
+    // arguments, with nothing on stdout.
+    for (args, named) in [
+        (
+            vec!["vcs", "branch", "foo", "-d", "bar"],
+            vec!["[NAME]", "-d"],
+        ),
+        (
+            vec!["vcs", "branch", "foo", "-D", "bar"],
+            vec!["[NAME]", "-D"],
+        ),
+        (
+            vec!["vcs", "branch", "foo", "--list"],
+            vec!["[NAME]", "--list"],
+        ),
+        (
+            vec!["vcs", "branch", "--list", "-d", "bar"],
+            vec!["--list", "-d"],
+        ),
+        (
+            vec!["vcs", "branch", "--list", "-D", "bar"],
+            vec!["--list", "-D"],
+        ),
+        (
+            vec!["vcs", "branch", "-d", "a", "-D", "b"],
+            vec!["-d", "-D"],
+        ),
+        (
+            vec!["vcs", "branch", "--start", "HEAD"],
+            vec!["--start", "<NAME>"],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} should exit 2\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for name in named {
+            assert!(err.contains(name), "{args:?} stderr names {name}: {err}");
+        }
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+
+    // Positive controls: every single mode still works unchanged.
+    assert_ok(&run(&dir, &["vcs", "branch"]), "vcs branch (bare list)");
+    assert_ok(
+        &run(&dir, &["vcs", "branch", "--list"]),
+        "vcs branch --list",
+    );
+    assert_ok(&run(&dir, &["vcs", "branch", "foo"]), "vcs branch foo");
+    assert_ok(
+        &run(&dir, &["vcs", "branch", "bar", "--start", "HEAD"]),
+        "vcs branch bar --start HEAD",
+    );
+    assert_ok(
+        &run(&dir, &["vcs", "branch", "-d", "foo"]),
+        "vcs branch -d foo",
+    );
+    assert_ok(
+        &run(&dir, &["vcs", "branch", "-D", "bar"]),
+        "vcs branch -D bar",
+    );
+}
+
+#[test]
 fn scene_errors_name_the_blocker_and_keep_stdout_parseable() {
     let dir = temp_dir("scene-errors");
 

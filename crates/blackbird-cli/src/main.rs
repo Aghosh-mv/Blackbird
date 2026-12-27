@@ -627,18 +627,20 @@ enum VcsCommands {
         #[arg(long)]
         json: bool,
     },
-    /// List, create or delete branches
+    /// List, create or delete branches (one mode per invocation;
+    /// combining modes is refused, never silently dropped)
     Branch {
         /// Branch name to create
+        #[arg(conflicts_with_all = ["list", "delete", "force_delete"])]
         name: Option<String>,
-        /// Commit the branch starts at (default: HEAD)
-        #[arg(long)]
+        /// Commit the branch starts at (default: HEAD); requires a name
+        #[arg(long, requires = "name")]
         start: Option<String>,
         /// List branches
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["delete", "force_delete"])]
         list: bool,
         /// Delete a branch whose tip is merged into HEAD
-        #[arg(short = 'd')]
+        #[arg(short = 'd', conflicts_with = "force_delete")]
         delete: Option<String>,
         /// Force-delete a branch whose tip is not merged
         #[arg(short = 'D')]
