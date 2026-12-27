@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::element::{
-    bar2_stiffness_3d, beam2_stiffness_3d, hex8_stiffness_3d, tet4_stiffness_and_b,
-    tri3_shell_stiffness, BeamSection, ElementError,
+    bar2_stiffness_3d, beam2_stiffness_3d, hex8_stiffness_3d, hex8_volume, tet4_stiffness_and_b,
+    tet4_volume, tri3_local_frame, tri3_shell_stiffness, BeamSection, ElementError,
 };
 use crate::material::{MaterialError, MaterialRecord};
 use crate::mesh::{ElementKind, StructMesh};
@@ -220,6 +220,170 @@ pub fn mesh_dof_per_node(mesh: &StructMesh) -> usize {
     }
 }
 
+/// Element volume exactly as stiffness assembly derives it (Bar2/Beam2
+/// section area x length, Tri3 area x thickness, Tet4 signed det/6,
+/// Hex8 Gauss-point Jacobian sum), with the same degenerate/section
+/// refusals. One definition for assembly and preflight body forces.
+fn element_volume(
+    mesh: &StructMesh,
+    elem: &crate::mesh::ElementRecord,
+    sections: &SectionConfig,
+) -> Result<f64, AssembleError> {
+    let expected = elem.kind.expected_node_count();
+    if elem.nodes.len() != expected {
+        return Err(AssembleError::InvalidLoad(format!(
+            "element {} ({:?}) has {} nodes, expected {expected}",
+            elem.id,
+            elem.kind,
+            elem.nodes.len()
+        )));
+    }
+    let mut pts = Vec::with_capacity(expected);
+    for &nid in &elem.nodes {
+        pts.push(
+            *mesh
+                .nodes
+                .get(nid)
+                .ok_or(AssembleError::NodeOutOfBounds(nid))?,
+        );
+    }
+    let length = |p0: [f64; 3], p1: [f64; 3]| -> Result<f64, AssembleError> {
+        let d = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !len.is_finite() || len <= 1e-12 {
+            return Err(ElementError::DegenerateGeometry(format!(
+                "element {} length too small ({len})",
+                elem.id
+            ))
+            .into());
+        }
+        Ok(len)
+    };
+    match elem.kind {
+        ElementKind::Bar2 => {
+            let area = sections
+                .bar_area_m2
+                .ok_or(AssembleError::MissingSection("bar_area_m2"))?;
+            if !area.is_finite() || area <= 0.0 {
+                return Err(ElementError::InvalidProperty(format!(
+                    "bar area_m2 must be positive, got {area}"
+                ))
+                .into());
+            }
+            Ok(area * length(pts[0], pts[1])?)
+        }
+        ElementKind::Beam2 => {
+            let sec = sections
+                .beam_section
+                .ok_or(AssembleError::MissingSection("beam_section"))?;
+            sec.validate()?;
+            Ok(sec.area_m2 * length(pts[0], pts[1])?)
+        }
+        ElementKind::Tri3 => {
+            let thickness = sections
+                .shell_thickness_m
+                .ok_or(AssembleError::MissingSection("shell_thickness_m"))?;
+            if thickness <= 0.0 || !thickness.is_finite() {
+                return Err(ElementError::InvalidProperty(
+                    "shell thickness must be positive".into(),
+                )
+                .into());
+            }
+            Ok(tri3_local_frame(pts[0], pts[1], pts[2])?.area * thickness)
+        }
+        ElementKind::Tet4 => Ok(tet4_volume([pts[0], pts[1], pts[2], pts[3]])?),
+        ElementKind::Hex8 => Ok(hex8_volume([
+            pts[0], pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7],
+        ])?),
+        ElementKind::Quad4 => Err(AssembleError::UnsupportedElement(ElementKind::Quad4)),
+    }
+}
+
+/// Exact per-element-node body-force contributions assembly applies:
+/// lumped equal split, `m_node = rho * V_elem / nodes.len()` per node
+/// occurrence (repeated nodes count per occurrence), translational
+/// gravity `m_node * g` plus centrifugal `m_node * (|w|^2 r - (w.r) w)`
+/// with `r` from the origin at the node. Assembly scatters these into
+/// `f_global`; preflight aggregates the same list with the other loads,
+/// so a body force cancelled per node is seen by both. Non-finite
+/// density/acceleration or an overflowing contribution is refused by
+/// name instead of entering the load vector as inf/NaN.
+pub(crate) fn body_force_contributions(
+    mesh: &StructMesh,
+    rho_kg_m3: f64,
+    sections: &SectionConfig,
+    gravity_mps2: Option<[f64; 3]>,
+    centrifugal: Option<&CentrifugalLoad>,
+) -> Result<Vec<(usize, [f64; 3])>, AssembleError> {
+    if !rho_kg_m3.is_finite() || rho_kg_m3 <= 0.0 {
+        return Err(AssembleError::InvalidLoad(format!(
+            "material rho_kg_m3 must be finite and positive for body forces, got {rho_kg_m3}"
+        )));
+    }
+    if let Some(g) = gravity_mps2 {
+        if !g.iter().all(|v| v.is_finite()) {
+            return Err(AssembleError::InvalidLoad(format!(
+                "gravity_mps2 must be finite, got {g:?}"
+            )));
+        }
+    }
+    if let Some(cent) = centrifugal {
+        if !cent
+            .omega_rad_s
+            .iter()
+            .chain(cent.origin_m.iter())
+            .all(|v| v.is_finite())
+        {
+            return Err(AssembleError::InvalidLoad(format!(
+                "centrifugal omega_rad_s/origin_m must be finite, got {:?} about {:?}",
+                cent.omega_rad_s, cent.origin_m
+            )));
+        }
+    }
+    let mut out = Vec::new();
+    for elem in &mesh.elements {
+        let volume = element_volume(mesh, elem, sections)?;
+        let m_node = rho_kg_m3 * volume / (elem.nodes.len() as f64);
+        for &nid in &elem.nodes {
+            // Gravity and centrifugal stay separate entries so preflight
+            // raw magnitudes count each kind before aggregation (they can
+            // cancel each other), and assembly scatter order is unchanged.
+            let mut push = |force: [f64; 3]| -> Result<(), AssembleError> {
+                if !force.iter().all(|v| v.is_finite()) {
+                    return Err(AssembleError::InvalidLoad(format!(
+                        "body force on node {nid} (element {}) is not finite: {force:?}",
+                        elem.id
+                    )));
+                }
+                out.push((nid, force));
+                Ok(())
+            };
+            if let Some(g) = gravity_mps2 {
+                push([m_node * g[0], m_node * g[1], m_node * g[2]])?;
+            }
+            if let Some(cent) = centrifugal {
+                let node = mesh.nodes[nid];
+                let r = [
+                    node[0] - cent.origin_m[0],
+                    node[1] - cent.origin_m[1],
+                    node[2] - cent.origin_m[2],
+                ];
+                let w = cent.omega_rad_s;
+                // -omega x (omega x r) = (omega . r) omega - |omega|^2 r,
+                // so the acceleration is |w|^2 r - (w.r) w.
+                let w2 = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+                let wr = w[0] * r[0] + w[1] * r[1] + w[2] * r[2];
+                push([
+                    m_node * (w2 * r[0] - wr * w[0]),
+                    m_node * (w2 * r[1] - wr * w[1]),
+                    m_node * (w2 * r[2] - wr * w[2]),
+                ])?;
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_static_system(
     mesh: &StructMesh,
@@ -240,9 +404,7 @@ pub fn assemble_static_system(
     let mut k_global = vec![0.0_f64; n_dof * n_dof];
     let mut f_global = vec![0.0_f64; n_dof];
 
-    let mut elem_volumes = vec![0.0_f64; mesh.elements.len()];
-
-    for (eidx, elem) in mesh.elements.iter().enumerate() {
+    for elem in mesh.elements.iter() {
         match elem.kind {
             ElementKind::Bar2 => {
                 let area = sections
@@ -250,9 +412,7 @@ pub fn assemble_static_system(
                     .ok_or(AssembleError::MissingSection("bar_area_m2"))?;
                 let n0 = elem.nodes[0];
                 let n1 = elem.nodes[1];
-                let (ke, len, _) =
-                    bar2_stiffness_3d(mesh.nodes[n0], mesh.nodes[n1], el.e_pa, area)?;
-                elem_volumes[eidx] = area * len;
+                let (ke, _, _) = bar2_stiffness_3d(mesh.nodes[n0], mesh.nodes[n1], el.e_pa, area)?;
                 let map = [
                     n0 * dof_per_node,
                     n0 * dof_per_node + 1,
@@ -269,9 +429,8 @@ pub fn assemble_static_system(
                     .ok_or(AssembleError::MissingSection("beam_section"))?;
                 let n0 = elem.nodes[0];
                 let n1 = elem.nodes[1];
-                let (ke, len, _) =
+                let (ke, _, _) =
                     beam2_stiffness_3d(mesh.nodes[n0], mesh.nodes[n1], el.e_pa, el.nu, sec)?;
-                elem_volumes[eidx] = sec.area_m2 * len;
                 let mut map = [0_usize; 12];
                 for d in 0..6 {
                     map[d] = n0 * 6 + d;
@@ -286,7 +445,7 @@ pub fn assemble_static_system(
                 let n0 = elem.nodes[0];
                 let n1 = elem.nodes[1];
                 let n2 = elem.nodes[2];
-                let (ke, area) = tri3_shell_stiffness(
+                let (ke, _area) = tri3_shell_stiffness(
                     mesh.nodes[n0],
                     mesh.nodes[n1],
                     mesh.nodes[n2],
@@ -294,7 +453,6 @@ pub fn assemble_static_system(
                     el.nu,
                     t,
                 )?;
-                elem_volumes[eidx] = area * t;
                 let mut map = [0_usize; 18];
                 for (a, &nid) in [n0, n1, n2].iter().enumerate() {
                     for d in 0..6 {
@@ -310,8 +468,7 @@ pub fn assemble_static_system(
                     mesh.nodes[elem.nodes[2]],
                     mesh.nodes[elem.nodes[3]],
                 ];
-                let (ke, _b, vol) = tet4_stiffness_and_b(pts, el.e_pa, el.nu)?;
-                elem_volumes[eidx] = vol;
+                let (ke, _b, _vol) = tet4_stiffness_and_b(pts, el.e_pa, el.nu)?;
                 let mut map = [0_usize; 12];
                 for (a, &nid) in elem.nodes.iter().enumerate() {
                     for d in 0..3 {
@@ -325,8 +482,7 @@ pub fn assemble_static_system(
                 for (a, &nid) in elem.nodes.iter().enumerate() {
                     pts[a] = mesh.nodes[nid];
                 }
-                let (ke, vol) = hex8_stiffness_3d(pts, el.e_pa, el.nu)?;
-                elem_volumes[eidx] = vol;
+                let (ke, _vol) = hex8_stiffness_3d(pts, el.e_pa, el.nu)?;
                 let mut map = [0_usize; 24];
                 for (a, &nid) in elem.nodes.iter().enumerate() {
                     for d in 0..3 {
@@ -526,52 +682,18 @@ pub fn assemble_static_system(
         }
     }
 
-    // Body forces: gravity & centrifugal
-    if let Some(g) = gravity_mps2 {
-        if !g.iter().all(|v| v.is_finite()) {
-            return Err(AssembleError::InvalidLoad(format!(
-                "gravity_mps2 must be finite, got {g:?}"
-            )));
-        }
-    }
-    if let Some(cent) = centrifugal {
-        if !cent
-            .omega_rad_s
-            .iter()
-            .chain(cent.origin_m.iter())
-            .all(|v| v.is_finite())
-        {
-            return Err(AssembleError::InvalidLoad(format!(
-                "centrifugal omega_rad_s/origin_m must be finite, got {:?} about {:?}",
-                cent.omega_rad_s, cent.origin_m
-            )));
-        }
-    }
+    // Body forces: gravity & centrifugal, via the one shared helper
+    // preflight aggregates, so both see identical nodal contributions.
     if gravity_mps2.is_some() || centrifugal.is_some() {
-        for (eidx, elem) in mesh.elements.iter().enumerate() {
-            let mass = material.rho_kg_m3 * elem_volumes[eidx];
-            let m_node = mass / (elem.nodes.len() as f64);
-            for &nid in &elem.nodes {
-                if let Some(g) = gravity_mps2 {
-                    for d in 0..3 {
-                        f_global[nid * dof_per_node + d] += m_node * g[d];
-                    }
-                }
-                if let Some(cent) = centrifugal {
-                    let r = [
-                        mesh.nodes[nid][0] - cent.origin_m[0],
-                        mesh.nodes[nid][1] - cent.origin_m[1],
-                        mesh.nodes[nid][2] - cent.origin_m[2],
-                    ];
-                    let w = cent.omega_rad_s;
-                    // -omega x (omega x r) = (omega . r) omega - |omega|^2 r
-                    let w2 = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
-                    let wr = w[0] * r[0] + w[1] * r[1] + w[2] * r[2];
-                    for d in 0..3 {
-                        let a_cent = w2 * r[d] - wr * w[d];
-                        f_global[nid * dof_per_node + d] += m_node * a_cent;
-                    }
-                }
+        for (nid, force) in body_force_contributions(
+            mesh,
+            material.rho_kg_m3,
+            sections,
+            gravity_mps2,
+            centrifugal,
+        )? {
+            for d in 0..3 {
+                f_global[nid * dof_per_node + d] += force[d];
             }
         }
     }

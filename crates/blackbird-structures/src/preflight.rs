@@ -18,7 +18,8 @@ use std::path::Path;
 use blackbird_core::{PreflightIssue, PreflightReport};
 
 use crate::assemble::{
-    element_by_id, expand_constraint_presets, mesh_dof_per_node, ConstraintPreset,
+    body_force_contributions, element_by_id, expand_constraint_presets, mesh_dof_per_node,
+    ConstraintPreset,
 };
 use crate::material::{load_material, MaterialError, MaterialRecord};
 use crate::mesh::ElementKind;
@@ -164,23 +165,29 @@ pub fn preflight_struct_scene(
 ) -> PreflightReport {
     // Alias-tolerant boundary: `scene.material` may be a file stem or
     // normalised alias; the record it resolves to is what is checked.
-    let material_blockers = match load_material(&scene.material, materials_dir) {
-        Ok(mat) => material_blockers(&mat),
+    let (material_blockers, rho_kg_m3) = match load_material(&scene.material, materials_dir) {
+        Ok(mat) => (material_blockers(&mat), Some(mat.rho_kg_m3)),
         // Unknown name and unreadable/invalid file are different
         // problems with different fixes; do not code both missing.
-        Err(err @ MaterialError::NotFound { .. }) => vec![PreflightIssue {
-            code: "missing_material".to_string(),
-            message: format!("{err}; choose a valid material from materials/"),
-        }],
-        Err(err) => vec![PreflightIssue {
-            code: "invalid_material".to_string(),
-            message: format!(
-                "{err}; fix the material record for '{}' in materials/",
-                scene.material
-            ),
-        }],
+        Err(err @ MaterialError::NotFound { .. }) => (
+            vec![PreflightIssue {
+                code: "missing_material".to_string(),
+                message: format!("{err}; choose a valid material from materials/"),
+            }],
+            None,
+        ),
+        Err(err) => (
+            vec![PreflightIssue {
+                code: "invalid_material".to_string(),
+                message: format!(
+                    "{err}; fix the material record for '{}' in materials/",
+                    scene.material
+                ),
+            }],
+            None,
+        ),
     };
-    preflight_inner(scene, material_blockers)
+    preflight_inner(scene, material_blockers, rho_kg_m3)
 }
 
 /// Preflight against a caller-supplied record: the single-record path.
@@ -206,10 +213,14 @@ pub fn preflight_struct_scene_with_material(
         });
     }
     blockers.extend(material_blockers(mat));
-    preflight_inner(scene, blockers)
+    preflight_inner(scene, blockers, Some(mat.rho_kg_m3))
 }
 
-fn preflight_inner(scene: &StructScene, material_blockers: Vec<PreflightIssue>) -> PreflightReport {
+fn preflight_inner(
+    scene: &StructScene,
+    material_blockers: Vec<PreflightIssue>,
+    rho_kg_m3: Option<f64>,
+) -> PreflightReport {
     let mut blockers = Vec::new();
     let warnings = Vec::new();
 
@@ -569,9 +580,11 @@ fn preflight_inner(scene: &StructScene, material_blockers: Vec<PreflightIssue>) 
     // overlap is legitimate: any aggregated load component on a free DOF
     // can act, and a non-zero prescribed displacement drives a real field
     // even when the loads themselves sit on constrained DOFs.
-    // Distributed loads (beam/face/aero/centrifugal) are judged
-    // conservatively: they can act if any target node has a relevant free
-    // DOF, so this gate only refuses what it can prove cannot act.
+    // Every load kind is aggregated with the exact equivalent nodal
+    // loads assembly applies (body forces through the shared
+    // `body_force_contributions` helper), so this gate only refuses
+    // what it can prove cannot act; malformed/unknown targets keep the
+    // conservative escape.
     if has_effective_load && all_bcs.iter().all(|b| b.value == 0.0) {
         const CANCELLATION_REL_TOL: f64 = 1.0e-9;
         let constrained: HashSet<(usize, usize)> = all_bcs
@@ -585,15 +598,13 @@ fn preflight_inner(scene: &StructScene, material_blockers: Vec<PreflightIssue>) 
                 && !constrained.contains(&(node, dof))
         };
 
-        // Point, beam, face and aero loads are aggregated per DOF using
-        // the exact equivalent nodal loads assembly applies, so direction
-        // blindness and cross-kind cancellation are both seen. Body forces
-        // stay boolean (nodal masses would duplicate assemble.rs volume
-        // logic); unknown/malformed targets keep the conservative escape.
+        // Point, beam, face, aero and body loads are aggregated per DOF
+        // using the exact equivalent nodal loads assembly applies, so
+        // direction blindness and cross-kind cancellation are both seen;
+        // unknown/malformed targets keep the conservative escape.
         let mut aggregated: HashMap<(usize, usize), f64> = HashMap::new();
         let mut raw = 0.0_f64;
         let mut unknown_can_act = false;
-        let mut body_raw = false;
         let mut body_can_act = false;
         let add = |aggregated: &mut HashMap<(usize, usize), f64>,
                    raw: &mut f64,
@@ -622,15 +633,6 @@ fn preflight_inner(scene: &StructScene, material_blockers: Vec<PreflightIssue>) 
                 }
             }
         }
-        // Body forces are assembled per element (mass split over element
-        // nodes), so an orphan node receives no gravity/centrifugal load.
-        let connected: HashSet<usize> = scene
-            .mesh
-            .elements
-            .iter()
-            .flat_map(|e| e.nodes.iter().copied())
-            .filter(|&n| n < scene.mesh.nodes.len())
-            .collect();
         let elem_coords = |elem: &crate::mesh::ElementRecord,
                            count: usize|
          -> Option<Vec<[f64; 3]>> {
@@ -765,51 +767,41 @@ fn preflight_inner(scene: &StructScene, material_blockers: Vec<PreflightIssue>) 
                 }
             }
         }
-        if let Some(g) = scene.gravity_mps2 {
-            if g.iter().any(|v| *v != 0.0) {
-                body_raw = true;
-                if connected
-                    .iter()
-                    .any(|&node| (0..3).any(|d| g[d] != 0.0 && is_free(node, d)))
-                {
-                    body_can_act = true;
+        // Body forces: exact per-element-node contributions from the
+        // shared assembly helper, aggregated with every other load, so
+        // gravity/centrifugal cancelled per node by point/beam/pressure
+        // loads refuse instead of passing to a trivial zero field. If
+        // the contributions cannot be derived (missing/invalid material,
+        // malformed geometry, missing section, unsupported element) the
+        // conservative escape stays: that cause is already reported by
+        // its own blocker, and this gate must not invent a second one.
+        let body_present = scene
+            .gravity_mps2
+            .is_some_and(|g| g.iter().any(|v| *v != 0.0))
+            || scene
+                .centrifugal
+                .as_ref()
+                .is_some_and(|c| c.omega_rad_s.iter().any(|v| *v != 0.0));
+        if body_present {
+            let contributions = rho_kg_m3.and_then(|rho| {
+                body_force_contributions(
+                    &scene.mesh,
+                    rho,
+                    &scene.effective_sections(),
+                    scene.gravity_mps2,
+                    scene.centrifugal.as_ref(),
+                )
+                .ok()
+            });
+            match contributions {
+                Some(contributions) => {
+                    for (node, force) in contributions {
+                        for (d, value) in force.iter().enumerate() {
+                            add(&mut aggregated, &mut raw, node, d, *value);
+                        }
+                    }
                 }
-            }
-        }
-        if let Some(cent) = &scene.centrifugal {
-            if cent.omega_rad_s.iter().any(|v| *v != 0.0) {
-                body_raw = true;
-                // a_cent = |w|^2 r - (w.r) w (assemble.rs); nodes on the
-                // rotation axis get exactly zero.
-                let w = cent.omega_rad_s;
-                let w2 = w.iter().map(|v| v * v).sum::<f64>();
-                let accel = |node: usize| -> [f64; 3] {
-                    let r = [
-                        scene.mesh.nodes[node][0] - cent.origin_m[0],
-                        scene.mesh.nodes[node][1] - cent.origin_m[1],
-                        scene.mesh.nodes[node][2] - cent.origin_m[2],
-                    ];
-                    let wr = w[0] * r[0] + w[1] * r[1] + w[2] * r[2];
-                    [
-                        w2 * r[0] - wr * w[0],
-                        w2 * r[1] - wr * w[1],
-                        w2 * r[2] - wr * w[2],
-                    ]
-                };
-                let scale = connected
-                    .iter()
-                    .flat_map(|&node| accel(node))
-                    .map(|v| v.abs())
-                    .fold(0.0_f64, f64::max);
-                if scale > 0.0
-                    && connected.iter().any(|&node| {
-                        let a = accel(node);
-                        (0..3)
-                            .any(|d| a[d].abs() > CANCELLATION_REL_TOL * scale && is_free(node, d))
-                    })
-                {
-                    body_can_act = true;
-                }
+                None => body_can_act = true,
             }
         }
 
@@ -823,7 +815,7 @@ fn preflight_inner(scene: &StructScene, material_blockers: Vec<PreflightIssue>) 
             || body_can_act
             || (raw > 0.0 && aggregated_free > CANCELLATION_REL_TOL * raw);
         if !can_act {
-            if !body_raw && raw > 0.0 && aggregated_total <= CANCELLATION_REL_TOL * raw {
+            if raw > 0.0 && aggregated_total <= CANCELLATION_REL_TOL * raw {
                 blockers.push(PreflightIssue {
                     code: "loads_cancel_at_every_node".to_string(),
                     message: format!(
@@ -840,7 +832,7 @@ fn preflight_inner(scene: &StructScene, material_blockers: Vec<PreflightIssue>) 
                     message: format!(
                         "no load can act on a free DOF: aggregated free-DOF load \
                          {aggregated_free:.6e} of {raw:.6e} summed magnitudes, and \
-                         no body force reaches a free DOF, so the loading is absorbed \
+                         so the loading is absorbed \
                          by the supports and the displacement/stress field would be zero; \
                          move the load off the constrained nodes/DOFs or release a support \
                          (partial overlap is fine: part of the load on free DOFs can act)"
@@ -1642,6 +1634,69 @@ mod tests {
         assert!(
             codes(&report).contains(&"load_on_constrained_dofs"),
             "axial beam load on constrained ux passed: {:?}",
+            codes(&report)
+        );
+    }
+
+    #[test]
+    fn body_forces_cancelled_by_point_loads_are_blocked() {
+        // fixed_cantilever: two Beam2 elements, L=0.5 m, section area
+        // 0.01 m^2, Steel 4340 rho=7850 kg/m^3. Per element V=0.005 m^3,
+        // mass 39.25 kg, lumped share 19.625 kg per node occurrence, so
+        // nodal masses are 19.625 / 39.25 / 19.625 kg.
+        //
+        // Gravity g=[0,-10,0] gives -196.25 / -392.5 / -196.25 N in y;
+        // opposing point loads cancel it at every node. The old boolean
+        // body-force escape passed this trivial zero field.
+        let mut scene = fixed_cantilever();
+        scene.gravity_mps2 = Some([0.0, -10.0, 0.0]);
+        scene.point_loads = [196.25, 392.5, 196.25]
+            .iter()
+            .enumerate()
+            .map(|(node, &force_y)| crate::assemble::PointLoad {
+                node,
+                force: [0.0, force_y, 0.0],
+                moment: [0.0; 3],
+            })
+            .collect();
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"loads_cancel_at_every_node"),
+            "gravity cancelled by point loads passed: {:?}",
+            codes(&report)
+        );
+
+        // Perturbing one opposing load by 1 N is real loading again.
+        scene.point_loads[2].force[1] += 1.0;
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            !codes(&report).contains(&"loads_cancel_at_every_node")
+                && !codes(&report).contains(&"load_on_constrained_dofs"),
+            "perturbed gravity cancellation blocked: {:?}",
+            codes(&report)
+        );
+
+        // Centrifugal omega=[0,0,10] about the origin: a_cent=(100x,0,0),
+        // nodal forces 39.25*50=1962.5 N at node 1 (x=0.5) and
+        // 19.625*100=1962.5 N at node 2 (x=1); opposing point loads
+        // cancel it exactly.
+        let mut scene = fixed_cantilever();
+        scene.centrifugal = Some(crate::assemble::CentrifugalLoad {
+            omega_rad_s: [0.0, 0.0, 10.0],
+            origin_m: [0.0; 3],
+        });
+        scene.point_loads = [1_usize, 2]
+            .iter()
+            .map(|&node| crate::assemble::PointLoad {
+                node,
+                force: [-1962.5, 0.0, 0.0],
+                moment: [0.0; 3],
+            })
+            .collect();
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"loads_cancel_at_every_node"),
+            "centrifugal load cancelled by point loads passed: {:?}",
             codes(&report)
         );
     }

@@ -808,6 +808,37 @@ pub fn isotropic_d_matrix_3d(e_pa: f64, nu: f64) -> [[f64; 6]; 6] {
     ]
 }
 
+/// Signed Tet4 volume `det([x1-x0, x2-x0, x3-x0]) / 6`, with the same
+/// degenerate refusal the stiffness applies. Shared so body-force mass
+/// (assemble/preflight) can never use a different volume than the solve.
+pub(crate) fn tet4_volume(pts: [[f64; 3]; 4]) -> Result<f64, ElementError> {
+    // Jacobian matrix J = [x1-x0, x2-x0, x3-x0] (columns)
+    let j = [
+        [
+            pts[1][0] - pts[0][0],
+            pts[2][0] - pts[0][0],
+            pts[3][0] - pts[0][0],
+        ],
+        [
+            pts[1][1] - pts[0][1],
+            pts[2][1] - pts[0][1],
+            pts[3][1] - pts[0][1],
+        ],
+        [
+            pts[1][2] - pts[0][2],
+            pts[2][2] - pts[0][2],
+            pts[3][2] - pts[0][2],
+        ],
+    ];
+    let vol = det3(j) / 6.0;
+    if !vol.is_finite() || vol <= 1e-15 {
+        return Err(ElementError::DegenerateGeometry(format!(
+            "Tet4 volume must be positive, got {vol:.3e}"
+        )));
+    }
+    Ok(vol)
+}
+
 /// 4-node linear tetrahedron (`Tet4`, 3 DOF/node). Returns `(ke, b_mat, volume)`.
 pub fn tet4_stiffness_and_b(
     pts: [[f64; 3]; 4],
@@ -833,12 +864,7 @@ pub fn tet4_stiffness_and_b(
         ],
     ];
     let det = det3(j);
-    let vol = det / 6.0;
-    if !vol.is_finite() || vol <= 1e-15 {
-        return Err(ElementError::DegenerateGeometry(format!(
-            "Tet4 volume must be positive, got {vol:.3e}"
-        )));
-    }
+    let vol = tet4_volume(pts)?;
     let inv_j = inv3(j, det);
     // Shape function gradients in physical coords: dN_a/dx_k
     let d_xi = [
@@ -919,12 +945,18 @@ const HEX_SIGNS: [[f64; 3]; 8] = [
     [-1.0, 1.0, 1.0],
 ];
 
-fn hex8_b_matrix(
+/// Natural derivatives, Jacobian, and its determinant at one Hex8
+/// Gauss point.
+type Hex8Jacobian = ([[f64; 3]; 8], [[f64; 3]; 3], f64);
+
+/// Hex8 Jacobian determinant at one natural point, with the same
+/// degenerate refusal the stiffness applies.
+fn hex8_jacobian_det(
     pts: &[[f64; 3]; 8],
     xi: f64,
     eta: f64,
     zeta: f64,
-) -> Result<([[f64; 24]; 6], f64), ElementError> {
+) -> Result<Hex8Jacobian, ElementError> {
     let mut d_nat = [[0.0_f64; 3]; 8];
     for a in 0..8 {
         let [sx, sy, sz] = HEX_SIGNS[a];
@@ -948,6 +980,33 @@ fn hex8_b_matrix(
             "Hex8 Jacobian determinant must be positive, got {det:.3e}"
         )));
     }
+    Ok((d_nat, jac, det))
+}
+
+/// Hex8 volume exactly as `hex8_stiffness_3d` accumulates it: the sum of
+/// Jacobian determinants over the 2x2x2 Gauss points (each weight 1).
+/// Shared so body-force mass can never use a different volume (a 5-tet
+/// decomposition differs for distorted Hex8).
+pub(crate) fn hex8_volume(pts: [[f64; 3]; 8]) -> Result<f64, ElementError> {
+    let gp = 1.0 / 3.0_f64.sqrt();
+    let mut vol = 0.0;
+    for xi in [-gp, gp] {
+        for eta in [-gp, gp] {
+            for zeta in [-gp, gp] {
+                vol += hex8_jacobian_det(&pts, xi, eta, zeta)?.2;
+            }
+        }
+    }
+    Ok(vol)
+}
+
+fn hex8_b_matrix(
+    pts: &[[f64; 3]; 8],
+    xi: f64,
+    eta: f64,
+    zeta: f64,
+) -> Result<([[f64; 24]; 6], f64), ElementError> {
+    let (d_nat, jac, det) = hex8_jacobian_det(pts, xi, eta, zeta)?;
     let inv_j = inv3(jac, det);
 
     let mut dn = [[0.0_f64; 3]; 8];
