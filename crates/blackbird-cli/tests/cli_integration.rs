@@ -1995,11 +1995,18 @@ fn gpu_info_tier_and_weather_refusals_are_named_and_offline() {
     let info = assert_ok(&run(&dir, &["gpu-info"]), "gpu-info");
     assert_eq!(info["vram_governor"]["status"], "not_requested", "{info}");
     // Oversize lattice: the governor refusal is reported in the JSON
-    // (exit 0 by design — this command demonstrates the refusal).
-    let over = assert_ok(
-        &run(&dir, &["gpu-info", "--check-dims", "512,512,512"]),
-        "gpu-info oversize",
+    // and exits 6 (budget); --demonstrate-refusal keeps exit 0.
+    let over_out = run(&dir, &["gpu-info", "--check-dims", "512,512,512"]);
+    assert_eq!(over_out.status.code(), Some(6), "stderr: {}", stderr(&over_out));
+    let over = stdout_json(&over_out);
+    let demo = assert_ok(
+        &run(
+            &dir,
+            &["gpu-info", "--check-dims", "512,512,512", "--demonstrate-refusal"],
+        ),
+        "gpu-info oversize demonstrated",
     );
+    assert_eq!(demo["vram_governor"]["status"], "refused", "{demo}");
     assert_eq!(over["vram_governor"]["status"], "refused", "{over}");
     assert!(over["vram_governor"]["reason"].as_str().unwrap().contains("budget"), "{over}");
     let small = assert_ok(
@@ -2008,7 +2015,17 @@ fn gpu_info_tier_and_weather_refusals_are_named_and_offline() {
     );
     assert_eq!(small["vram_governor"]["status"], "accepted", "{small}");
     let zero = assert_ok(
-        &run(&dir, &["gpu-info", "--check-dims", "0,0,0", "--bytes-per-cell", "0"]),
+        &run(
+            &dir,
+            &[
+                "gpu-info",
+                "--check-dims",
+                "0,0,0",
+                "--bytes-per-cell",
+                "0",
+                "--demonstrate-refusal",
+            ],
+        ),
         "gpu-info zero dims",
     );
     assert_eq!(zero["vram_governor"]["status"], "refused", "{zero}");
@@ -4357,4 +4374,244 @@ fn flight_trim_simulate_linearise_and_refusals() {
         "flight trim missing params",
     );
     assert!(err.contains("no_such_file.json"), "stderr: {err}");
+}
+
+// --- CLI contract (PR-22) + read-only document/results/mesh leaves ---
+
+fn assert_exit(out: &Output, code: i32, what: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "{what} should exit {code}\nstdout:\n{}\nstderr:\n{}",
+        stdout(out),
+        stderr(out)
+    );
+}
+
+const DOC_MINIMAL: &str = r#"{
+  "schema_version": "0.1.0",
+  "name": "fixture",
+  "parts": [],
+  "next_serial": 1
+}"#;
+
+const DOC_WITH_RECORD: &str = r#"{
+  "schema_version": "0.1.0",
+  "name": "fixture",
+  "parts": [{"id": "part-0001", "name": "body", "features": []}],
+  "active_part": "part-0001",
+  "engineering": {
+    "schema_version": "bb-engineering/1",
+    "material": "Al 7075-T6",
+    "mesh": {"global_size_m": 0.005, "element_family": "tet4"},
+    "structural": {
+      "fixed_face_names": ["bottom"],
+      "force_face_name": "tip",
+      "force_direction": [0.0, 0.0, -1.0],
+      "force_magnitude_n": 100.0
+    },
+    "last_analysis": {
+      "run_id": "run-1",
+      "solver": "structures",
+      "material": "Al 7075-T6",
+      "mesh_size_m": 0.005,
+      "node_count": 10,
+      "element_count": 4,
+      "max_displacement_m": 0.001,
+      "max_von_mises_pa": 1000000.0,
+      "reaction_sum_n": [0.0, 0.0, 100.0],
+      "applied_load_sum_n": [0.0, 0.0, -100.0],
+      "results_hash": "abc123",
+      "results_path": "results.json"
+    }
+  },
+  "next_serial": 2
+}"#;
+
+#[test]
+fn exit_taxonomy_input_usage_budget_verdict() {
+    let dir = temp_dir("exit-taxonomy");
+    // Missing input file: exit 3, stdout empty, stderr names the path.
+    let out = run(&dir, &["scene", "validate", "no_such_scene.json"]);
+    assert_exit(&out, 3, "scene validate missing file");
+    assert!(stdout(&out).trim().is_empty());
+    assert!(stderr(&out).contains("no_such_scene.json"), "{}", stderr(&out));
+    // Usage error stays clap 2.
+    let out = run(&dir, &["scene", "validate", "--bogus"]);
+    assert_exit(&out, 2, "bad flag");
+    // Budget refusal: exit 6 before any solve.
+    let scene = write(&dir, "s.json", "{}");
+    let out = run(
+        &dir,
+        &["struct", "modal", scene.to_str().unwrap(), "--modes", "10001"],
+    );
+    assert_exit(&out, 6, "modes budget");
+    assert!(stderr(&out).contains("10000"), "{}", stderr(&out));
+    // Verdict failure: report on stdout, exit 1.
+    let doc = write(&dir, "doc.bbdoc.json", DOC_MINIMAL);
+    let out = run(&dir, &["document", "preflight", doc.to_str().unwrap()]);
+    assert_exit(&out, 1, "document preflight blocked");
+    let v = stdout_json(&out);
+    assert_eq!(v["schema"], "bb-cli/1");
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["data"]["blockers"][0]["code"], "document_no_parts");
+}
+
+#[test]
+fn error_format_json_one_line() {
+    let dir = temp_dir("error-format");
+    let out = run(
+        &dir,
+        &["--error-format", "json", "scene", "validate", "missing.json"],
+    );
+    assert_exit(&out, 3, "json error format");
+    assert!(stdout(&out).trim().is_empty());
+    let err = stderr(&out);
+    assert_eq!(err.trim().matches('\n').count(), 0, "one line: {err}");
+    let v: Value = serde_json::from_str(err.trim()).expect("stderr JSON");
+    assert_eq!(v["schema"], "bb-cli-error/1");
+    assert_eq!(v["exit_code"], 3);
+    assert_eq!(v["code"], "input_unreadable");
+    // Default text mode keeps the anyhow-style prefix.
+    let out = run(&dir, &["scene", "validate", "missing.json"]);
+    assert!(stderr(&out).starts_with("Error: "), "{}", stderr(&out));
+}
+
+#[test]
+fn document_validate_preflight_freshness_read_only() {
+    let dir = temp_dir("document-leaves");
+    let doc = write(&dir, "doc.bbdoc.json", DOC_WITH_RECORD);
+    let doc_arg = doc.to_str().unwrap();
+    let before: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+
+    let out = run(&dir, &["document", "validate", doc_arg]);
+    let v = assert_ok(&out, "document validate");
+    assert_eq!(v["command"], "document validate");
+    assert_eq!(v["data"]["valid"], true);
+    assert_eq!(v["data"]["engineering"]["last_analysis"], "run-1");
+    assert!(v["input"]["document_hash"].is_string());
+
+    // Face names have no anchors in the fixture: preflight blocks.
+    let out = run(&dir, &["document", "preflight", doc_arg]);
+    assert_exit(&out, 1, "preflight unresolved faces");
+    let v = stdout_json(&out);
+    assert!(v["data"]["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|b| b["code"] == "face_name_unresolved"));
+    assert!(!v["data"]["not_checked"].as_array().unwrap().is_empty());
+
+    // Results file absent: unknown, never fresh, exit 1.
+    let out = run(&dir, &["document", "freshness", doc_arg]);
+    assert_exit(&out, 1, "freshness missing results");
+    let v = stdout_json(&out);
+    assert_eq!(v["data"]["status"], "unknown");
+    assert_eq!(v["data"]["reasons"][0], "results_file_missing");
+
+    // Legacy results without provenance: still unknown.
+    write(&dir, "results.json", r#"{"schema_version":"bb-workflow-results/1"}"#);
+    let out = run(&dir, &["document", "freshness", doc_arg]);
+    assert_exit(&out, 1, "freshness legacy results");
+    assert_eq!(stdout_json(&out)["data"]["status"], "unknown");
+
+    // Provenance for a different document: stale.
+    write(
+        &dir,
+        "results.json",
+        r#"{"schema_version":"bb-workflow-results/1","provenance":{"document_hash":"deadbeef","results_hash":"abc123"}}"#,
+    );
+    let out = run(&dir, &["document", "freshness", doc_arg]);
+    assert_exit(&out, 1, "freshness stale");
+    let v = stdout_json(&out);
+    assert_eq!(v["data"]["status"], "stale");
+    assert_eq!(v["data"]["reasons"][0], "results_stale_document");
+
+    // Document results headlines + embedded freshness.
+    let out = run(&dir, &["document", "results", doc_arg]);
+    assert_exit(&out, 1, "document results stale");
+    let v = stdout_json(&out);
+    assert_eq!(v["data"]["headlines"]["max_displacement_m"], 0.001);
+    assert_eq!(v["data"]["freshness"]["status"], "stale");
+
+    // Wrong kind refused naming the detected kind, exit 3.
+    let scene = write(&dir, "scene.json", PANEL_SCENE);
+    let out = run(&dir, &["document", "validate", scene.to_str().unwrap()]);
+    assert_exit(&out, 3, "document validate scene file");
+    assert!(stderr(&out).contains("scene file"), "{}", stderr(&out));
+
+    // No document command wrote anything (only our own fixtures exist).
+    let after = std::fs::read_dir(&dir).unwrap().count();
+    assert_eq!(after, before.len() + 2, "only scene+results fixtures added");
+}
+
+#[test]
+fn results_summary_three_shapes_and_unknown() {
+    let dir = temp_dir("results-summary");
+    let workflow = write(
+        &dir,
+        "results.json",
+        r#"{"schema_version":"bb-workflow-results/1","failure":{"min_safety_factor":2.5,"all_accepted":true},"equilibrium":{"passed":true},"provenance":{"run_id":"r1","solver":"structures","solver_version":"0.1.0","material":{"name":"Al"},"mesh_node_count":10,"mesh_element_count":4,"mesh_global_size_m":0.005,"results_hash":"abc"}}"#,
+    );
+    let v = assert_ok(
+        &run(&dir, &["results", "summary", workflow.to_str().unwrap()]),
+        "workflow summary",
+    );
+    assert_eq!(v["data"]["run_id"], "r1");
+    assert!(v["data"]["freshness"].is_null());
+
+    let receipt = write(
+        &dir,
+        "receipt.json",
+        r#"{"run_id":"r2","solver":"panel2d","solver_version":"0.1.0","status":"completed","results_hash":"def","headline_coefficients":{"cl":0.5}}"#,
+    );
+    let v = assert_ok(
+        &run(&dir, &["results", "summary", receipt.to_str().unwrap()]),
+        "receipt summary",
+    );
+    assert_eq!(v["data"]["run_id"], "r2");
+
+    let unknown = write(&dir, "x.json", r#"{"hello":1}"#);
+    let out = run(&dir, &["results", "summary", unknown.to_str().unwrap()]);
+    assert_exit(&out, 3, "unknown results shape");
+    assert!(stderr(&out).contains("not a recognised results file"));
+}
+
+#[test]
+fn mesh_quality_pass_budget_and_study_summary() {
+    let dir = temp_dir("mesh-quality");
+    let msh = write(&dir, "plate.msh", MSH_SAMPLE);
+    let msh_arg = msh.to_str().unwrap();
+    let out = run(&dir, &["mesh", "quality", msh_arg, "--worst", "1"]);
+    let v = stdout_json(&out);
+    assert_eq!(v["schema"], "bb-cli/1");
+    assert_eq!(v["data"]["elements_checked"], 2);
+    assert!(v["data"]["worst"].as_array().unwrap().len() <= 1);
+    assert_eq!(v["data"]["skipped_kinds"].as_array().unwrap().len(), 0);
+    // Exit matches the verdict either way.
+    assert_eq!(out.status.code(), Some(if v["data"]["passed"] == true { 0 } else { 1 }));
+
+    let out = run(&dir, &["mesh", "quality", msh_arg, "--max-elements", "1"]);
+    assert_exit(&out, 6, "mesh quality budget");
+
+    let missing = run(&dir, &["mesh", "quality", "nope.msh"]);
+    assert_exit(&missing, 3, "mesh quality missing file");
+}
+
+#[test]
+fn cad_validate_no_write_leaves_directory_unchanged() {
+    let dir = temp_dir("cad-validate-nowrite");
+    // Minimal ASCII STL tetrahedron.
+    let stl = write(
+        &dir,
+        "tet.stl",
+        "solid tet\n facet normal 0 0 -1\n  outer loop\n   vertex 0 0 0\n   vertex 0 1 0\n   vertex 1 0 0\n  endloop\n endfacet\n facet normal 0 -1 0\n  outer loop\n   vertex 0 0 0\n   vertex 1 0 0\n   vertex 0 0 1\n  endloop\n endfacet\n facet normal -1 0 0\n  outer loop\n   vertex 0 0 0\n   vertex 0 0 1\n   vertex 0 1 0\n  endloop\n endfacet\n facet normal 0.577 0.577 0.577\n  outer loop\n   vertex 1 0 0\n   vertex 0 1 0\n   vertex 0 0 1\n  endloop\n endfacet\nendsolid tet\n",
+    );
+    let out = run(
+        &dir,
+        &["cad", "validate", stl.to_str().unwrap(), "--units", "m", "--no-write"],
+    );
+    let v = stdout_json(&out);
+    assert!(v["report_path"].is_null(), "{v}");
+    assert!(!dir.join("tet.validation.json").exists());
 }

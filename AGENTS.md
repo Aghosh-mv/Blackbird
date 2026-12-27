@@ -704,7 +704,12 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
 
 All output is pretty JSON on stdout; `tracing` logs go to stderr
 (the one exception is `live cylinder`, which prints one JSON row per
-frame — JSON Lines, by design). Full subcommand inventory (cycle-5
+frame — JSON Lines, by design). Exit codes, `--error-format
+text|json`, and the `bb-cli/1` envelope for the read-only
+`document validate|preflight|freshness|results`, `results summary`,
+and `mesh quality|study-summary` leaves are specified in
+`docs/CLI_CONTRACT.md` (taxonomy 0/1/2/3/4/5/6/101; verdict failures
+print the report, then exit non-zero). Full subcommand inventory (cycle-5
 pipeline audit; `--help` is the authority for flags):
 
 - Core run: `run <scene.json | script.rn> [--scene S] [--seed N]
@@ -793,8 +798,9 @@ pipeline audit; `--help` is the authority for flags):
   objective), the output labels it (`geometry_source` / `case` /
   `objective`); a demo coefficient must never read as a user case.
 - GPU/live/gates: `gpu-info [--check-dims Nx,Ny,Nz]
-  [--bytes-per-cell 55]` (a governor refusal is reported in the JSON
-  with exit 0 — the command demonstrates the refusal), `tier`
+  [--bytes-per-cell 55] [--demonstrate-refusal]` (a governor refusal
+  exits 6; `--demonstrate-refusal` reports it in the JSON with
+  exit 0), `tier`
   (detect the hardware tier, print the one-line banner to stderr and
   JSON to stdout), `weather --lat .. --lon .. [--out-dir data]
   [--from-file <recorded.json>]` (live Open-Meteo fetch, frozen to

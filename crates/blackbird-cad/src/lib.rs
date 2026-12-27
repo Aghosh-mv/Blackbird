@@ -43,6 +43,7 @@ pub mod assembly;
 pub mod assembly_document;
 pub mod document;
 pub mod document_kernel;
+pub mod document_preflight;
 pub mod exact_job;
 pub mod exchange;
 pub mod feature_tree;

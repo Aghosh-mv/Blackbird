@@ -50,6 +50,9 @@ use blackbird_structures::{
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
+mod cli_contract;
+use cli_contract::{attach_verdict, diagnostic, envelope, CliError, EnvelopeInput, ErrorFormat};
+
 // Every signed numeric flag carries `allow_negative_numbers`: without
 // it clap reads `-0.05` as a new flag and rejects `--gap -0.05`,
 // `--alpha -2`, `--lat -33.9` (Sydney) and the documented
@@ -76,6 +79,11 @@ struct Cli {
     /// is not given, so UI/CLI/MCP/daemon boot the identical selection
     #[arg(long, global = true, value_name = "FILE")]
     launcher: Option<PathBuf>,
+    /// Final-error rendering on stderr: `text` (default, anyhow chain)
+    /// or `json` (one `bb-cli-error/1` line). Exit codes follow the
+    /// taxonomy in docs/CLI_CONTRACT.md either way.
+    #[arg(long, global = true, value_enum, default_value_t = ErrorFormat::Text)]
+    error_format: ErrorFormat,
     #[command(subcommand)]
     command: Commands,
 }
@@ -140,6 +148,16 @@ enum Commands {
         #[command(subcommand)]
         action: SceneCommands,
     },
+    /// CAD document operations (read-only; bb-cli/1 envelope)
+    Document {
+        #[command(subcommand)]
+        action: DocumentCommands,
+    },
+    /// Stored analysis results (read-only; bb-cli/1 envelope)
+    Results {
+        #[command(subcommand)]
+        action: ResultsCommands,
+    },
     /// Project save/load (.blackbird.json)
     Project {
         #[command(subcommand)]
@@ -189,6 +207,10 @@ enum Commands {
         check_dims: Option<String>,
         #[arg(long, default_value_t = 55)]
         bytes_per_cell: u64,
+        /// Report a governor refusal in JSON with exit 0 (demonstration
+        /// mode). Without it a refused --check-dims exits 6 (budget).
+        #[arg(long)]
+        demonstrate_refusal: bool,
     },
     /// Detect the hardware tier and print the one-line banner
     Tier,
@@ -1312,6 +1334,14 @@ enum CadCommands {
         /// Repair with a wider hole limit (32 boundary edges)
         #[arg(long)]
         repair_all: bool,
+        /// Never write the `<mesh>.validation.json` sidecar (validate
+        /// is read-only). Conflicts with --report-out.
+        #[arg(long, conflicts_with = "report_out")]
+        no_write: bool,
+        /// Write the validation report to this path instead of the
+        /// default sidecar beside the mesh.
+        #[arg(long)]
+        report_out: Option<PathBuf>,
     },
     /// Build a parametric body (wing, fuselage, nacelle, rocket, or drone) from
     /// numbers, validate it, and write STL plus a validation report
@@ -1441,6 +1471,71 @@ enum MeshCommands {
         /// Path to the .msh file
         file: PathBuf,
     },
+    /// Element-quality report for a Gmsh .msh (read-only, bb-cli/1
+    /// envelope; existing library thresholds, no CLI threshold flags).
+    /// Quality-pass does not imply solver capability.
+    Quality {
+        /// Path to the .msh file
+        file: PathBuf,
+        /// Bound the worst-elements list (violations count untruncated)
+        #[arg(long, default_value_t = 10)]
+        worst: usize,
+        /// Refuse (exit 6) above this element count, before assessment
+        #[arg(long)]
+        max_elements: Option<usize>,
+        /// Include the full per-element list
+        #[arg(long)]
+        all_elements: bool,
+    },
+    /// Summarise a stored mesh-study report JSON (read-only)
+    StudySummary {
+        /// Path to the mesh-study report JSON
+        file: PathBuf,
+        /// CAD document to check staleness against (geometry/bc hashes)
+        #[arg(long)]
+        document: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DocumentCommands {
+    /// Validate a .bbdoc.json and print a summary (never writes)
+    Validate {
+        file: PathBuf,
+        #[arg(long)]
+        materials_dir: Option<PathBuf>,
+    },
+    /// Structural preflight of a .bbdoc.json (never writes)
+    Preflight {
+        file: PathBuf,
+        #[arg(long)]
+        materials_dir: Option<PathBuf>,
+    },
+    /// Freshness of the document's last analysis (never writes).
+    /// Legacy records without provenance read `unknown`, never fresh.
+    Freshness {
+        file: PathBuf,
+        /// Results file to check (default: record's results_path,
+        /// resolved relative to the document)
+        #[arg(long)]
+        results: Option<PathBuf>,
+        /// Accepted for script explicitness; stale/unknown exit 1 either way
+        #[arg(long)]
+        require_fresh: bool,
+    },
+    /// Headline results recorded in a .bbdoc.json (never writes)
+    Results {
+        file: PathBuf,
+        #[arg(long)]
+        results: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ResultsCommands {
+    /// Summarise a stored results file: bb-workflow-results/1, a
+    /// {receipt,results} run output, or a bare RunReceipt (never writes)
+    Summary { file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -1550,6 +1645,22 @@ fn load_airfoil_from_spec(spec: &str, base_dir: Option<&Path>) -> Result<Airfoil
 /// Label a proof report's size mode. `quick` runs the same code paths at
 /// bounded sizes for the integration suite; it must never read as the
 /// full proof gate, so the label is in the JSON, not just the help text.
+/// Print a proof report with its additive derived `verdict`, then
+/// bail exit 1 when the verdict failed. `passed: null` (no pass/fail
+/// field computed) never bails and is stated in the output.
+fn emit_proof_report(mut report: serde_json::Value) -> Result<()> {
+    let failed = attach_verdict(&mut report);
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if failed {
+        return Err(CliError::verdict(
+            "proof_verdict_failed",
+            "proof report verdict failed; see verdict.checks in the report above",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn label_proof_mode(report: &mut serde_json::Value, quick: bool) {
     report["quick"] = serde_json::json!(quick);
     report["mode"] = serde_json::json!(if quick {
@@ -2405,7 +2516,7 @@ fn cmd_launcher(action: LauncherCommands) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
     // A debug build of this crate's clap tree needs more stack than Windows
     // gives the main thread. `augment_subcommands` is one generated function
     // whose frame is the sum of every subcommand's argument locals, and a
@@ -2421,9 +2532,9 @@ fn main() -> Result<()> {
         .name("blackbird".to_string())
         .stack_size(CLI_STACK_BYTES)
         .spawn(run_cli)
-        .context("starting the CLI thread")?;
+        .expect("starting the CLI thread");
     match worker.join() {
-        Ok(result) => result,
+        Ok(code) => std::process::ExitCode::from(code),
         // A panic inside the worker is re-raised on the main thread so the
         // process still reports it as a panic (and the exit code stays 101),
         // instead of being turned into a quiet `Ok`.
@@ -2431,13 +2542,25 @@ fn main() -> Result<()> {
     }
 }
 
-fn run_cli() -> Result<()> {
+fn run_cli() -> u8 {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();
+    let error_format = cli.error_format;
+    match dispatch(cli) {
+        Ok(()) => 0,
+        Err(err) => {
+            let (text, exit) = cli_contract::render_error(&err, error_format);
+            eprint!("{text}");
+            exit
+        }
+    }
+}
+
+fn dispatch(cli: Cli) -> Result<()> {
     // Launcher selection: explicit flag wins, else $BLACKBIRD_LAUNCHER.
     // Validated before any command runs; an invalid file refuses by name
     // instead of silently booting everything.
@@ -2446,12 +2569,16 @@ fn run_cli() -> Result<()> {
     });
     let launcher_selection = match &launcher_path {
         Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("reading launcher file {}", path.display()))?;
-            Some(
-                LauncherSelection::from_json(&text)
-                    .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?,
-            )
+            let text = std::fs::read_to_string(path).map_err(|e| {
+                CliError::input(
+                    "input_unreadable",
+                    format!("reading launcher file {}: {e}", path.display()),
+                    path,
+                )
+            })?;
+            Some(LauncherSelection::from_json(&text).map_err(|e| {
+                CliError::input("input_invalid", format!("{}: {e}", path.display()), path)
+            })?)
         }
         None => None,
     };
@@ -2514,6 +2641,23 @@ fn run_cli() -> Result<()> {
         Commands::Scene {
             action: SceneCommands::Validate { case_file },
         } => cmd_scene_validate(&case_file),
+        Commands::Document { action } => match action {
+            DocumentCommands::Validate { file, materials_dir } => {
+                cmd_document_validate(&file, materials_dir.as_deref())
+            }
+            DocumentCommands::Preflight { file, materials_dir } => {
+                cmd_document_preflight(&file, materials_dir.as_deref())
+            }
+            DocumentCommands::Freshness { file, results, require_fresh } => {
+                cmd_document_freshness(&file, results.as_deref(), require_fresh)
+            }
+            DocumentCommands::Results { file, results } => {
+                cmd_document_results(&file, results.as_deref())
+            }
+        },
+        Commands::Results { action } => match action {
+            ResultsCommands::Summary { file } => cmd_results_summary(&file),
+        },
         Commands::Project {
             action:
                 ProjectCommands::Save {
@@ -2547,8 +2691,17 @@ fn run_cli() -> Result<()> {
                     units,
                     repair,
                     repair_all,
+                    no_write,
+                    report_out,
                 },
-        } => cmd_cad_validate(&mesh_file, &units, repair, repair_all),
+        } => cmd_cad_validate(
+            &mesh_file,
+            &units,
+            repair,
+            repair_all,
+            no_write,
+            report_out.as_deref(),
+        ),
         Commands::Cad {
             action: CadCommands::Inspect { mesh_file, units },
         } => cmd_cad_inspect(&mesh_file, &units),
@@ -2733,6 +2886,12 @@ fn run_cli() -> Result<()> {
             MeshCommands::Generate { scene, out } => cmd_mesh_generate(&scene, &out),
             MeshCommands::Info { file } => cmd_mesh_info(&file),
             MeshCommands::Validate { file } => cmd_mesh_validate(&file),
+            MeshCommands::Quality { file, worst, max_elements, all_elements } => {
+                cmd_mesh_quality(&file, worst, max_elements, all_elements)
+            }
+            MeshCommands::StudySummary { file, document } => {
+                cmd_mesh_study_summary(&file, document.as_deref())
+            }
         },
         Commands::Selection { action } => match action {
             SelectionCommands::List { scene_file } => {
@@ -2766,7 +2925,8 @@ fn run_cli() -> Result<()> {
         Commands::GpuInfo {
             check_dims,
             bytes_per_cell,
-        } => cmd_gpu_info(check_dims.as_deref(), bytes_per_cell),
+            demonstrate_refusal,
+        } => cmd_gpu_info(check_dims.as_deref(), bytes_per_cell, demonstrate_refusal),
         Commands::Tier => cmd_tier(),
         Commands::Weather { lat, lon, out_dir, from_file } => {
             // Coordinates are refused by flag name before any file or
@@ -3008,32 +3168,26 @@ fn run_cli() -> Result<()> {
             Ok(())
         }
         Commands::LbmJob5 { quick } => {
-            println!("{}", serde_json::to_string_pretty(&lbm_job5_report(quick)?)?);
-            Ok(())
+            emit_proof_report(lbm_job5_report(quick)?)
         }
         Commands::LbmJob6 {} => {
-            println!("{}", serde_json::to_string_pretty(&lbm_job6_report()?)?);
-            Ok(())
+            emit_proof_report(lbm_job6_report()?)
         }
         Commands::LbmJob7 { quick } => {
-            println!("{}", serde_json::to_string_pretty(&lbm_job7_report(quick)?)?);
-            Ok(())
+            emit_proof_report(lbm_job7_report(quick)?)
         }
         Commands::LbmJob8 { quick } => {
-            println!("{}", serde_json::to_string_pretty(&lbm_job8_report(quick)?)?);
-            Ok(())
+            emit_proof_report(lbm_job8_report(quick)?)
         }
         Commands::LbmJob9 {} => {
             let report = blackbird_cluster::run_job9_report()
                 .map_err(|e| anyhow::anyhow!("job9 report: {e}"))?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok(())
+            emit_proof_report(serde_json::to_value(&report)?)
         }
         Commands::Truth {} => {
             let report = blackbird_cluster::run_truth_sweep()
                 .map_err(|e| anyhow::anyhow!("truth sweep: {e}"))?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok(())
+            emit_proof_report(serde_json::to_value(&report)?)
         }
         Commands::Vehicle { kind, out_dir, materials_dir, params, drawing, step } => {
             use blackbird_cad::{AirplaneParams, BlueprintParams, DroneParams, VehiclePart};
@@ -3132,16 +3286,25 @@ fn run_cli() -> Result<()> {
                     Err(e) => { report_json.as_object_mut().expect("object").insert("step_error".to_string(), serde_json::json!(e.to_string())); }
                 }
             }
+            let step_error = report_json
+                .get("step_error")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             println!("{}", serde_json::to_string_pretty(&report_json)?);
+            if let Some(e) = step_error {
+                return Err(CliError::external(
+                    "external_tool_failed",
+                    format!("vehicle --step failed: {e}"),
+                )
+                .into());
+            }
             Ok(())
         }
         Commands::LbmJob4 { quick } => {
-            println!("{}", serde_json::to_string_pretty(&lbm_job4_report(quick)?)?);
-            Ok(())
+            emit_proof_report(lbm_job4_report(quick)?)
         }
         Commands::LbmCases { quick } => {
-            println!("{}", serde_json::to_string_pretty(&lbm_cases_report(quick)?)?);
-            Ok(())
+            emit_proof_report(lbm_cases_report(quick)?)
         }
         Commands::Scenario { name, out_dir, seed, steps } => cmd_scenario(&name, &out_dir, seed, steps),
         Commands::Unsteady {
@@ -4425,12 +4588,29 @@ fn cmd_study_run(study_file: &Path, out: Option<&Path>, quiet: bool) -> Result<(
     Ok(())
 }
 
+/// Read an input file, classified exit 3 with the path named.
+fn read_input(path: &Path, what: &str) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|e| {
+        CliError::input(
+            "input_unreadable",
+            format!("reading {what} {}: {e}", path.display()),
+            path,
+        )
+        .into()
+    })
+}
+
 fn cmd_scene_validate(case_file: &Path) -> Result<()> {
     // Name the path: a bare "No such file or directory (os error 2)"
     // does not tell the user which of their files was not found.
-    let raw = std::fs::read_to_string(case_file)
-        .with_context(|| format!("reading scene {}", case_file.display()))?;
-    let scene = CaseScene::from_json_str(&raw)?;
+    let raw = read_input(case_file, "scene")?;
+    let scene = CaseScene::from_json_str(&raw).map_err(|e| {
+        CliError::input(
+            "input_invalid",
+            format!("parsing scene {}: {e}", case_file.display()),
+            case_file,
+        )
+    })?;
     let hash = scene.canonical_hash()?;
     // Same project-root convention as `run`: the scene file's directory
     // resolves relative paths (UIUC airfoils, and a structures scene's
@@ -4455,7 +4635,7 @@ fn cmd_scene_validate(case_file: &Path) -> Result<()> {
     });
     println!("{}", serde_json::to_string_pretty(&out)?);
     if let Some((code, message)) = first_blocker {
-        anyhow::bail!("preflight blocker {code}: {message}");
+        return Err(CliError::verdict("preflight_blocked", format!("preflight blocker {code}: {message}")).into());
     }
     Ok(())
 }
@@ -4665,6 +4845,8 @@ fn cmd_cad_validate(
     units_flag: &str,
     repair: bool,
     repair_all: bool,
+    no_write: bool,
+    report_out: Option<&Path>,
 ) -> Result<()> {
     let units = CadUnits::from_flag(units_flag)?;
     let validated = if repair_all {
@@ -4678,12 +4860,38 @@ fn cmd_cad_validate(
     } else {
         load_and_validate_mesh(mesh_file, units)?
     };
-    let report_path = mesh_file.with_extension("validation.json");
-    let json = serde_json::to_string_pretty(&validated.report)?;
-    std::fs::write(&report_path, &json)?;
+    // Default sidecar kept for compatibility (DEC-13 deprecation
+    // window undecided); --no-write makes validate read-only and
+    // --report-out chooses the path. The report names where it went.
+    let report_path = if no_write {
+        None
+    } else {
+        Some(report_out.map(Path::to_path_buf).unwrap_or_else(|| {
+            mesh_file.with_extension("validation.json")
+        }))
+    };
+    let mut report = serde_json::to_value(&validated.report)?;
+    if let Some(map) = report.as_object_mut() {
+        map.insert(
+            "report_path".into(),
+            serde_json::json!(report_path.as_ref().map(|p| p.display().to_string())),
+        );
+    }
+    let json = serde_json::to_string_pretty(&report)?;
+    if let Some(path) = &report_path {
+        std::fs::write(path, &json)
+            .with_context(|| format!("writing validation report {}", path.display()))?;
+    }
     println!("{json}");
     if !validated.report.valid_for_solver {
-        anyhow::bail!("CAD validation failed; see {}", report_path.display());
+        return Err(CliError::verdict(
+            "cad_validation_failed",
+            match &report_path {
+                Some(path) => format!("CAD validation failed; see {}", path.display()),
+                None => "CAD validation failed; see the report above".into(),
+            },
+        )
+        .into());
     }
     Ok(())
 }
@@ -4890,6 +5098,779 @@ fn mesh_generate_from_scene(scene_file: &Path, out_dir: &Path) -> Result<MeshRec
     Ok(receipt)
 }
 
+// ---------------------------------------------------------------------------
+// Read-only document / results / mesh leaves (bb-cli/1 envelope).
+// None of these writes any file, ever. Freshness semantics here are
+// the slice-09/14 recommendation implemented parameterised for
+// Kalpajit accept-or-fix (DEC-02 hash authority still open): legacy
+// or unprovenanced results read `unknown`, never fresh.
+// ---------------------------------------------------------------------------
+
+fn read_input_bytes(path: &Path, what: &str) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| {
+        CliError::input(
+            "input_unreadable",
+            format!("reading {what} {}: {e}", path.display()),
+            path,
+        )
+        .into()
+    })
+}
+
+struct LoadedDocument {
+    doc: blackbird_cad::document::CadDocument,
+    sha256: String,
+}
+
+fn load_document(path: &Path) -> Result<LoadedDocument> {
+    let bytes = read_input_bytes(path, "document")?;
+    let text = String::from_utf8(bytes.clone()).map_err(|e| {
+        CliError::input(
+            "input_invalid",
+            format!("document {} is not UTF-8 JSON: {e}", path.display()),
+            path,
+        )
+    })?;
+    // Sniff the kind first so a scene/project/study passed by mistake
+    // is refused naming what was detected, not a bare parse error.
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+        let detected = if value.get("case_name").is_some() && value.get("solver").is_some() {
+            Some("scene")
+        } else if value.get("base_scene").is_some() {
+            Some("design study")
+        } else if value.get("scene").is_some() && value.get("runs").is_some() {
+            Some("project")
+        } else {
+            None
+        };
+        if let Some(kind) = detected {
+            return Err(CliError::input(
+                "input_wrong_kind",
+                format!(
+                    "{} is a {kind} file, not a CAD document (.bbdoc.json)",
+                    path.display()
+                ),
+                path,
+            )
+            .into());
+        }
+    }
+    let doc = blackbird_cad::document::CadDocument::load_json(&text).map_err(|e| {
+        CliError::input(
+            "input_invalid",
+            format!("parsing document {}: {e}", path.display()),
+            path,
+        )
+    })?;
+    Ok(LoadedDocument {
+        doc,
+        sha256: sha256_hex(&bytes),
+    })
+}
+
+fn document_envelope_input<'a>(
+    path: &'a Path,
+    loaded: &LoadedDocument,
+) -> EnvelopeInput<'a> {
+    EnvelopeInput {
+        path,
+        sha256: loaded.sha256.clone(),
+        kind: "cad_document",
+        schema_version: Some(loaded.doc.schema_version.clone()),
+        document_hash: Some(loaded.doc.document_hash()),
+    }
+}
+
+fn print_envelope(value: &serde_json::Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn cmd_document_validate(file: &Path, materials_dir: Option<&Path>) -> Result<()> {
+    let loaded = load_document(file)?;
+    let doc = &loaded.doc;
+    let parts: Vec<serde_json::Value> = doc
+        .parts
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "features": p.features.len(),
+                "active": doc.active_part.as_deref() == Some(p.id.as_str()),
+                "suppressed": p.rollback_index.is_some(),
+            })
+        })
+        .collect();
+    let engineering = match &doc.engineering {
+        Some(e) => serde_json::json!({
+            "present": true,
+            "material": e.material,
+            "mesh": e.mesh.is_some(),
+            "structural": e.structural.is_some(),
+            "last_analysis": e.last_analysis.as_ref().map(|r| r.run_id.clone()),
+        }),
+        None => serde_json::json!({
+            "present": false, "material": null, "mesh": false,
+            "structural": false, "last_analysis": null,
+        }),
+    };
+    let data = serde_json::json!({
+        "valid": true,
+        "name": doc.name,
+        "parts": parts,
+        "sketches": doc.sketches.len(),
+        "engineering": engineering,
+        "topological_names": {
+            "faces": doc.topological_names.anchors.len(),
+            "edges": doc.topological_names.edge_anchors.len(),
+            "vertices": doc.topological_names.vertex_anchors.len(),
+        },
+    });
+    print_envelope(&envelope(
+        "document validate",
+        true,
+        &document_envelope_input(file, &loaded),
+        data,
+        vec![],
+        materials_dir,
+    ))
+}
+
+fn cmd_document_preflight(file: &Path, materials_dir: Option<&Path>) -> Result<()> {
+    let loaded = load_document(file)?;
+    let report = blackbird_cad::document_preflight::document_preflight(&loaded.doc);
+    let mut diagnostics: Vec<serde_json::Value> = report
+        .blockers
+        .iter()
+        .chain(report.warnings.iter())
+        .chain(report.not_checked.iter())
+        .map(|i| diagnostic(&i.code, &i.severity, i.message.clone(), i.path.as_deref()))
+        .collect();
+    diagnostics.sort_by(|a, b| a["code"].as_str().cmp(&b["code"].as_str()));
+    let ok = report.ok;
+    let first = report
+        .blockers
+        .first()
+        .map(|b| format!("{}: {}", b.code, b.message));
+    print_envelope(&envelope(
+        "document preflight",
+        ok,
+        &document_envelope_input(file, &loaded),
+        serde_json::to_value(&report)?,
+        diagnostics,
+        materials_dir,
+    ))?;
+    if let Some(message) = first {
+        return Err(CliError::verdict("preflight_blocked", message).into());
+    }
+    Ok(())
+}
+
+/// Freshness derivation shared by `document freshness` and
+/// `document results`. Returns (data, diagnostics, status).
+fn document_freshness(
+    file: &Path,
+    loaded: &LoadedDocument,
+    results_override: Option<&Path>,
+) -> (serde_json::Value, Vec<serde_json::Value>, &'static str) {
+    let doc = &loaded.doc;
+    let record = doc
+        .engineering
+        .as_ref()
+        .and_then(|e| e.last_analysis.as_ref());
+    let Some(record) = record else {
+        return (
+            serde_json::json!({
+                "status": "no_analysis",
+                "document_hash": doc.document_hash(),
+                "record": null,
+                "results_file": null,
+                "reasons": ["no_analysis_record"],
+            }),
+            vec![diagnostic(
+                "no_analysis_record",
+                "blocker",
+                "document carries no last_analysis record",
+                Some("engineering.last_analysis"),
+            )],
+            "no_analysis",
+        );
+    };
+    let results_path = match results_override {
+        Some(p) => Some(p.to_path_buf()),
+        None => record.results_path.as_ref().map(|rel| {
+            file.parent()
+                .map(|dir| dir.join(rel))
+                .unwrap_or_else(|| PathBuf::from(rel))
+        }),
+    };
+    let mut reasons: Vec<&str> = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut results_file = serde_json::json!({
+        "path": results_path.as_ref().map(|p| p.display().to_string()),
+        "exists": false,
+        "sha256": null,
+        "results_hash_matches_record": null,
+    });
+    let mut status = "unknown";
+    match &results_path {
+        None => {
+            reasons.push("results_path_missing");
+            diagnostics.push(diagnostic(
+                "results_path_missing",
+                "blocker",
+                "analysis record names no results file; freshness cannot be verified",
+                Some("engineering.last_analysis.results_path"),
+            ));
+        }
+        Some(path) => match std::fs::read(path) {
+            Err(_) => {
+                reasons.push("results_file_missing");
+                diagnostics.push(diagnostic(
+                    "results_file_missing",
+                    "blocker",
+                    format!("results file {} does not exist or is unreadable", path.display()),
+                    Some("engineering.last_analysis.results_path"),
+                ));
+            }
+            Ok(bytes) => {
+                results_file["exists"] = serde_json::json!(true);
+                results_file["sha256"] = serde_json::json!(sha256_hex(&bytes));
+                let value: Option<serde_json::Value> =
+                    serde_json::from_slice(&bytes).ok();
+                let provenance = value
+                    .as_ref()
+                    .and_then(|v| v.get("provenance"))
+                    .filter(|p| !p.is_null());
+                let file_results_hash = value.as_ref().and_then(|v| {
+                    v.pointer("/provenance/results_hash")
+                        .or_else(|| v.pointer("/run/receipt/results_hash"))
+                        .or_else(|| v.pointer("/receipt/results_hash"))
+                        .and_then(|h| h.as_str())
+                        .map(str::to_string)
+                });
+                if let Some(hash) = &file_results_hash {
+                    results_file["results_hash_matches_record"] =
+                        serde_json::json!(hash == &record.results_hash);
+                }
+                match provenance {
+                    None => {
+                        reasons.push("legacy_results_no_provenance");
+                        diagnostics.push(diagnostic(
+                            "legacy_results_no_provenance",
+                            "blocker",
+                            "results file carries no provenance; freshness is unknown, never fresh",
+                            None,
+                        ));
+                    }
+                    Some(prov) => {
+                        let recorded_doc_hash =
+                            prov.get("document_hash").and_then(|h| h.as_str());
+                        let current =
+                            blackbird_structures::AnalysisProvenance::document_hash_for(doc);
+                        let doc_matches = recorded_doc_hash == Some(current.as_str());
+                        let hash_matches =
+                            file_results_hash.as_deref() == Some(record.results_hash.as_str());
+                        if !doc_matches {
+                            status = "stale";
+                            reasons.push("results_stale_document");
+                            diagnostics.push(diagnostic(
+                                "results_stale_document",
+                                "blocker",
+                                "document changed since the recorded analysis (provenance document_hash differs)",
+                                Some("engineering.last_analysis"),
+                            ));
+                        }
+                        if !hash_matches {
+                            status = "stale";
+                            reasons.push("results_hash_mismatch");
+                            diagnostics.push(diagnostic(
+                                "results_hash_mismatch",
+                                "blocker",
+                                "results file hash does not match the analysis record",
+                                Some("engineering.last_analysis.results_hash"),
+                            ));
+                        }
+                        if doc_matches && hash_matches {
+                            status = "fresh";
+                        }
+                        diagnostics.push(diagnostic(
+                            "body_hash_not_checked",
+                            "not_checked",
+                            "exact-kernel body hash needs a live recompute; not checked headlessly",
+                            None,
+                        ));
+                    }
+                }
+            }
+        },
+    }
+    (
+        serde_json::json!({
+            "status": status,
+            "document_hash": doc.document_hash(),
+            "record": {
+                "run_id": record.run_id,
+                "solver": record.solver,
+                "material": record.material,
+                "results_hash": record.results_hash,
+                "results_path": record.results_path,
+            },
+            "results_file": results_file,
+            "reasons": reasons,
+        }),
+        diagnostics,
+        status,
+    )
+}
+
+fn cmd_document_freshness(
+    file: &Path,
+    results: Option<&Path>,
+    _require_fresh: bool,
+) -> Result<()> {
+    let loaded = load_document(file)?;
+    let (data, diagnostics, status) = document_freshness(file, &loaded, results);
+    let ok = status == "fresh";
+    print_envelope(&envelope(
+        "document freshness",
+        ok,
+        &document_envelope_input(file, &loaded),
+        data,
+        diagnostics,
+        None,
+    ))?;
+    if !ok {
+        return Err(CliError::verdict(
+            "results_not_fresh",
+            format!("document results are {status}, not fresh"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn cmd_document_results(file: &Path, results: Option<&Path>) -> Result<()> {
+    let loaded = load_document(file)?;
+    let (freshness, diagnostics, status) = document_freshness(file, &loaded, results);
+    let record = loaded
+        .doc
+        .engineering
+        .as_ref()
+        .and_then(|e| e.last_analysis.as_ref());
+    let data = match record {
+        Some(r) => serde_json::json!({
+            "run_id": r.run_id,
+            "solver": r.solver,
+            "material": r.material,
+            "mesh": {
+                "nodes": r.node_count,
+                "elements": r.element_count,
+                "size_m": r.mesh_size_m,
+            },
+            "headlines": {
+                "max_displacement_m": r.max_displacement_m,
+                "max_von_mises_pa": r.max_von_mises_pa,
+                "min_safety_factor_yield": r.min_safety_factor_yield,
+            },
+            "equilibrium": {
+                "reaction_sum_n": r.reaction_sum_n,
+                "applied_load_sum_n": r.applied_load_sum_n,
+                "residual_n": [
+                    r.reaction_sum_n[0] + r.applied_load_sum_n[0],
+                    r.reaction_sum_n[1] + r.applied_load_sum_n[1],
+                    r.reaction_sum_n[2] + r.applied_load_sum_n[2],
+                ],
+            },
+            "results_hash": r.results_hash,
+            "freshness": freshness,
+        }),
+        None => serde_json::json!({
+            "run_id": null,
+            "freshness": freshness,
+        }),
+    };
+    let ok = record.is_some() && status == "fresh";
+    print_envelope(&envelope(
+        "document results",
+        ok,
+        &document_envelope_input(file, &loaded),
+        data,
+        diagnostics,
+        None,
+    ))?;
+    if record.is_none() {
+        return Err(CliError::verdict(
+            "no_analysis_record",
+            "document carries no last_analysis record",
+        )
+        .into());
+    }
+    if status != "fresh" {
+        return Err(CliError::verdict(
+            "results_not_fresh",
+            format!("document results are {status}, not fresh"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn cmd_results_summary(file: &Path) -> Result<()> {
+    let bytes = read_input_bytes(file, "results")?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+        CliError::input(
+            "input_invalid",
+            format!("parsing results {}: {e}", file.display()),
+            file,
+        )
+    })?;
+    let schema = value
+        .get("schema_version")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let (kind, data) = if schema.as_deref() == Some("bb-workflow-results/1") {
+        let prov = value.get("provenance").filter(|p| !p.is_null());
+        (
+            "workflow_results",
+            serde_json::json!({
+                "run_id": prov.and_then(|p| p.get("run_id")).cloned().unwrap_or(serde_json::Value::Null),
+                "solver": prov.and_then(|p| p.get("solver")).cloned().unwrap_or(serde_json::Value::Null),
+                "solver_version": prov.and_then(|p| p.get("solver_version")).cloned().unwrap_or(serde_json::Value::Null),
+                "material": prov.and_then(|p| p.pointer("/material/name")).cloned().unwrap_or(serde_json::Value::Null),
+                "mesh": {
+                    "nodes": prov.and_then(|p| p.get("mesh_node_count")).cloned().unwrap_or(serde_json::Value::Null),
+                    "elements": prov.and_then(|p| p.get("mesh_element_count")).cloned().unwrap_or(serde_json::Value::Null),
+                    "size_m": prov.and_then(|p| p.get("mesh_global_size_m")).cloned().unwrap_or(serde_json::Value::Null),
+                },
+                "headlines": {
+                    "min_safety_factor": value.pointer("/failure/min_safety_factor").cloned().unwrap_or(serde_json::Value::Null),
+                    "all_accepted": value.pointer("/failure/all_accepted").cloned().unwrap_or(serde_json::Value::Null),
+                },
+                "equilibrium": value.get("equilibrium").cloned().unwrap_or(serde_json::Value::Null),
+                "provenance_present": prov.is_some(),
+                "results_hash": prov.and_then(|p| p.get("results_hash")).cloned()
+                    .or_else(|| value.pointer("/run/receipt/results_hash").cloned())
+                    .unwrap_or(serde_json::Value::Null),
+                "freshness": null,
+            }),
+        )
+    } else if value.get("receipt").is_some() && value.get("results").is_some() {
+        (
+            "run_output",
+            serde_json::json!({
+                "run_id": value.pointer("/receipt/run_id").cloned().unwrap_or(serde_json::Value::Null),
+                "solver": value.pointer("/receipt/solver").cloned().unwrap_or(serde_json::Value::Null),
+                "solver_version": value.pointer("/receipt/solver_version").cloned().unwrap_or(serde_json::Value::Null),
+                "status": value.pointer("/receipt/status").cloned().unwrap_or(serde_json::Value::Null),
+                "headlines": value.pointer("/receipt/headline_coefficients").cloned().unwrap_or(serde_json::Value::Null),
+                "results_hash": value.pointer("/receipt/results_hash").cloned().unwrap_or(serde_json::Value::Null),
+                "freshness": null,
+            }),
+        )
+    } else if value.get("run_id").is_some() && value.get("results_hash").is_some() {
+        (
+            "run_receipt",
+            serde_json::json!({
+                "run_id": value.get("run_id").cloned().unwrap_or(serde_json::Value::Null),
+                "solver": value.get("solver").cloned().unwrap_or(serde_json::Value::Null),
+                "solver_version": value.get("solver_version").cloned().unwrap_or(serde_json::Value::Null),
+                "status": value.get("status").cloned().unwrap_or(serde_json::Value::Null),
+                "headlines": value.get("headline_coefficients").cloned().unwrap_or(serde_json::Value::Null),
+                "results_hash": value.get("results_hash").cloned().unwrap_or(serde_json::Value::Null),
+                "freshness": null,
+            }),
+        )
+    } else {
+        return Err(CliError::input(
+            "input_wrong_kind",
+            format!(
+                "{} is not a recognised results file (schema_version: {}); expected bb-workflow-results/1, a {{receipt,results}} run output, or a bare RunReceipt",
+                file.display(),
+                schema.as_deref().unwrap_or("absent")
+            ),
+            file,
+        )
+        .into());
+    };
+    let input = EnvelopeInput {
+        path: file,
+        sha256: sha256_hex(&bytes),
+        kind,
+        schema_version: schema,
+        document_hash: None,
+    };
+    print_envelope(&envelope(
+        "results summary",
+        true,
+        &input,
+        data,
+        vec![diagnostic(
+            "freshness_unknown_no_document",
+            "not_checked",
+            "no document supplied; freshness is unknown, never implied fresh",
+            None,
+        )],
+        None,
+    ))
+}
+
+fn cmd_mesh_quality(
+    file: &Path,
+    worst_n: usize,
+    max_elements: Option<usize>,
+    all_elements: bool,
+) -> Result<()> {
+    use blackbird_cad::mesh_pipeline::{
+        assess_mesh_quality, MeshElementType, MeshQualityThresholds, QualityElementInput,
+    };
+    use blackbird_structures::ElementKind;
+    let bytes = read_input_bytes(file, "mesh")?;
+    let mesh = load_gmsh_msh2(file).map_err(|e| {
+        CliError::input(
+            "input_invalid",
+            format!("reading mesh {}: {e}", file.display()),
+            file,
+        )
+    })?;
+    let input = EnvelopeInput {
+        path: file,
+        sha256: sha256_hex(&bytes),
+        kind: "gmsh_msh",
+        schema_version: Some("msh2".into()),
+        document_hash: None,
+    };
+    if let Some(cap) = max_elements {
+        if mesh.elements.len() > cap {
+            print_envelope(&envelope(
+                "mesh quality",
+                false,
+                &input,
+                serde_json::json!({
+                    "elements": mesh.elements.len(),
+                    "max_elements": cap,
+                }),
+                vec![diagnostic(
+                    "mesh_element_budget",
+                    "blocker",
+                    format!("mesh has {} elements, above --max-elements {cap}", mesh.elements.len()),
+                    None,
+                )],
+                None,
+            ))?;
+            return Err(CliError::budget(
+                "mesh_element_budget",
+                format!(
+                    "mesh {} has {} elements, above --max-elements {cap}",
+                    file.display(),
+                    mesh.elements.len()
+                ),
+            )
+            .with_path(file)
+            .into());
+        }
+    }
+    if mesh.nodes.is_empty() || mesh.elements.is_empty() {
+        print_envelope(&envelope(
+            "mesh quality",
+            false,
+            &input,
+            serde_json::json!({
+                "elements_checked": 0,
+                "violations": 0,
+                "passed": false,
+                "nodes": mesh.nodes.len(),
+                "elements": mesh.elements.len(),
+            }),
+            vec![diagnostic(
+                "mesh_empty",
+                "blocker",
+                "mesh is empty; an empty mesh never passes quality",
+                None,
+            )],
+            None,
+        ))?;
+        return Err(CliError::verdict(
+            "mesh_empty",
+            format!("mesh '{}' is empty", file.display()),
+        )
+        .with_path(file)
+        .into());
+    }
+    let mut inputs = Vec::with_capacity(mesh.elements.len());
+    for el in &mesh.elements {
+        let kind = match el.kind {
+            ElementKind::Bar2 => MeshElementType::Bar2,
+            ElementKind::Beam2 => MeshElementType::Beam2,
+            ElementKind::Tri3 => MeshElementType::Tri3,
+            ElementKind::Quad4 => MeshElementType::Quad4,
+            ElementKind::Tet4 => MeshElementType::Tet4,
+            ElementKind::Hex8 => MeshElementType::Hex8,
+        };
+        let mut points = Vec::with_capacity(el.nodes.len());
+        for &node in &el.nodes {
+            let Some(point) = mesh.nodes.get(node) else {
+                return Err(CliError::input(
+                    "input_invalid",
+                    format!(
+                        "mesh {} element {} references missing node {node}",
+                        file.display(),
+                        el.id
+                    ),
+                    file,
+                )
+                .into());
+            };
+            points.push(*point);
+        }
+        inputs.push(QualityElementInput {
+            id: el.id,
+            kind,
+            points,
+        });
+    }
+    let report = assess_mesh_quality(&inputs, MeshQualityThresholds::default()).map_err(|e| {
+        CliError::input(
+            "input_invalid",
+            format!("assessing mesh quality {}: {e}", file.display()),
+            file,
+        )
+    })?;
+    let mut worst: Vec<&blackbird_cad::mesh_pipeline::ElementQuality> =
+        report.elements.iter().collect();
+    worst.sort_by(|a, b| {
+        b.violations
+            .len()
+            .cmp(&a.violations.len())
+            .then_with(|| {
+                b.aspect_ratio
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.aspect_ratio.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    worst.truncate(worst_n);
+    let data = serde_json::json!({
+        "elements_checked": report.elements_checked,
+        "violations": report.violations,
+        "passed": report.passed,
+        "min_scaled_jacobian": report.min_scaled_jacobian,
+        "max_aspect_ratio": report.max_aspect_ratio,
+        "max_skewness": report.max_skewness,
+        "thresholds": report.thresholds,
+        "threshold_source": "library defaults (aspect<=5, scaled_jacobian>=0.2, skewness<=0.85); no CLI threshold flags in v1",
+        "formulas": report.formulas,
+        "worst": worst,
+        "skipped_kinds": [],
+        "capability_note": "quality-pass does not imply solver capability for any element kind",
+        "elements": if all_elements {
+            serde_json::to_value(&report.elements)?
+        } else {
+            serde_json::Value::Null
+        },
+    });
+    let passed = report.passed;
+    let violations = report.violations;
+    print_envelope(&envelope(
+        "mesh quality",
+        passed,
+        &input,
+        data,
+        if passed {
+            vec![]
+        } else {
+            vec![diagnostic(
+                "mesh_quality_violations",
+                "blocker",
+                format!("{violations} element(s) violate quality thresholds"),
+                None,
+            )]
+        },
+        None,
+    ))?;
+    if !passed {
+        return Err(CliError::verdict(
+            "mesh_quality_violations",
+            format!("mesh quality failed: {violations} violating element(s)"),
+        )
+        .with_path(file)
+        .into());
+    }
+    Ok(())
+}
+
+fn cmd_mesh_study_summary(file: &Path, document: Option<&Path>) -> Result<()> {
+    let bytes = read_input_bytes(file, "mesh study report")?;
+    let report: blackbird_structures::MeshStudyReport =
+        serde_json::from_slice(&bytes).map_err(|e| {
+            CliError::input(
+                "input_invalid",
+                format!("parsing mesh study report {}: {e}", file.display()),
+                file,
+            )
+        })?;
+    let mut diagnostics = Vec::new();
+    // The report's geometry/bc hashes are caller-supplied with no
+    // recorded basis, so staleness against a document cannot be
+    // derived honestly yet (DEC-02). Report unknown, never fresh.
+    let stale_for_document = if let Some(document) = document {
+        let _ = load_document(document)?;
+        diagnostics.push(diagnostic(
+            "study_staleness_unknown",
+            "not_checked",
+            "mesh-study hash basis is not recorded in the report; staleness against the document is unknown",
+            None,
+        ));
+        serde_json::Value::Null
+    } else {
+        serde_json::Value::Null
+    };
+    let levels: Vec<serde_json::Value> = report
+        .levels
+        .iter()
+        .map(|l| {
+            serde_json::json!({
+                "label": l.label,
+                "mesh_size_m": l.mesh_size_m,
+                "nodes": l.node_count,
+                "elements": l.element_count,
+                "max_displacement_m": l.max_displacement_m,
+                "max_von_mises_pa": l.max_von_mises_pa,
+                "results_hash": l.results_hash,
+            })
+        })
+        .collect();
+    let data = serde_json::json!({
+        "overall_status": report.overall_status,
+        "material": report.material,
+        "geometry_hash": report.geometry_hash,
+        "bc_hash": report.bc_hash,
+        "levels": levels,
+        "displacement_convergence": report.displacement_convergence,
+        "stress_convergence": report.stress_convergence,
+        "richardson_displacement": report.richardson_displacement,
+        "richardson_stress": report.richardson_stress,
+        "warnings": report.warnings,
+        "stale_for_document": stale_for_document,
+    });
+    let input = EnvelopeInput {
+        path: file,
+        sha256: sha256_hex(&bytes),
+        kind: "mesh_study_report",
+        schema_version: Some(report.schema_version.clone()),
+        document_hash: None,
+    };
+    print_envelope(&envelope(
+        "mesh study-summary",
+        true,
+        &input,
+        data,
+        diagnostics,
+        None,
+    ))
+}
+
 fn cmd_mesh_generate(scene_file: &Path, out_dir: &Path) -> Result<()> {
     let receipt = mesh_generate_from_scene(scene_file, out_dir)?;
     println!("{}", serde_json::to_string_pretty(&receipt)?);
@@ -4897,7 +5878,9 @@ fn cmd_mesh_generate(scene_file: &Path, out_dir: &Path) -> Result<()> {
 }
 
 fn cmd_mesh_info(msh_file: &Path) -> Result<()> {
-    let mesh = load_gmsh_msh2(msh_file)?;
+    let mesh = load_gmsh_msh2(msh_file).map_err(|e| {
+        CliError::input("input_invalid", format!("reading mesh {}: {e}", msh_file.display()), msh_file)
+    })?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -4912,14 +5895,21 @@ fn cmd_mesh_info(msh_file: &Path) -> Result<()> {
 }
 
 fn cmd_mesh_validate(msh_file: &Path) -> Result<()> {
-    let mesh = load_gmsh_msh2(msh_file)?;
+    let mesh = load_gmsh_msh2(msh_file).map_err(|e| {
+        CliError::input("input_invalid", format!("reading mesh {}: {e}", msh_file.display()), msh_file)
+    })?;
     if mesh.nodes.is_empty() || mesh.elements.is_empty() {
-        anyhow::bail!(
-            "mesh '{}' is empty: {} nodes, {} elements",
-            msh_file.display(),
-            mesh.nodes.len(),
-            mesh.elements.len()
-        );
+        return Err(CliError::verdict(
+            "mesh_empty",
+            format!(
+                "mesh '{}' is empty: {} nodes, {} elements",
+                msh_file.display(),
+                mesh.nodes.len(),
+                mesh.elements.len()
+            ),
+        )
+        .with_path(msh_file)
+        .into());
     }
     println!(
         "{}",
@@ -5305,7 +6295,7 @@ fn cmd_aircraft_test(scene_file: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_gpu_info(check_dims: Option<&str>, bytes_per_cell: u64) -> Result<()> {
+fn cmd_gpu_info(check_dims: Option<&str>, bytes_per_cell: u64, demonstrate_refusal: bool) -> Result<()> {
     let adapter = probe_gpu()?;
     let budget_check = if let Some(dims_str) = check_dims {
         let parts: Vec<u64> = dims_str
@@ -5328,7 +6318,21 @@ fn cmd_gpu_info(check_dims: Option<&str>, bytes_per_cell: u64) -> Result<()> {
         "adapter": adapter,
         "vram_governor": budget_check,
     });
+    let refused = out["vram_governor"]["status"].as_str() == Some("refused");
     println!("{}", serde_json::to_string_pretty(&out)?);
+    if refused && !demonstrate_refusal {
+        // DEC-13 recommendation implemented parameterised: refused
+        // dims are a budget refusal (exit 6) unless the caller asked
+        // to demonstrate the refusal with exit 0.
+        return Err(CliError::budget(
+            "vram_budget_refused",
+            format!(
+                "VRAM governor refused --check-dims: {}",
+                out["vram_governor"]["reason"].as_str().unwrap_or("refused")
+            ),
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -6281,10 +7285,14 @@ fn cmd_struct_run(scene_file: &Path) -> Result<()> {
 }
 
 fn cmd_struct_validate(scene_file: &Path) -> Result<()> {
-    let raw = std::fs::read_to_string(scene_file)
-        .with_context(|| format!("reading structures scene {}", scene_file.display()))?;
-    let scene = StructScene::from_json_str(&raw)
-        .with_context(|| format!("parsing structures scene {}", scene_file.display()))?;
+    let raw = read_input(scene_file, "structures scene")?;
+    let scene = StructScene::from_json_str(&raw).map_err(|e| {
+        CliError::input(
+            "input_invalid",
+            format!("parsing structures scene {}: {e}", scene_file.display()),
+            scene_file,
+        )
+    })?;
     let hash = scene.canonical_hash()?;
     let report = preflight_struct_scene(&scene, Some(Path::new("materials")));
     let first_blocker = report
@@ -6300,7 +7308,7 @@ fn cmd_struct_validate(scene_file: &Path) -> Result<()> {
     });
     println!("{}", serde_json::to_string_pretty(&out)?);
     if let Some((code, message)) = first_blocker {
-        anyhow::bail!("structures preflight blocker {code}: {message}");
+        return Err(CliError::verdict("preflight_blocked", format!("structures preflight blocker {code}: {message}")).into());
     }
     Ok(())
 }
@@ -6310,11 +7318,15 @@ fn cmd_struct_modal(scene_file: &Path, modes: usize) -> Result<()> {
         modes >= 1,
         "--modes must be at least 1, got 0: zero modes is an empty result, not an analysis"
     );
-    anyhow::ensure!(
-        modes <= 10_000,
-        "--modes {modes} exceeds the 10000 mode budget (one reported mode shape \
-         per mode): reduce --modes"
-    );
+    if modes > 10_000 {
+        return Err(CliError::budget(
+            "modes_budget",
+            format!(
+                "--modes {modes} exceeds the 10000 mode budget (one reported mode shape per mode): reduce --modes"
+            ),
+        )
+        .into());
+    }
     let raw = std::fs::read_to_string(scene_file)
         .with_context(|| format!("reading modal scene {}", scene_file.display()))?;
     let scene = StructScene::from_json_str(&raw)
@@ -7228,6 +8240,13 @@ fn scenario_drone_gust(out_dir: &Path, seed: u64, steps_req: Option<usize>) -> R
     };
     let info = write_scenario_outputs(out_dir, &outcome)?;
     println!("{}", serde_json::to_string_pretty(&info)?);
+    if info["gates_all_ok"].as_bool() == Some(false) {
+        return Err(CliError::verdict(
+            "scenario_gates_failed",
+            "scenario gates failed; see gates_all_ok in the report above and summary.txt",
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -7507,6 +8526,13 @@ fn scenario_airplane_taxi(out_dir: &Path, seed: u64, steps_req: Option<usize>) -
     };
     let info = write_scenario_outputs(out_dir, &outcome)?;
     println!("{}", serde_json::to_string_pretty(&info)?);
+    if info["gates_all_ok"].as_bool() == Some(false) {
+        return Err(CliError::verdict(
+            "scenario_gates_failed",
+            "scenario gates failed; see gates_all_ok in the report above and summary.txt",
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -7635,6 +8661,13 @@ fn scenario_quarter_car_bump(out_dir: &Path, _seed: u64, steps_req: Option<usize
     };
     let info = write_scenario_outputs(out_dir, &outcome)?;
     println!("{}", serde_json::to_string_pretty(&info)?);
+    if info["gates_all_ok"].as_bool() == Some(false) {
+        return Err(CliError::verdict(
+            "scenario_gates_failed",
+            "scenario gates failed; see gates_all_ok in the report above and summary.txt",
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -7760,6 +8793,13 @@ fn scenario_motor_esc(out_dir: &Path, seed: u64, steps_req: Option<usize>) -> Re
     };
     let info = write_scenario_outputs(out_dir, &outcome)?;
     println!("{}", serde_json::to_string_pretty(&info)?);
+    if info["gates_all_ok"].as_bool() == Some(false) {
+        return Err(CliError::verdict(
+            "scenario_gates_failed",
+            "scenario gates failed; see gates_all_ok in the report above and summary.txt",
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -8700,6 +9740,7 @@ fn cmd_remote(action: RemoteCommands) -> Result<()> {
                 .get("status")
                 .and_then(|s| s.as_str())
                 .unwrap_or("cancelled");
+            let poll_error = last_err.clone();
             emit(&serde_json::json!({
                 "job_id": id,
                 "cancel_response": resp,
@@ -8707,7 +9748,15 @@ fn cmd_remote(action: RemoteCommands) -> Result<()> {
                 "cancel_latency_ms": final_status.get("cancel_latency_ms").cloned().unwrap_or(serde_json::Value::Null),
                 "observed_latency_ms": measured_ms,
                 "status_poll_error": last_err,
-            }))
+            }))?;
+            if let Some(e) = poll_error {
+                return Err(CliError::verdict(
+                    "remote_cancel_poll_failed",
+                    format!("remote cancel status poll failed: {e}"),
+                )
+                .into());
+            }
+            Ok(())
         }
         RemoteCommands::Bundle { scene_file, out } => {
             let bundle = blackbird_remote::CaseBundle::from_scene_file(&scene_file)
