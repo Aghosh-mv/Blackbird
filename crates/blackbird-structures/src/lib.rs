@@ -24,6 +24,7 @@ pub mod fracture;
 pub mod material;
 pub mod material_v2;
 pub mod mesh;
+pub mod mesh_provenance;
 pub mod mesh_study;
 pub mod nonlinear;
 pub mod optimize;
@@ -33,6 +34,7 @@ pub mod preflight;
 pub mod recover;
 pub mod solve;
 pub mod step_mesh;
+pub mod stress_singularity;
 pub mod thermal;
 pub mod verify;
 pub mod volmesh;
@@ -66,6 +68,10 @@ pub use mesh::{
     GMSH_PINNED_VERSION, MESH_QUALITY_ASPECT_RATIO_WARN, MESH_QUALITY_DEGENERATE_MEASURE_EPS,
     MESH_QUALITY_TET_MEAN_RATIO_WARN,
 };
+pub use mesh_provenance::{
+    BoundaryElementProvenance, CadFaceAssociation, MeshProvenance, MeshProvenanceError,
+    MeshProvenanceInputs, NamedSetProvenance, PhysicalGroupProvenance, MESH_PROVENANCE_SCHEMA,
+};
 pub use mesh_study::{
     compute_richardson, compute_richardson_from_h, evaluate_mesh_study_samples, run_mesh_study,
     MeshStudyConfig, MeshStudyError, MeshStudyLevelResult, MeshStudyReport, RichardsonEstimate,
@@ -88,6 +94,11 @@ pub use step_mesh::{
     surface_tributary_areas, FaceAssociationTolerance, FaceMeshBinding, FaceMeshMapping,
     LocalGroupRefinement, MeshControls, StepVolumeMesh, SurfaceLoad,
     DEFAULT_FACE_AMBIGUITY_SCORE_GAP, DEFAULT_FACE_AREA_REL_TOL,
+};
+pub use stress_singularity::{
+    assess_peak_stress_growth, summarize_element_stress, LabelledStressPeak, PeakStressGrowth,
+    PeakStressGrowthAssessment, SingularRegion, SingularRegionPeak, StressSingularityError,
+    StressSingularitySummary, PEAK_GROWTH_DECAY_RATIO, PEAK_GROWTH_MIN_RELATIVE_INCREASE,
 };
 pub use verify::{run_structures_verification, StructGateResult, StructVerificationReport};
 pub use volmesh::{generate_volume_mesh, generate_volume_mesh_from_file};
