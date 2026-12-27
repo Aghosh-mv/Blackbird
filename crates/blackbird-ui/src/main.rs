@@ -1203,6 +1203,9 @@ struct BlackbirdApp {
     /// suite: a RANS/LBM scene must not freeze the frame loop).
     solve_rx: Option<std::sync::mpsc::Receiver<Result<blackbird_ui::solve_panel::SolveOutcome, String>>>,
     solve_running: bool,
+    solve_state: blackbird_ui::solve_panel::ShellSolveState,
+    solve_snapshot: Option<blackbird_ui::solve_panel::ShellSolveSnapshot>,
+    solve_cancel: blackbird_core::CancelToken,
     /// Last solve status/refusal line, shown in Residuals + Agent tabs.
     solve_status: String,
     /// Last finished solve of the current scene, if any this session.
@@ -1604,6 +1607,9 @@ impl BlackbirdApp {
             pending_clipboard: None,
             solve_rx: None,
             solve_running: false,
+            solve_state: blackbird_ui::solve_panel::ShellSolveState::Idle,
+            solve_snapshot: None,
+            solve_cancel: blackbird_core::CancelToken::new(),
             solve_status: String::new(),
             last_solve: None,
             action_log: blackbird_ui::solve_panel::ActionLog::new(),
@@ -1999,6 +2005,7 @@ impl BlackbirdApp {
         let (scene, base_dir) = match self.current_scene_for_solve() {
             Ok(pair) => pair,
             Err(msg) => {
+                self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Failed;
                 self.solve_status = msg.clone();
                 self.logs.push(msg.clone());
                 self.set_status_notice(msg);
@@ -2007,6 +2014,13 @@ impl BlackbirdApp {
                 return;
             }
         };
+        let snapshot = match blackbird_ui::solve_panel::ShellSolveSnapshot::capture(&scene, &base_dir) {
+            Ok(snap) => snap,
+            Err(msg) => { self.solve_status = msg.clone(); self.logs.push(msg); return; }
+        };
+        self.solve_snapshot = Some(snapshot);
+        self.solve_cancel = blackbird_core::CancelToken::new();
+        self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Running;
         self.solve_status = format!(
             "Solving '{}' ({})…",
             scene.case_name,
@@ -2018,8 +2032,24 @@ impl BlackbirdApp {
         let (tx, rx) = std::sync::mpsc::channel();
         self.solve_rx = Some(rx);
         self.solve_running = true;
+        let cancel = self.solve_cancel.clone();
         std::thread::spawn(move || {
-            let res = blackbird_ui::solve_panel::solve_current_scene(&scene, &base_dir);
+            // run_scene has no cancel token: a pre-start cancel skips
+            // the solve; a mid-solve cancel discards the outcome at
+            // ingest (Cancelling until the worker returns).
+            let res = if cancel.is_cancelled() {
+                Err("solve_cancelled_before_start".to_string())
+            } else {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    blackbird_ui::solve_panel::solve_current_scene_cancellable(&scene, &base_dir, &cancel)
+                })) {
+                    Ok(res) => res,
+                    Err(payload) => Err(format!("solve_worker_panicked: {}",
+                        payload.downcast_ref::<&str>().copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+                            .unwrap_or("unknown panic payload"))),
+                }
+            };
             let _ = tx.send(res);
         });
     }
@@ -2030,13 +2060,62 @@ impl BlackbirdApp {
     /// the contour all read it — and the viewport rebuilds from the
     /// solved scene with its Cp/cl. On refusal only the status/log
     /// change: the previous receipt, if any, stays labelled as itself.
+    fn cancel_solve(&mut self) {
+        if !self.solve_running { return; }
+        self.solve_cancel.cancel();
+        self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Cancelling;
+        self.solve_status = "Cancelling solve… outcome will be discarded when the worker returns.".to_string();
+        self.logs.push(self.solve_status.clone());
+    }
+
     fn poll_solve(&mut self) {
         let Some(rx) = &self.solve_rx else { return };
-        let Ok(res) = rx.try_recv() else { return };
+        let res = match rx.try_recv() {
+            Ok(res) => res,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                // Worker died without sending (panic outside catch):
+                // Failed, never Running/IDLE forever.
+                self.solve_rx = None; self.solve_running = false;
+                self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Failed;
+                self.solve_status = "Solve failed: solve_worker_disconnected — worker ended without a result.".to_string();
+                self.logs.push(self.solve_status.clone());
+                return;
+            }
+        };
         self.solve_rx = None;
         self.solve_running = false;
+        let cancel_requested = self.solve_cancel.is_cancelled();
         match res {
             Ok(outcome) => {
+                let current = self.current_scene_for_solve().ok();
+                let current_hash = current.as_ref().and_then(|(scene, _)| scene.canonical_hash().ok());
+                // Fail closed: no snapshot => Stale, never Current.
+                let verdict = Some(match &self.solve_snapshot {
+                    Some(snap) => blackbird_ui::solve_panel::classify_shell_ingest(snap, current_hash.as_deref(), current.as_ref().map(|(_, b)| b.as_path()), cancel_requested),
+                    None if cancel_requested => blackbird_ui::solve_panel::ShellIngestVerdict::Cancelled,
+                    None => blackbird_ui::solve_panel::ShellIngestVerdict::Stale,
+                });
+                match verdict {
+                    Some(blackbird_ui::solve_panel::ShellIngestVerdict::Cancelled) => {
+                        self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Cancelled;
+                        self.solve_status = "Solve cancelled; outcome discarded, previous results unchanged.".to_string();
+                        self.logs.push(self.solve_status.clone());
+                        return;
+                    }
+                    Some(blackbird_ui::solve_panel::ShellIngestVerdict::Stale) => {
+                        // Edit/open during solve: retain outcome labelled
+                        // Stale; do not overwrite current scene/run.
+                        self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Stale;
+                        let mut lines = outcome.headline_lines();
+                        lines.insert(0, "STALE: scene changed during solve; numbers describe the spawn snapshot, not the current scene. Solve again.".to_string());
+                        for line in &lines { self.logs.push(line.clone()); }
+                        self.solve_status = lines.join(" | ");
+                        self.last_solve = Some(outcome);
+                        return;
+                    }
+                    _ => { self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Completed; }
+                }
                 let lines = outcome.headline_lines();
                 for line in &lines {
                     self.logs.push(line.clone());
@@ -2074,6 +2153,9 @@ impl BlackbirdApp {
                 self.rebuild_snapshot_from_current_scene(&cp_pairs, cl, flow_note);
             }
             Err(msg) => {
+                self.solve_state = if cancel_requested {
+                    blackbird_ui::solve_panel::ShellSolveState::Cancelled
+                } else { blackbird_ui::solve_panel::ShellSolveState::Failed };
                 self.solve_status = msg.clone();
                 self.logs.push(msg.clone());
                 self.set_status_notice(msg.clone());
@@ -2960,6 +3042,7 @@ impl BlackbirdApp {
             }
             A::RunDemoSuite => self.start_demo_suite(),
             A::SolveCurrentScene => self.start_solve_current_scene(),
+            A::CancelSolve => self.cancel_solve(),
             A::ToggleTheme => {
                 self.design.kind = self.design.kind.toggle();
                 self.preferences.theme = self.design.kind.as_pref().to_string();
@@ -5567,12 +5650,14 @@ impl eframe::App for BlackbirdApp {
                     }
                     let solver_txt = if self.live_running {
                         "LIVE"
+                    } else if self.solve_state.is_active() {
+                        self.solve_state.label()
                     } else if self.demo_running {
                         "SOLVING"
                     } else {
                         "IDLE"
                     };
-                    let solver_tone = if self.live_running || self.demo_running {
+                    let solver_tone = if self.live_running || self.demo_running || self.solve_state.is_active() {
                         BadgeTone::Accent
                     } else {
                         BadgeTone::Neutral
@@ -5972,6 +6057,9 @@ impl eframe::App for BlackbirdApp {
                                         self.dispatch_action(ActionId::SolveCurrentScene);
                                         ctx.request_repaint();
                                     }
+                                    if ui.add_enabled(self.solve_running && self.solve_state != blackbird_ui::solve_panel::ShellSolveState::Cancelling, egui::Button::new("Cancel Solve").fill(t.bg_raised)).clicked() {
+                                        self.dispatch_action(ActionId::CancelSolve);
+                                    }
                                     if ui.add_enabled(!self.demo_running, egui::Button::new("Run Demo Suite").fill(t.bg_raised)).clicked() {
                                         self.start_demo_suite();
                                         ctx.request_repaint();
@@ -6310,12 +6398,18 @@ impl eframe::App for BlackbirdApp {
                                 if ui.add_enabled(!self.solve_running, egui::Button::new(if self.solve_running { "Solving…" } else { "Solve Current Scene" })).clicked() {
                                     self.dispatch_action(ActionId::SolveCurrentScene);
                                 }
+                                if ui.add_enabled(self.solve_running && self.solve_state != blackbird_ui::solve_panel::ShellSolveState::Cancelling, egui::Button::new("Cancel Solve")).clicked() {
+                                    self.dispatch_action(ActionId::CancelSolve);
+                                }
                                 ui.label(egui::RichText::new(format!(
                                     "{} ({})",
                                     self.demo_scene.case_name,
                                     self.demo_scene.solver.name()
                                 )).small().color(t.text_secondary));
                             });
+                            if self.solve_state == blackbird_ui::solve_panel::ShellSolveState::Stale {
+                                ui.label(egui::RichText::new("STALE: scene changed during solve; numbers below describe the spawn snapshot.").color(t.text_secondary));
+                            }
                             if let Some(outcome) = &self.last_solve {
                                 for line in outcome.headline_lines() {
                                     ui.monospace(egui::RichText::new(line).color(t.text_primary));
@@ -7426,6 +7520,9 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
             pending_clipboard: None,
         solve_rx: None,
         solve_running: false,
+        solve_state: blackbird_ui::solve_panel::ShellSolveState::Idle,
+        solve_snapshot: None,
+        solve_cancel: blackbird_core::CancelToken::new(),
         solve_status: String::new(),
         last_solve: None,
         action_log: blackbird_ui::solve_panel::ActionLog::new(),
@@ -7507,6 +7604,36 @@ fn dispatch_solve_current_scene_runs_the_real_solver_and_logs_actions() {
         labels.iter().any(|l| l.contains("Solve finished")),
         "{labels:?}"
     );
+}
+
+
+#[test]
+fn shell_solve_edit_during_solve_ingests_stale_not_current() {
+    use blackbird_ui::solve_panel::ShellSolveState;
+    use blackbird_ui::workspace::ActionId;
+    let mut app = test_app(None, None);
+    app.dispatch_action(ActionId::SolveCurrentScene);
+    assert_eq!(app.solve_state, ShellSolveState::Running);
+    app.demo_scene.operating_point.angle_of_attack_deg += 1.0;
+    for _ in 0..2000 { app.poll_solve(); if !app.solve_running { break; }
+        std::thread::sleep(std::time::Duration::from_millis(5)); }
+    assert_eq!(app.solve_state, ShellSolveState::Stale);
+    assert!(app.solve_status.contains("STALE"), "{}", app.solve_status);
+    assert!(app.run.is_none(), "stale outcome must not become open run");
+    assert!(app.last_solve.is_some(), "outcome retained labelled stale");
+}
+#[test]
+fn shell_solve_cancel_discards_outcome() {
+    use blackbird_ui::solve_panel::ShellSolveState;
+    use blackbird_ui::workspace::ActionId;
+    let mut app = test_app(None, None);
+    app.dispatch_action(ActionId::SolveCurrentScene);
+    app.dispatch_action(ActionId::CancelSolve);
+    assert_eq!(app.solve_state, ShellSolveState::Cancelling);
+    for _ in 0..2000 { app.poll_solve(); if !app.solve_running { break; }
+        std::thread::sleep(std::time::Duration::from_millis(5)); }
+    assert_eq!(app.solve_state, ShellSolveState::Cancelled);
+    assert!(app.last_solve.is_none() && app.run.is_none());
 }
 
 /// Slice F refusal path: a saved run whose case was never found has no

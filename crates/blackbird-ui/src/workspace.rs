@@ -187,6 +187,8 @@ pub enum ActionId {
     RunDemoSuite,
     /// Solve the current scene through `run_scene` (slice F).
     SolveCurrentScene,
+    /// Cancel the running shell solve (outcome discarded).
+    CancelSolve,
     /// Theme & scale actions.
     ToggleTheme,
     SetTheme(ThemeKind),
@@ -286,6 +288,7 @@ pub fn default_actions() -> Vec<ActionDef> {
         ActionDef { id: ActionId::TestSelection, label: "Test Selection…", category: ActionCategory::Mesh, icon: "", shortcut: "", workspace: None },
         // Solve
         ActionDef { id: ActionId::SolveCurrentScene, label: "Solve Current Scene", category: ActionCategory::Solve, icon: icons::RUN, shortcut: "", workspace: Some(Workspace::Solve) },
+        ActionDef { id: ActionId::CancelSolve, label: "Cancel Solve", category: ActionCategory::Solve, icon: icons::RUN, shortcut: "", workspace: Some(Workspace::Solve) },
         ActionDef { id: ActionId::RunDemoSuite, label: "Run Demo Suite", category: ActionCategory::Solve, icon: icons::RUN, shortcut: "", workspace: Some(Workspace::Solve) },
         ActionDef { id: ActionId::RigidBodies, label: "Rigid Bodies (Live)…", category: ActionCategory::Solve, icon: "", shortcut: "", workspace: Some(Workspace::Solve) },
         ActionDef { id: ActionId::RemoteJobs, label: "Remote Jobs…", category: ActionCategory::Solve, icon: "", shortcut: "", workspace: None },

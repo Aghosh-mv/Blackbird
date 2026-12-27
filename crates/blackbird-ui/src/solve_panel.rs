@@ -25,6 +25,43 @@ use blackbird_core::{CaseScene, LauncherProposal, LauncherSelection};
 
 use crate::run_file::{saved_run_from_value, SavedRun};
 
+
+/// Truthful shell-solve lifecycle. `Cancelling` is distinct from
+/// `Cancelled`: long solvers poll the token; short solvers finish then discard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellSolveState { Idle, Running, Cancelling, Completed, Stale, Cancelled, Failed }
+impl ShellSolveState {
+    pub fn label(self) -> &'static str { match self {
+        Self::Idle=>"IDLE", Self::Running=>"SOLVING", Self::Cancelling=>"CANCELLING",
+        Self::Completed=>"COMPLETED", Self::Stale=>"STALE", Self::Cancelled=>"CANCELLED",
+        Self::Failed=>"FAILED" } }
+    pub fn is_active(self) -> bool { matches!(self, Self::Running|Self::Cancelling) }
+}
+
+/// Immutable spawn snapshot: the scene identity a shell solve was
+/// started for. Ingest is judged against this, never poll-time state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellSolveSnapshot { pub scene_hash: String, pub case_name: String, pub solver: String, pub base_dir: PathBuf }
+impl ShellSolveSnapshot {
+    pub fn capture(scene: &CaseScene, base_dir: &Path) -> Result<Self, String> {
+        Ok(Self { scene_hash: scene.canonical_hash().map_err(|e| format!("solve_snapshot_hash_failed: {e}"))?,
+            case_name: scene.case_name.clone(), solver: scene.solver.name().to_string(), base_dir: base_dir.to_path_buf() })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellIngestVerdict { Current, Stale, Cancelled }
+
+/// Cancel wins over success (Ok-after-cancel is discarded); a moved
+/// or unhashable current scene is Stale, never Current.
+pub fn classify_shell_ingest(snapshot: &ShellSolveSnapshot, current_scene_hash: Option<&str>, current_base_dir: Option<&Path>, cancel_requested: bool) -> ShellIngestVerdict {
+    if cancel_requested { return ShellIngestVerdict::Cancelled; }
+    match current_scene_hash {
+        Some(h) if h == snapshot.scene_hash && current_base_dir == Some(snapshot.base_dir.as_path()) => ShellIngestVerdict::Current,
+        _ => ShellIngestVerdict::Stale,
+    }
+}
+
 /// One finished solve of the current scene, shaped for display.
 #[derive(Debug, Clone)]
 pub struct SolveOutcome {
@@ -89,8 +126,14 @@ impl SolveOutcome {
 /// the run path's own diagnostic (preflight blocker code, bad field,
 /// Mach limit, …) — for the UI to show instead of numbers.
 pub fn solve_current_scene(scene: &CaseScene, base_dir: &Path) -> Result<SolveOutcome, String> {
+    solve_current_scene_cancellable(scene, base_dir, &blackbird_core::CancelToken::never())
+}
+pub fn solve_current_scene_cancellable(scene: &CaseScene, base_dir: &Path, cancel: &blackbird_core::CancelToken) -> Result<SolveOutcome, String> {
     let t0 = Instant::now();
-    let out = blackbird_solvers::run_scene(scene, base_dir).map_err(|e| {
+    let out = blackbird_solvers::run_scene_cancellable(scene, base_dir, cancel).map_err(|e| {
+        if matches!(e, blackbird_solvers::SceneRunError::Cancelled(_)) {
+            return "solve_cancelled".to_string();
+        }
         format!(
             "Solve refused for '{}' ({}): {e}",
             scene.case_name,
@@ -413,5 +456,23 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines.iter().any(|l| l.contains("Solving…")), "{lines:?}");
+    }
+
+    #[test]
+    fn shell_ingest_edit_during_solve_is_stale_never_current() {
+        let scene = vlm_wing_scene();
+        let snap = ShellSolveSnapshot::capture(&scene, Path::new(".")).unwrap();
+        assert_eq!(classify_shell_ingest(&snap, Some(&snap.scene_hash), Some(Path::new(".")), false), ShellIngestVerdict::Current);
+        assert_eq!(classify_shell_ingest(&snap, Some("moved"), Some(Path::new(".")), false), ShellIngestVerdict::Stale);
+        assert_eq!(classify_shell_ingest(&snap, None, None, false), ShellIngestVerdict::Stale);
+    }
+    #[test]
+    fn shell_ok_after_cancel_is_cancelled_and_state_labels_truthful() {
+        let snap = ShellSolveSnapshot::capture(&vlm_wing_scene(), Path::new(".")).unwrap();
+        assert_eq!(classify_shell_ingest(&snap, Some(&snap.scene_hash), Some(Path::new(".")), true), ShellIngestVerdict::Cancelled);
+        assert_eq!(ShellSolveState::Running.label(), "SOLVING");
+        assert_eq!(ShellSolveState::Cancelling.label(), "CANCELLING");
+        assert!(ShellSolveState::Cancelling.is_active());
+        assert!(!ShellSolveState::Failed.is_active());
     }
 }
