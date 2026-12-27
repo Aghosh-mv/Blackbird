@@ -49,6 +49,8 @@ pub enum RecoverError {
     Solve(#[from] SolveError),
     #[error("non-finite structural result field: {0}")]
     NonFiniteResult(String),
+    #[error("inconsistent structural result: {0}")]
+    InconsistentResult(String),
     #[error(
         "structural result is not in equilibrium: force residual {force_residual_n:?} N, moment residual {moment_residual_nm:?} N*m"
     )]
@@ -275,6 +277,16 @@ pub struct StructRunOutput {
 /// same scale-aware relative tolerance the workflow uses
 /// (`workflow::EQUILIBRIUM_REL_TOL`, force scale `max(|applied|, 1 N)`,
 /// moment scale `max(|applied moment|, |applied force|, 1)`).
+///
+/// Derived stress fields are also bound to the stored Voigt row by
+/// exact recomputation (`stress_invariants(voigt)`, axial ==
+/// `voigt[0]`): every producer writes them that way (thermal's
+/// uniaxial row is the same identity), and serde_json round-trips
+/// `f64` exactly, so a negated/zeroed von Mises, shuffled principals,
+/// or altered Tresca/axial in a grafted file refuses by element and
+/// field instead of displaying a false peak. Headline maxima and the
+/// load-path peak must be non-negative and a present safety factor
+/// positive, for the same reason.
 pub fn validate_struct_results(results: &StructResults) -> Result<(), RecoverError> {
     fn finite(field: &str, value: f64) -> Result<(), RecoverError> {
         if value.is_finite() {
@@ -338,6 +350,52 @@ pub fn validate_struct_results(results: &StructResults) -> Result<(), RecoverErr
         "load_path.peak_von_mises_pa",
         results.load_path.peak_von_mises_pa,
     )?;
+
+    for (field, value) in [
+        ("max_displacement_m", results.max_displacement_m),
+        ("max_abs_axial_stress_pa", results.max_abs_axial_stress_pa),
+        ("max_von_mises_pa", results.max_von_mises_pa),
+        (
+            "load_path.peak_von_mises_pa",
+            results.load_path.peak_von_mises_pa,
+        ),
+    ] {
+        if value < 0.0 {
+            return Err(RecoverError::InconsistentResult(format!(
+                "{field} = {value} is negative; a maximum cannot be"
+            )));
+        }
+    }
+    if let Some(fos) = results.min_safety_factor_yield {
+        if fos <= 0.0 {
+            return Err(RecoverError::InconsistentResult(format!(
+                "min_safety_factor_yield = {fos} is not positive"
+            )));
+        }
+    }
+    for e in &results.element_stresses {
+        let (von_mises, principal, tresca) = stress_invariants(e.voigt_stress_pa);
+        for (field, stored, recomputed) in [
+            ("axial_stress_pa", e.axial_stress_pa, e.voigt_stress_pa[0]),
+            ("von_mises_pa", e.von_mises_pa, von_mises),
+            ("tresca_pa", e.tresca_pa, tresca),
+        ] {
+            if stored != recomputed {
+                return Err(RecoverError::InconsistentResult(format!(
+                    "element {} {field} = {stored} does not equal the value \
+                     recomputed from voigt_stress_pa ({recomputed})",
+                    e.element_id
+                )));
+            }
+        }
+        if e.principal_stresses_pa != principal {
+            return Err(RecoverError::InconsistentResult(format!(
+                "element {} principal_stresses_pa = {:?} does not equal the \
+                 value recomputed from voigt_stress_pa ({principal:?})",
+                e.element_id, e.principal_stresses_pa
+            )));
+        }
+    }
 
     let report = crate::workflow::EquilibriumReport::new(
         results.applied_load_sum_n,
@@ -930,6 +988,93 @@ mod tests {
             validate_struct_results(&bad),
             Err(RecoverError::EquilibriumResidual { .. })
         ));
+    }
+
+    /// Stress-row invariant binding: derived stress fields must be the
+    /// exact `stress_invariants(voigt)` of the stored Voigt row (and
+    /// axial its first component), maxima must be non-negative, and a
+    /// present safety factor must be positive. A grafted/legacy file
+    /// with a zeroed or negated von Mises used to load clean and
+    /// display a false peak.
+    #[test]
+    fn validate_struct_results_refuses_inconsistent_stress_rows_and_maxima() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let raw = std::fs::read_to_string(root.join("cases/structures_cantilever/scene.json"))
+            .expect("checked-in cantilever case");
+        let scene = StructScene::from_json_str(&raw).unwrap();
+        let out = run_struct_scene(&scene, Some(&root.join("materials"))).unwrap();
+        validate_struct_results(&out.results).expect("producer results pass");
+        // A row with a non-zero von Mises to mutate.
+        let row = out
+            .results
+            .element_stresses
+            .iter()
+            .position(|e| e.von_mises_pa > 0.0)
+            .expect("cantilever has stressed elements");
+        let element_id = out.results.element_stresses[row].element_id;
+
+        let refuse = |bad: &StructResults, needle: &str| {
+            let err = match validate_struct_results(bad) {
+                Err(RecoverError::InconsistentResult(msg)) => msg,
+                other => panic!("expected InconsistentResult refusal, got {other:?}"),
+            };
+            assert!(err.contains(needle), "error {err:?} must name {needle:?}");
+            err
+        };
+
+        // Von Mises negated, then zeroed under a non-zero Voigt row.
+        let mut bad = out.results.clone();
+        bad.element_stresses[row].von_mises_pa = -bad.element_stresses[row].von_mises_pa;
+        let err = refuse(&bad, "von_mises_pa");
+        assert!(err.contains(&element_id.to_string()), "{err}");
+        let mut bad = out.results.clone();
+        bad.element_stresses[row].von_mises_pa = 0.0;
+        refuse(&bad, "von_mises_pa");
+
+        // Principal stresses swapped out of invariant order.
+        let mut bad = out.results.clone();
+        bad.element_stresses[row].principal_stresses_pa.swap(0, 2);
+        assert_ne!(
+            bad.element_stresses[row].principal_stresses_pa,
+            out.results.element_stresses[row].principal_stresses_pa
+        );
+        refuse(&bad, "principal_stresses_pa");
+
+        // Tresca and axial altered away from the Voigt row.
+        let mut bad = out.results.clone();
+        bad.element_stresses[row].tresca_pa += 1.0;
+        refuse(&bad, "tresca_pa");
+        let mut bad = out.results.clone();
+        bad.element_stresses[row].axial_stress_pa += 1.0;
+        refuse(&bad, "axial_stress_pa");
+
+        // Non-positive present safety factor, negative headline maximum.
+        let mut bad = out.results.clone();
+        bad.min_safety_factor_yield = Some(-1.0);
+        refuse(&bad, "min_safety_factor_yield");
+        let mut bad = out.results.clone();
+        bad.max_von_mises_pa = -1.0;
+        refuse(&bad, "max_von_mises_pa");
+
+        // Positive control, thermal-shaped uniaxial row exactly as
+        // thermal.rs writes it (compressive mech stress): von Mises and
+        // Tresca are |sigma|, principals [0, 0, sigma], axial == voigt[0].
+        let sigma = -120.0e6_f64;
+        let mut thermal = out.results.clone();
+        thermal.element_stresses = vec![ElementStressResult {
+            element_id: 7,
+            axial_strain: -6.0e-4,
+            axial_stress_pa: sigma,
+            von_mises_pa: sigma.abs(),
+            principal_stresses_pa: [sigma.max(0.0), 0.0, sigma.min(0.0)],
+            tresca_pa: sigma.abs(),
+            voigt_stress_pa: [sigma, 0.0, 0.0, 0.0, 0.0, 0.0],
+        }];
+        thermal.max_abs_axial_stress_pa = sigma.abs();
+        thermal.max_von_mises_pa = sigma.abs();
+        thermal.load_path.peak_von_mises_pa = sigma.abs();
+        thermal.min_safety_factor_yield = Some(2.0);
+        validate_struct_results(&thermal).expect("thermal-shaped row passes");
     }
 
     /// PLAN_55 P3: editing the material record must change the run
