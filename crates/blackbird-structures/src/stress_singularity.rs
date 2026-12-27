@@ -27,12 +27,25 @@
 //!
 //! Averaging: inputs are **elemental** von Mises values in exactly the
 //! `postprocess::PostprocessView::element_von_mises_pa` shape
-//! (`(element_id, value_pa)` pairs), and the summary carries
-//! `averaging: AveragingPolicy::Elemental`. No nodal averaging or
-//! extrapolation is performed or invented here, so nothing is averaged
-//! across material discontinuities; nodal-averaged stress, probe stress,
-//! and stress at a defined distance from a singularity remain the
-//! postprocess/probe layer's labels, not this module's.
+//! (`(element_id, value_pa)` pairs), and every result carries
+//! `averaging: AveragingPolicy::Elemental`. No nodal averaging,
+//! interpolation, or extrapolation is performed or invented here, so
+//! nothing is averaged across material discontinuities.
+//!
+//! - [`stress_at_distance`] reports the maximum elemental von Mises stress
+//!   among elements whose centroid lies at or beyond a caller-supplied
+//!   distance from a caller-supplied singular point — the standard
+//!   "stress at a defined distance from the singularity" reading, taken
+//!   over whole elements rather than interpolated to the distance surface.
+//! - [`probe_element_stress`] is the point probe: the elemental value of
+//!   the element whose centroid is nearest the query point, with the
+//!   centroid distance reported so the reading's spatial offset is never
+//!   hidden. It is a nearest-element reading, not an interpolated stress
+//!   at the point.
+//!
+//! Centroids are node-average centroids (arithmetic mean of the element's
+//! node coordinates; the exact geometric centroid for Tri3/Tet4).
+//! Distances are Euclidean distances from those centroids, in metres.
 //!
 //! Growth rule (heuristic, stated so it can be argued with): let the last
 //! three levels have peaks `p1 < p2 < p3` (strictly increasing) on strictly
@@ -144,20 +157,17 @@ pub struct StressSingularitySummary {
     pub note: String,
 }
 
-/// Labels the global and away-from-singular maxima of an elemental von
-/// Mises field.
-///
-/// Binding is exact, mirroring `postprocess::build_postprocess_view`:
-/// element ids must be unique on both sides, every mesh element must have
-/// exactly one value, and values must be finite and non-negative —
-/// mismatched lengths, unknown/missing/duplicate ids, and non-finite
-/// values are refused by name instead of silently dropping or mis-binding
-/// a peak. Singular-region ids must exist in the mesh.
-pub fn summarize_element_stress(
+/// Exact binding of an elemental von Mises field to a mesh, shared by
+/// every labeller in this module: element ids unique on both sides, every
+/// mesh element carrying exactly one finite, non-negative value.
+/// Mismatched lengths and unknown/missing/duplicate ids are refused by
+/// name instead of silently dropping or mis-binding a peak. Returns the
+/// values keyed by element id (id-ordered, so ties resolve to the
+/// smallest element id everywhere).
+fn validated_element_values(
     mesh: &StructMesh,
     element_von_mises_pa: &[(usize, f64)],
-    singular_regions: &[SingularRegion],
-) -> Result<StressSingularitySummary, StressSingularityError> {
+) -> Result<BTreeMap<usize, f64>, StressSingularityError> {
     if mesh.elements.is_empty() {
         return Err(invalid(
             "mesh.elements",
@@ -215,6 +225,25 @@ pub fn summarize_element_stress(
         }
     }
 
+    Ok(values)
+}
+
+/// Labels the global and away-from-singular maxima of an elemental von
+/// Mises field.
+///
+/// Binding is exact, mirroring `postprocess::build_postprocess_view`:
+/// element ids must be unique on both sides, every mesh element must have
+/// exactly one value, and values must be finite and non-negative —
+/// mismatched lengths, unknown/missing/duplicate ids, and non-finite
+/// values are refused by name instead of silently dropping or mis-binding
+/// a peak. Singular-region ids must exist in the mesh.
+pub fn summarize_element_stress(
+    mesh: &StructMesh,
+    element_von_mises_pa: &[(usize, f64)],
+    singular_regions: &[SingularRegion],
+) -> Result<StressSingularitySummary, StressSingularityError> {
+    let values = validated_element_values(mesh, element_von_mises_pa)?;
+    let mesh_ids: BTreeSet<usize> = values.keys().copied().collect();
     // element id -> labels of regions containing it (caller order).
     let mut region_labels_by_element: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for region in singular_regions {
@@ -493,6 +522,258 @@ pub fn assess_peak_stress_growth(
     ))
 }
 
+/// Node-average centroid of every mesh element, keyed by element id.
+/// Refuses by name an element with no nodes, a node index outside the
+/// mesh, or a non-finite node coordinate: a centroid computed from any of
+/// those would silently misplace the element.
+fn element_centroids_m(
+    mesh: &StructMesh,
+) -> Result<BTreeMap<usize, [f64; 3]>, StressSingularityError> {
+    let mut centroids = BTreeMap::new();
+    for element in &mesh.elements {
+        if element.nodes.is_empty() {
+            return Err(invalid(
+                "mesh.elements",
+                format!("element {} has no nodes; it has no centroid", element.id),
+            ));
+        }
+        let mut sum = [0.0; 3];
+        for &node in &element.nodes {
+            let coords = mesh.nodes.get(node).ok_or_else(|| {
+                invalid(
+                    "mesh.elements",
+                    format!(
+                        "element {} references node index {node}, but the mesh has {} nodes",
+                        element.id,
+                        mesh.nodes.len()
+                    ),
+                )
+            })?;
+            if coords.iter().any(|c| !c.is_finite()) {
+                return Err(invalid(
+                    "mesh.nodes",
+                    format!(
+                        "node {node} (element {}) has a non-finite coordinate {coords:?}",
+                        element.id
+                    ),
+                ));
+            }
+            for axis in 0..3 {
+                sum[axis] += coords[axis];
+            }
+        }
+        let n = element.nodes.len() as f64;
+        centroids.insert(element.id, [sum[0] / n, sum[1] / n, sum[2] / n]);
+    }
+    Ok(centroids)
+}
+
+fn distance_m(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+}
+
+fn require_finite_point(
+    field: &'static str,
+    point_m: [f64; 3],
+) -> Result<(), StressSingularityError> {
+    if point_m.iter().any(|c| !c.is_finite()) {
+        return Err(invalid(
+            field,
+            format!("point must be finite in every coordinate, got {point_m:?}"),
+        ));
+    }
+    Ok(())
+}
+
+const CENTROID_NOTE: &str = "elemental von Mises value of a whole element, located by its \
+                             node-average centroid; no nodal averaging or interpolation \
+                             is performed, so nothing is averaged across material \
+                             discontinuities";
+
+/// §10.5 stress-at-distance reading: the maximum elemental von Mises
+/// stress among elements whose centroid is at or beyond
+/// `min_distance_m` from the singular point. See
+/// [`stress_at_distance`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StressAtDistance {
+    /// Always `"elemental_von_mises_pa"`: the quantity this reading labels.
+    pub quantity: String,
+    pub averaging: AveragingPolicy,
+    pub averaging_note: String,
+    /// Caller-supplied singular point the distance is measured from.
+    pub singular_point_m: [f64; 3],
+    /// Caller-supplied minimum centroid distance, metres.
+    pub min_distance_m: f64,
+    pub element_count: usize,
+    /// Elements whose centroid distance is `>= min_distance_m`.
+    pub eligible_element_count: usize,
+    /// Element carrying the reported maximum (smallest id on ties).
+    pub element_id: usize,
+    /// Node-average centroid of that element, metres.
+    pub centroid_m: [f64; 3],
+    /// Centroid distance from the singular point, metres; always
+    /// `>= min_distance_m`.
+    pub distance_m: f64,
+    pub von_mises_pa: f64,
+    pub note: String,
+}
+
+/// Maximum elemental von Mises stress at or beyond a defined distance
+/// from a singular point (§10.5).
+///
+/// The caller names the singular point (sharp corner, point load, fixed
+/// edge, …) and the distance; this function does not guess either. An
+/// element is eligible when its node-average centroid distance from the
+/// point is `>= min_distance_m` (the boundary is included), and the
+/// reported value is that whole element's elemental stress — it is not
+/// interpolated onto the distance surface, and elements straddling the
+/// distance are judged by centroid alone. That centroid rule is stated
+/// in the result's `note` so the reading is never mistaken for a
+/// surface-interpolated stress.
+///
+/// Binding is exact, as in [`summarize_element_stress`]. Refused by name:
+/// a non-finite singular point, a negative or non-finite
+/// `min_distance_m`, an empty element set, and — distinctly — no element
+/// at or beyond the distance (the refusal names the farthest centroid
+/// distance, so the caller can see by how much the distance overshoots
+/// the mesh).
+pub fn stress_at_distance(
+    mesh: &StructMesh,
+    element_von_mises_pa: &[(usize, f64)],
+    singular_point_m: [f64; 3],
+    min_distance_m: f64,
+) -> Result<StressAtDistance, StressSingularityError> {
+    require_finite_point("singular_point_m", singular_point_m)?;
+    if !min_distance_m.is_finite() || min_distance_m < 0.0 {
+        return Err(invalid(
+            "min_distance_m",
+            format!("distance must be finite and non-negative, got {min_distance_m}"),
+        ));
+    }
+    let values = validated_element_values(mesh, element_von_mises_pa)?;
+    let centroids = element_centroids_m(mesh)?;
+
+    let mut eligible_element_count = 0usize;
+    let mut farthest_m = 0.0f64;
+    // Id-ordered iteration; strictly-greater keeps the smallest id on ties.
+    let mut best: Option<(usize, [f64; 3], f64, f64)> = None;
+    for (&element_id, &value) in &values {
+        let centroid = centroids[&element_id];
+        let distance = distance_m(centroid, singular_point_m);
+        farthest_m = farthest_m.max(distance);
+        if distance < min_distance_m {
+            continue;
+        }
+        eligible_element_count += 1;
+        if best.is_none_or(|(_, _, _, best_value)| value > best_value) {
+            best = Some((element_id, centroid, distance, value));
+        }
+    }
+    let Some((element_id, centroid_m, distance, von_mises_pa)) = best else {
+        return Err(invalid(
+            "min_distance_m",
+            format!(
+                "no element centroid lies at or beyond {min_distance_m} m from the \
+                 singular point {singular_point_m:?}; the farthest centroid is \
+                 {farthest_m} m away, so there is no stress-at-distance reading \
+                 for this mesh at that distance"
+            ),
+        ));
+    };
+    Ok(StressAtDistance {
+        quantity: "elemental_von_mises_pa".to_string(),
+        averaging: AveragingPolicy::Elemental,
+        averaging_note: CENTROID_NOTE.to_string(),
+        singular_point_m,
+        min_distance_m,
+        element_count: values.len(),
+        eligible_element_count,
+        element_id,
+        centroid_m,
+        distance_m: distance,
+        von_mises_pa,
+        note: "maximum elemental stress among elements whose centroid is at or beyond \
+               the caller-supplied distance from the singular point; elements are \
+               judged by centroid alone and the value is not interpolated onto the \
+               distance surface, so a singular peak inside the distance is excluded \
+               but the reading remains mesh-dependent"
+            .to_string(),
+    })
+}
+
+/// §10.5 point stress probe reading: the elemental von Mises stress of
+/// the element whose centroid is nearest the query point. See
+/// [`probe_element_stress`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StressProbe {
+    /// Always `"elemental_von_mises_pa"`: the quantity this reading labels.
+    pub quantity: String,
+    pub averaging: AveragingPolicy,
+    pub averaging_note: String,
+    /// Caller-supplied query point.
+    pub query_point_m: [f64; 3],
+    /// Nearest element by centroid (smallest id on ties).
+    pub element_id: usize,
+    /// Node-average centroid of that element, metres.
+    pub centroid_m: [f64; 3],
+    /// Distance from the query point to that centroid, metres: the
+    /// spatial offset of the reading from the point asked about.
+    pub distance_m: f64,
+    pub von_mises_pa: f64,
+    pub note: String,
+}
+
+/// Point stress probe (§10.5): the elemental von Mises stress of the
+/// element whose node-average centroid is nearest `query_point_m`.
+///
+/// This is a nearest-element reading, honestly labelled: the value is
+/// the whole element's elemental stress, not a stress interpolated to
+/// the query point, and `distance_m` reports how far the element's
+/// centroid sits from the point so a coarse-mesh offset is visible
+/// rather than hidden. No nodal averaging is invented.
+///
+/// Binding is exact, as in [`summarize_element_stress`]. Refused by
+/// name: a non-finite query point and an empty element set (plus the
+/// shared binding and centroid refusals).
+pub fn probe_element_stress(
+    mesh: &StructMesh,
+    element_von_mises_pa: &[(usize, f64)],
+    query_point_m: [f64; 3],
+) -> Result<StressProbe, StressSingularityError> {
+    require_finite_point("query_point_m", query_point_m)?;
+    let values = validated_element_values(mesh, element_von_mises_pa)?;
+    let centroids = element_centroids_m(mesh)?;
+
+    // Id-ordered iteration; strictly-smaller keeps the smallest id on ties.
+    let mut best: Option<(usize, [f64; 3], f64, f64)> = None;
+    for (&element_id, &value) in &values {
+        let centroid = centroids[&element_id];
+        let distance = distance_m(centroid, query_point_m);
+        if best.is_none_or(|(_, _, best_distance, _)| distance < best_distance) {
+            best = Some((element_id, centroid, distance, value));
+        }
+    }
+    let (element_id, centroid_m, distance, von_mises_pa) =
+        best.expect("non-empty validated field has a nearest element");
+    Ok(StressProbe {
+        quantity: "elemental_von_mises_pa".to_string(),
+        averaging: AveragingPolicy::Elemental,
+        averaging_note: CENTROID_NOTE.to_string(),
+        query_point_m,
+        element_id,
+        centroid_m,
+        distance_m: distance,
+        von_mises_pa,
+        note: "nearest-element probe: the elemental stress of the element whose \
+               centroid is closest to the query point, at the reported centroid \
+               distance; not interpolated to the point and not nodally averaged"
+            .to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,5 +1013,155 @@ mod tests {
         let err = assess_peak_stress_growth(&samples).unwrap_err();
         assert!(err.to_string().contains("max_von_mises_pa"), "{err}");
         assert!(err.to_string().contains("medium"), "{err}");
+    }
+
+    /// Five Tri3 elements whose node-average centroids sit exactly at
+    /// `(i, 0, 0)` for `i = 0..5` (nodes `(i-1,-1,0)`, `(i+2,-1,0)`,
+    /// `(i-1,2,0)`), with a singular peak of 900 Pa at the origin decaying
+    /// along +x: 900, 500, 300, 200, 100.
+    fn centroid_row_mesh() -> (StructMesh, Vec<(usize, f64)>) {
+        let mut nodes = Vec::new();
+        let mut elements = Vec::new();
+        for i in 0..5usize {
+            let cx = i as f64;
+            let base = nodes.len();
+            nodes.push([cx - 1.0, -1.0, 0.0]);
+            nodes.push([cx + 2.0, -1.0, 0.0]);
+            nodes.push([cx - 1.0, 2.0, 0.0]);
+            elements.push(ElementRecord {
+                id: i,
+                kind: ElementKind::Tri3,
+                nodes: vec![base, base + 1, base + 2],
+                physical_tag: None,
+            });
+        }
+        let mesh = StructMesh {
+            nodes,
+            elements,
+            node_sets: HashMap::new(),
+            element_sets: HashMap::new(),
+        };
+        let values = vec![(0, 900.0), (1, 500.0), (2, 300.0), (3, 200.0), (4, 100.0)];
+        (mesh, values)
+    }
+
+    #[test]
+    fn stress_at_distance_excludes_the_singular_peak() {
+        let (mesh, values) = centroid_row_mesh();
+        // Distance 2 m from the origin: centroids at 2, 3, 4 m are
+        // eligible; the 900 Pa singular peak and the 500 Pa element are
+        // inside the distance and excluded. The winner sits exactly on
+        // the boundary (distance == threshold is included).
+        let reading = stress_at_distance(&mesh, &values, [0.0, 0.0, 0.0], 2.0).unwrap();
+        assert_eq!(reading.quantity, "elemental_von_mises_pa");
+        assert_eq!(reading.averaging, AveragingPolicy::Elemental);
+        assert!(reading.averaging_note.contains("no nodal averaging"));
+        assert_eq!(reading.element_id, 2);
+        assert_eq!(reading.von_mises_pa, 300.0);
+        assert_eq!(reading.centroid_m, [2.0, 0.0, 0.0]);
+        assert_eq!(reading.distance_m, 2.0);
+        assert_eq!(reading.eligible_element_count, 3);
+        assert_eq!(reading.element_count, 5);
+        assert!(
+            reading.note.contains("not interpolated"),
+            "{}",
+            reading.note
+        );
+        // Zero distance admits every element, so the singular peak itself
+        // is the reading — the caller asked for no exclusion.
+        let reading = stress_at_distance(&mesh, &values, [0.0, 0.0, 0.0], 0.0).unwrap();
+        assert_eq!(reading.element_id, 0);
+        assert_eq!(reading.von_mises_pa, 900.0);
+        assert_eq!(reading.distance_m, 0.0);
+        assert_eq!(reading.eligible_element_count, 5);
+    }
+
+    #[test]
+    fn stress_at_distance_measures_euclidean_centroid_distance() {
+        let (mesh, values) = centroid_row_mesh();
+        // Singular point (0,3,4): centroid distances are 5 (element 0,
+        // 3-4-5 triangle), sqrt(26) ~= 5.10, sqrt(29) ~= 5.39,
+        // sqrt(34) ~= 5.83, sqrt(41) ~= 6.40. At 5.3 m only elements
+        // 2, 3, 4 are eligible, so the maximum is element 2 at 300 Pa,
+        // distance sqrt(29).
+        let reading = stress_at_distance(&mesh, &values, [0.0, 3.0, 4.0], 5.3).unwrap();
+        assert_eq!(reading.element_id, 2);
+        assert_eq!(reading.von_mises_pa, 300.0);
+        assert_eq!(reading.eligible_element_count, 3);
+        assert!((reading.distance_m - 29.0f64.sqrt()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn stress_at_distance_refusals_are_named() {
+        let (mesh, values) = centroid_row_mesh();
+        // Negative and non-finite distances.
+        let err = stress_at_distance(&mesh, &values, [0.0, 0.0, 0.0], -1.0).unwrap_err();
+        assert!(err.to_string().contains("min_distance_m"), "{err}");
+        let err = stress_at_distance(&mesh, &values, [0.0, 0.0, 0.0], f64::NAN).unwrap_err();
+        assert!(err.to_string().contains("min_distance_m"), "{err}");
+        // Non-finite singular point.
+        let err = stress_at_distance(&mesh, &values, [0.0, f64::INFINITY, 0.0], 1.0).unwrap_err();
+        assert!(err.to_string().contains("singular_point_m"), "{err}");
+        // Beyond the whole mesh: farthest centroid is 4 m from the origin.
+        let err = stress_at_distance(&mesh, &values, [0.0, 0.0, 0.0], 4.5).unwrap_err();
+        assert!(err.to_string().contains("min_distance_m"), "{err}");
+        assert!(err.to_string().contains("farthest centroid is 4"), "{err}");
+        // Empty element set.
+        let empty = mesh_with_elements(0);
+        let err = stress_at_distance(&empty, &[], [0.0, 0.0, 0.0], 1.0).unwrap_err();
+        assert!(err.to_string().contains("0 elements"), "{err}");
+        // Non-finite stress value keeps the shared binding refusal.
+        let bad = vec![
+            (0, 900.0),
+            (1, f64::NAN),
+            (2, 300.0),
+            (3, 200.0),
+            (4, 100.0),
+        ];
+        let err = stress_at_distance(&mesh, &bad, [0.0, 0.0, 0.0], 1.0).unwrap_err();
+        assert!(err.to_string().contains("element 1"), "{err}");
+    }
+
+    #[test]
+    fn probe_picks_nearest_centroid_and_reports_distance() {
+        let (mesh, values) = centroid_row_mesh();
+        // Query 2.25 m along the row: nearest centroid is element 2 at
+        // exactly 0.25 m, carrying 300 Pa.
+        let probe = probe_element_stress(&mesh, &values, [2.25, 0.0, 0.0]).unwrap();
+        assert_eq!(probe.quantity, "elemental_von_mises_pa");
+        assert_eq!(probe.averaging, AveragingPolicy::Elemental);
+        assert_eq!(probe.element_id, 2);
+        assert_eq!(probe.von_mises_pa, 300.0);
+        assert_eq!(probe.centroid_m, [2.0, 0.0, 0.0]);
+        assert_eq!(probe.distance_m, 0.25);
+        assert!(probe.note.contains("not interpolated"), "{}", probe.note);
+        // Off-axis query (0,3,4): element 0's centroid is 5 m away
+        // (3-4-5 triangle) and every other centroid is farther.
+        let probe = probe_element_stress(&mesh, &values, [0.0, 3.0, 4.0]).unwrap();
+        assert_eq!(probe.element_id, 0);
+        assert_eq!(probe.von_mises_pa, 900.0);
+        assert_eq!(probe.distance_m, 5.0);
+        // Exact tie at 2.5 m between elements 2 and 3 resolves to the
+        // smallest element id, deterministically.
+        let probe = probe_element_stress(&mesh, &values, [2.5, 0.0, 0.0]).unwrap();
+        assert_eq!(probe.element_id, 2);
+        assert_eq!(probe.distance_m, 0.5);
+    }
+
+    #[test]
+    fn probe_refusals_are_named() {
+        let (mesh, values) = centroid_row_mesh();
+        let err = probe_element_stress(&mesh, &values, [f64::NAN, 0.0, 0.0]).unwrap_err();
+        assert!(err.to_string().contains("query_point_m"), "{err}");
+        let empty = mesh_with_elements(0);
+        let err = probe_element_stress(&empty, &[], [0.0, 0.0, 0.0]).unwrap_err();
+        assert!(err.to_string().contains("0 elements"), "{err}");
+        // An element referencing a node outside the mesh has no centroid
+        // and is refused by element and node index, not silently placed.
+        let mut broken = centroid_row_mesh().0;
+        broken.elements[3].nodes = vec![0, 1, 999];
+        let err = probe_element_stress(&broken, &values, [0.0, 0.0, 0.0]).unwrap_err();
+        assert!(err.to_string().contains("element 3"), "{err}");
+        assert!(err.to_string().contains("node index 999"), "{err}");
     }
 }

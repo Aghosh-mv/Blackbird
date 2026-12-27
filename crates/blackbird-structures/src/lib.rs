@@ -96,8 +96,9 @@ pub use step_mesh::{
     DEFAULT_FACE_AMBIGUITY_SCORE_GAP, DEFAULT_FACE_AREA_REL_TOL,
 };
 pub use stress_singularity::{
-    assess_peak_stress_growth, summarize_element_stress, LabelledStressPeak, PeakStressGrowth,
-    PeakStressGrowthAssessment, SingularRegion, SingularRegionPeak, StressSingularityError,
+    assess_peak_stress_growth, probe_element_stress, stress_at_distance, summarize_element_stress,
+    LabelledStressPeak, PeakStressGrowth, PeakStressGrowthAssessment, SingularRegion,
+    SingularRegionPeak, StressAtDistance, StressProbe, StressSingularityError,
     StressSingularitySummary, PEAK_GROWTH_DECAY_RATIO, PEAK_GROWTH_MIN_RELATIVE_INCREASE,
 };
 pub use verify::{run_structures_verification, StructGateResult, StructVerificationReport};
