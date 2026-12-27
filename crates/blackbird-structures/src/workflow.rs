@@ -54,7 +54,8 @@ use thiserror::Error;
 
 use crate::assemble::{ConstraintPreset, PointLoad};
 use crate::failure::{
-    assess_failure, ElementStressDemand, FailureError, FailurePolicy, FailureReport,
+    assess_failure, von_mises_pa, ElementStressDemand, FailureCriterion, FailureError,
+    FailurePolicy, FailureReport,
 };
 use crate::material::{load_material, MaterialError, MaterialRecord};
 use crate::mesh::{MeshError, MeshResourceLimits};
@@ -743,7 +744,29 @@ impl WorkflowResults {
                     .to_string(),
             ));
         }
-        for element in &self.failure.elements {
+        // Bind the failure block to its inputs: it is covered by no
+        // hash, and the sole producer assesses the element stresses
+        // under FailurePolicy::default() (VonMisesYield, no required
+        // factor, no display bands) against the scene material's
+        // yield. Exact equality throughout, as above; a future
+        // policy/criterion needs a schema bump or a generalised
+        // binding, not a silent pass here. Accept-or-fix (decision
+        // pending): criterion pin, display_band Some refuses, and
+        // provenance yield None/mismatch refuses (below).
+        if self.failure.criterion != FailureCriterion::VonMisesYield {
+            return Err(invalid(format!(
+                "failure criterion '{}' is not 'von_mises_yield'; this workflow \
+                 only produces von Mises yield assessments",
+                self.failure.criterion.as_str()
+            )));
+        }
+        let mut allowable_value_pa: Option<f64> = None;
+        for (element, stress) in self
+            .failure
+            .elements
+            .iter()
+            .zip(results.element_stresses.iter())
+        {
             if element.criterion != self.failure.criterion
                 || !element.utilisation.is_finite()
                 || element.utilisation < 0.0
@@ -758,6 +781,65 @@ impl WorkflowResults {
                     element.element_id
                 )));
             }
+            // failure::von_mises_pa, not stress.von_mises_pa: the
+            // producer's arithmetic association is the identity.
+            let expected_governing = von_mises_pa(stress.voigt_stress_pa);
+            if element.governing_stress_pa != expected_governing {
+                return Err(invalid(format!(
+                    "failure governing_stress_pa for element {} is {} Pa, not the \
+                     von Mises stress {} Pa of its stored Voigt row",
+                    element.element_id, element.governing_stress_pa, expected_governing
+                )));
+            }
+            if element.allowables.len() != 1 {
+                return Err(invalid(format!(
+                    "failure allowables for element {} has {} entries, not the \
+                     single strength.yield_pa allowable the producer records",
+                    element.element_id,
+                    element.allowables.len()
+                )));
+            }
+            let allowable = &element.allowables[0];
+            if allowable.property != "strength.yield_pa" {
+                return Err(invalid(format!(
+                    "failure allowable property for element {} is '{}', not \
+                     'strength.yield_pa'",
+                    element.element_id, allowable.property
+                )));
+            }
+            if allowable.material != self.scene.material {
+                return Err(invalid(format!(
+                    "failure allowable material for element {} is '{}', not the \
+                     embedded scene material '{}'",
+                    element.element_id, allowable.material, self.scene.material
+                )));
+            }
+            if allowable.value_pa <= 0.0 {
+                return Err(invalid(format!(
+                    "failure allowable value_pa for element {} is {} Pa, not positive",
+                    element.element_id, allowable.value_pa
+                )));
+            }
+            if let Some(expected) = allowable_value_pa {
+                if allowable.value_pa != expected {
+                    return Err(invalid(format!(
+                        "failure allowable value_pa for element {} is {} Pa, not \
+                         the {} Pa recorded for the other elements",
+                        element.element_id, allowable.value_pa, expected
+                    )));
+                }
+            } else {
+                allowable_value_pa = Some(allowable.value_pa);
+            }
+            if element.utilisation != element.governing_stress_pa / allowable.value_pa {
+                return Err(invalid(format!(
+                    "failure utilisation for element {} is {}, not \
+                     governing_stress_pa / allowable value_pa ({})",
+                    element.element_id,
+                    element.utilisation,
+                    element.governing_stress_pa / allowable.value_pa
+                )));
+            }
             let expected_sf = if element.utilisation > 0.0 {
                 Some(1.0 / element.utilisation)
             } else {
@@ -767,6 +849,25 @@ impl WorkflowResults {
                 return Err(invalid(format!(
                     "failure safety_factor for element {} does not match its utilisation",
                     element.element_id
+                )));
+            }
+            let expected_accepted = self
+                .failure
+                .required_safety_factor
+                .zip(element.safety_factor)
+                .map(|(required, sf)| sf >= required);
+            if element.accepted != expected_accepted {
+                return Err(invalid(format!(
+                    "failure accepted for element {} is {:?}, not {:?} from its \
+                     safety_factor and required_safety_factor",
+                    element.element_id, element.accepted, expected_accepted
+                )));
+            }
+            if element.display_band.is_some() {
+                return Err(invalid(format!(
+                    "failure display_band for element {} is {:?}; this workflow \
+                     produces no display bands",
+                    element.element_id, element.display_band
                 )));
             }
         }
@@ -1020,6 +1121,15 @@ impl WorkflowResults {
                     "provenance material does not match the embedded scene/receipt material"
                         .to_string(),
                 ));
+            }
+            if let Some(allowable) = allowable_value_pa {
+                if p.material.yield_strength_pa != Some(allowable) {
+                    return Err(invalid(format!(
+                        "provenance material yield_strength_pa {:?} does not match \
+                         the failure allowable value_pa {allowable} Pa",
+                        p.material.yield_strength_pa
+                    )));
+                }
             }
             if p.document_hash.is_empty() {
                 return Err(invalid(
@@ -4062,6 +4172,138 @@ mod tests {
                     object.remove("equilibrium");
                     object.remove("provenance");
                     v["run"]["results"]["reaction_sum_n"] = serde_json::json!([0.0, 0.0, 0.0]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            // Failure-binding: the failure block is covered by no hash,
+            // so each row must re-derive from the element stresses,
+            // the scene material and the default policy the sole
+            // producer uses. Every case below is internally consistent
+            // (safety factors / minima adjusted where needed) and used
+            // to load clean.
+            (
+                "failure-governing-zeroed",
+                &(|v: &mut serde_json::Value| {
+                    v["failure"]["elements"][0]["governing_stress_pa"] = serde_json::json!(0.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "failure-governing-negative",
+                &(|v: &mut serde_json::Value| {
+                    v["failure"]["elements"][0]["governing_stress_pa"] = serde_json::json!(-1.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "failure-utilisation-scaled-down",
+                &(|v: &mut serde_json::Value| {
+                    for element in v["failure"]["elements"].as_array_mut().unwrap() {
+                        let utilisation = element["utilisation"].as_f64().unwrap() / 10.0;
+                        element["utilisation"] = serde_json::json!(utilisation);
+                        element["safety_factor"] = serde_json::json!(1.0 / utilisation);
+                    }
+                    let min_sf = v["failure"]["min_safety_factor"].as_f64().unwrap();
+                    v["failure"]["min_safety_factor"] = serde_json::json!(min_sf * 10.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "failure-allowables-empty",
+                &(|v: &mut serde_json::Value| {
+                    v["failure"]["elements"][0]["allowables"] = serde_json::json!([]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "failure-allowable-negative",
+                &(|v: &mut serde_json::Value| {
+                    let value = v["failure"]["elements"][0]["allowables"][0]["value_pa"]
+                        .as_f64()
+                        .unwrap();
+                    v["failure"]["elements"][0]["allowables"][0]["value_pa"] =
+                        serde_json::json!(-value);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "failure-allowable-renamed-property",
+                &(|v: &mut serde_json::Value| {
+                    v["failure"]["elements"][0]["allowables"][0]["property"] =
+                        serde_json::json!("strength.ultimate_pa");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "failure-allowable-other-material",
+                &(|v: &mut serde_json::Value| {
+                    v["failure"]["elements"][0]["allowables"][0]["material"] =
+                        serde_json::json!("Other Material");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "failure-allowable-duplicated",
+                &(|v: &mut serde_json::Value| {
+                    let allowable = v["failure"]["elements"][0]["allowables"][0].clone();
+                    v["failure"]["elements"][0]["allowables"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(allowable);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "failure-allowable-scaled-with-utilisation",
+                &(|v: &mut serde_json::Value| {
+                    for element in v["failure"]["elements"].as_array_mut().unwrap() {
+                        let value = element["allowables"][0]["value_pa"].as_f64().unwrap();
+                        element["allowables"][0]["value_pa"] = serde_json::json!(value * 10.0);
+                        let utilisation = element["utilisation"].as_f64().unwrap() / 10.0;
+                        element["utilisation"] = serde_json::json!(utilisation);
+                        element["safety_factor"] = serde_json::json!(1.0 / utilisation);
+                    }
+                    let min_sf = v["failure"]["min_safety_factor"].as_f64().unwrap();
+                    v["failure"]["min_safety_factor"] = serde_json::json!(min_sf * 10.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "failure-criterion-relabelled",
+                &(|v: &mut serde_json::Value| {
+                    v["failure"]["criterion"] = serde_json::json!("max_principal_stress");
+                    for element in v["failure"]["elements"].as_array_mut().unwrap() {
+                        element["criterion"] = serde_json::json!("max_principal_stress");
+                    }
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "failure-accepted-without-required",
+                &(|v: &mut serde_json::Value| {
+                    v["failure"]["elements"][0]["accepted"] = serde_json::json!(true);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "failure-accepted-against-required",
+                &(|v: &mut serde_json::Value| {
+                    v["failure"]["required_safety_factor"] = serde_json::json!(0.001);
+                    let min_sf = v["failure"]["min_safety_factor"].as_f64().unwrap();
+                    v["failure"]["all_accepted"] = serde_json::json!(min_sf >= 0.001);
+                    for element in v["failure"]["elements"].as_array_mut().unwrap() {
+                        element["accepted"] = serde_json::json!(false);
+                    }
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "failure-display-band-invented",
+                &(|v: &mut serde_json::Value| {
+                    v["failure"]["elements"][0]["display_band"] = serde_json::json!("green");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-yield-mismatch",
+                &(|v: &mut serde_json::Value| {
+                    let yield_pa = v["provenance"]["material"]["yield_strength_pa"]
+                        .as_f64()
+                        .unwrap();
+                    v["provenance"]["material"]["yield_strength_pa"] =
+                        serde_json::json!(yield_pa * 2.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-yield-missing",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["material"]["yield_strength_pa"] = serde_json::Value::Null;
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
         ] {
