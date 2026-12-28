@@ -255,6 +255,10 @@ pub struct CadPanelState {
     /// frame) and cleared with it. `Err` keeps the labeller's refusal
     /// verbatim so the Results tab names it instead of guessing.
     pub loaded_stress_summary: Option<Result<StressSingularitySummary, String>>,
+    /// §10.5 singular regions named from `loaded_results`' scene data
+    /// at ingest (support/load junction edges etc.), with the
+    /// UNAVAILABLE namings and reasons; cleared with the summary.
+    pub loaded_singular_naming: Option<crate::cad_rows::SingularRegionNaming>,
     pub results_path_text: String,
     pub results_out_dir_text: String,
     pub doc_path_text: String,
@@ -277,12 +281,24 @@ fn hash_bytes_hex(bytes: &[u8]) -> String {
 }
 
 /// §10.5 stress-singularity summary for loaded workflow results,
-/// computed once at ingest. No singular regions are passed: the UI
-/// names none yet, so the away-from-singular maximum stays `None`
-/// (unavailable) honestly instead of relabelling the global max.
+/// computed once at ingest, together with the singular regions
+/// named from the results' own scene data (support/load junction
+/// edges, point/element loads — see
+/// `cad_rows::singular_region_naming`). The away-from-singular
+/// maximum is computed against those named regions; namings the
+/// data cannot support (re-entrant corners, persistent face names)
+/// stay explicit UNAVAILABLE in the naming, never guessed.
 fn stress_singularity_summary(
     results: &WorkflowResults,
-) -> Result<StressSingularitySummary, String> {
+) -> (
+    crate::cad_rows::SingularRegionNaming,
+    Result<StressSingularitySummary, String>,
+) {
+    let naming = crate::cad_rows::singular_region_naming(
+        &results.scene,
+        &results.face_bindings,
+        results.provenance.as_ref(),
+    );
     let values: Vec<(usize, f64)> = results
         .run
         .results
@@ -290,7 +306,9 @@ fn stress_singularity_summary(
         .iter()
         .map(|e| (e.element_id, e.von_mises_pa))
         .collect();
-    summarize_element_stress(&results.scene.mesh, &values, &[]).map_err(|e| e.to_string())
+    let summary = summarize_element_stress(&results.scene.mesh, &values, &naming.regions)
+        .map_err(|e| e.to_string());
+    (naming, summary)
 }
 
 /// Render pure `cad_rows` display rows with their severity tones.
@@ -714,6 +732,7 @@ impl CadPanelState {
             loaded_results: None,
             loaded_mesh_quality: None,
             loaded_stress_summary: None,
+            loaded_singular_naming: None,
             results_path_text: "target/structural/l_bracket/results.json".to_string(),
             results_out_dir_text: "target/structural/l_bracket".to_string(),
             doc_path_text: "examples/structural/l_bracket/saved_bracket.bbdoc.json".to_string(),
@@ -1150,7 +1169,9 @@ impl CadPanelState {
             ) => {
                 self.results_path_text = results_path.display().to_string();
                 self.loaded_mesh_quality = Some(results.scene.mesh.quality_report());
-                self.loaded_stress_summary = Some(stress_singularity_summary(&results));
+                let (naming, summary) = stress_singularity_summary(&results);
+                self.loaded_singular_naming = Some(naming);
+                self.loaded_stress_summary = Some(summary);
                 self.loaded_results = Some(*results);
                 match self.snapshot_freshness(&out_snapshot) {
                     SnapshotFreshness::Current => {
@@ -1444,7 +1465,9 @@ impl CadPanelState {
             },
         };
         self.loaded_mesh_quality = Some(loaded.scene.mesh.quality_report());
-        self.loaded_stress_summary = Some(stress_singularity_summary(&loaded));
+        let (naming, summary) = stress_singularity_summary(&loaded);
+        self.loaded_singular_naming = Some(naming);
+        self.loaded_stress_summary = Some(summary);
         self.loaded_results = Some(loaded);
         self.last_error = None;
         self.last_message = format!("Loaded structural results from '{}'.", path.display());
@@ -1680,6 +1703,7 @@ impl CadPanelState {
         self.loaded_results = None;
         self.loaded_mesh_quality = None;
         self.loaded_stress_summary = None;
+        self.loaded_singular_naming = None;
         self.mesh_study_report = None;
         // Reconstruct freshness from the persisted record binding alone
         // (slice 07 §5.2): bound+matching => Current, bound+moved =>
@@ -2855,20 +2879,26 @@ impl CadPanelState {
                     );
                 });
             // §10.5 labelled peaks of the loaded elemental von Mises
-            // field (computed once at ingest). With nothing loaded the
-            // section still shows, as explicit UNAVAILABLE.
+            // field (computed once at ingest), against the singular
+            // regions named from the loaded scene data; naming rows
+            // below state what was named and what is UNAVAILABLE
+            // (re-entrant corners, persistent face names). With
+            // nothing loaded the section still shows, as explicit
+            // UNAVAILABLE.
             ui.separator();
             egui::CollapsingHeader::new("Stress singularity (§10.5)")
                 .id_salt("stress_singularity_loaded_results")
                 .default_open(true)
                 .show(ui, |ui| {
-                    draw_display_rows(
-                        ui,
-                        &crate::cad_rows::stress_singularity_rows(
-                            self.loaded_stress_summary.as_ref(),
-                        ),
-                        t,
-                    );
+                    let rows: Vec<_> = crate::cad_rows::stress_singularity_rows(
+                        self.loaded_stress_summary.as_ref(),
+                    )
+                    .into_iter()
+                    .chain(crate::cad_rows::singular_region_naming_rows(
+                        self.loaded_singular_naming.as_ref(),
+                    ))
+                    .collect();
+                    draw_display_rows(ui, &rows, t);
                 });
             ui.add_space(4.0);
             ui.small("Note: Independent CalculiX (ccx) verification is not yet executed on hosts without ccx.");
