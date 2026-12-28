@@ -669,6 +669,57 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
             RowTone::Neutral,
         ),
     });
+    rows.push(match (q.min_line_length_m, q.max_line_length_m) {
+        // A missing, non-finite, or impossible (negative, or max below
+        // min) length is never rendered as a number: it is
+        // UNAVAILABLE, exactly like a legacy report written before
+        // line lengths were recorded.
+        (Some(min_len), Some(max_len))
+            if q.line_element_count > 0
+                && min_len.is_finite()
+                && max_len.is_finite()
+                && min_len >= 0.0
+                && max_len >= min_len =>
+        {
+            row(
+                "Line elements (Bar2/Beam2)",
+                format!(
+                    "min {min_len:.4e} m{}, max {max_len:.4e} m{}, mean {} \
+                     ({} Bar2/Beam2 elements measured; length alone says \
+                     nothing about slenderness or buckling without \
+                     cross-section){}",
+                    q.shortest_line_element_id
+                        .map(|id| format!(" on element {id}"))
+                        .unwrap_or_else(|| ", element id unavailable".to_string()),
+                    q.longest_line_element_id
+                        .map(|id| format!(" on element {id}"))
+                        .unwrap_or_else(|| ", element id unavailable".to_string()),
+                    q.mean_line_length_m
+                        .filter(|mean| mean.is_finite() && *mean >= 0.0)
+                        .map(|mean| format!("{mean:.4e} m"))
+                        .unwrap_or_else(|| "unavailable".to_string()),
+                    q.line_element_count,
+                    if min_len == 0.0 {
+                        "; WARNING: degenerate zero-length line element present"
+                    } else {
+                        ""
+                    }
+                ),
+                if min_len == 0.0 {
+                    RowTone::Warning
+                } else {
+                    RowTone::Neutral
+                },
+            )
+        }
+        _ => row(
+            "Line elements (Bar2/Beam2)",
+            "UNAVAILABLE — no Bar2/Beam2 line elements measured for length \
+             (none present, all excluded as malformed/non-finite, or a \
+             legacy report written before it was recorded); not assumed good.",
+            RowTone::Neutral,
+        ),
+    });
     let health_tone = if q.inverted_count > 0 || q.nonfinite_count > 0 || q.malformed_count > 0 {
         RowTone::Error
     } else if q.degenerate_count > 0 {
@@ -2599,6 +2650,12 @@ mod tests {
             quad4_scaled_jacobian_mean: Some(0.9012),
             worst_quad4_scaled_jacobian_element_id: Some(17),
             poor_quad4_scaled_jacobian_count: 0,
+            line_element_count: 24,
+            min_line_length_m: Some(0.5),
+            max_line_length_m: Some(5.0),
+            mean_line_length_m: Some(2.75),
+            longest_line_element_id: Some(23),
+            shortest_line_element_id: Some(19),
             degenerate_count: 2,
             inverted_count: 1,
             nonfinite_count: 0,
@@ -2667,24 +2724,32 @@ mod tests {
         assert_eq!(rows[6].tone, RowTone::Neutral);
         assert_eq!(
             text[7],
-            "Element health=2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
+            "Line elements (Bar2/Beam2)=min 5.0000e-1 m on element 19, \
+             max 5.0000e0 m on element 23, mean 2.7500e0 m \
+             (24 Bar2/Beam2 elements measured; length alone says nothing \
+             about slenderness or buckling without cross-section)"
         );
-        assert_eq!(rows[7].tone, RowTone::Error);
+        assert_eq!(rows[7].tone, RowTone::Neutral);
         assert_eq!(
             text[8],
+            "Element health=2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
+        );
+        assert_eq!(rows[8].tone, RowTone::Error);
+        assert_eq!(
+            text[9],
             "Physical groups=67 of 567 elements tagged, 500 untagged; 2 node sets, 3 element sets"
         );
-        assert_eq!(rows[8].tone, RowTone::Neutral);
+        assert_eq!(rows[9].tone, RowTone::Neutral);
     }
 
     #[test]
     fn mesh_quality_warnings_pass_through_verbatim() {
         let rows = mesh_quality_rows(Some(&full_quality_report()));
-        assert_eq!(rows.len(), 11, "{rows:?}");
-        assert_eq!(rows[9].label, "Mesh warning");
-        assert_eq!(rows[9].value, "3 elements with aspect ratio above 10");
-        assert_eq!(rows[9].tone, RowTone::Warning);
-        assert_eq!(rows[10].value, "1 inverted element");
+        assert_eq!(rows.len(), 12, "{rows:?}");
+        assert_eq!(rows[10].label, "Mesh warning");
+        assert_eq!(rows[10].value, "3 elements with aspect ratio above 10");
+        assert_eq!(rows[10].tone, RowTone::Warning);
+        assert_eq!(rows[11].value, "1 inverted element");
 
         let mut clean = full_quality_report();
         clean.warnings.clear();
@@ -2692,10 +2757,10 @@ mod tests {
         clean.inverted_count = 0;
         clean.malformed_count = 0;
         let rows = mesh_quality_rows(Some(&clean));
-        assert_eq!(rows[7].tone, RowTone::Ok);
-        assert_eq!(rows[9].label, "Mesh warnings");
-        assert_eq!(rows[9].value, "none reported by the quality report");
-        assert_eq!(rows[9].tone, RowTone::Ok);
+        assert_eq!(rows[8].tone, RowTone::Ok);
+        assert_eq!(rows[10].label, "Mesh warnings");
+        assert_eq!(rows[10].value, "none reported by the quality report");
+        assert_eq!(rows[10].tone, RowTone::Ok);
     }
 
     #[test]
@@ -2715,6 +2780,7 @@ mod tests {
             "Hex8 scaled Jacobian=UNAVAILABLE — no Hex8 elements measured for scaled Jacobian (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Tri3 mean-ratio q=UNAVAILABLE — no Tri3 elements measured for mean-ratio q (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Quad4 scaled Jacobian=UNAVAILABLE — no Quad4 elements measured for scaled Jacobian (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
+            "Line elements (Bar2/Beam2)=UNAVAILABLE — no Bar2/Beam2 line elements measured for length (none present, all excluded as malformed/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Element health=0 degenerate, 0 inverted, 0 nonfinite, 0 malformed",
             "Physical groups=0 of 0 elements tagged, 0 untagged; 0 node sets, 0 element sets",
         ] {
@@ -2733,6 +2799,9 @@ mod tests {
         no_id.tri_quality_mean = None;
         no_id.worst_quad4_scaled_jacobian_element_id = None;
         no_id.quad4_scaled_jacobian_mean = None;
+        no_id.longest_line_element_id = None;
+        no_id.shortest_line_element_id = None;
+        no_id.mean_line_length_m = None;
         let rows = mesh_quality_rows(Some(&no_id));
         assert!(rows[2].value.contains("12.34, element id unavailable"), "{rows:?}");
         assert!(
@@ -2757,6 +2826,13 @@ mod tests {
             rows[6]
                 .value
                 .contains("min 0.5678, element id unavailable, mean unavailable"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[7].value.contains(
+                "min 5.0000e-1 m, element id unavailable, \
+                 max 5.0000e0 m, element id unavailable, mean unavailable"
+            ),
             "{rows:?}"
         );
     }
@@ -2873,6 +2949,65 @@ mod tests {
         );
         assert!(!rows[5].value.contains("NaN"), "{rows:?}");
         assert!(!rows[6].value.contains("NaN"), "{rows:?}");
+    }
+
+    #[test]
+    fn mesh_quality_line_elements_zero_length_warns_and_nonfinite_unavailable() {
+        // A zero minimum is a degenerate line: Warning tone, clearly
+        // labelled, shortest element named.
+        let mut zero = full_quality_report();
+        zero.min_line_length_m = Some(0.0);
+        let rows = mesh_quality_rows(Some(&zero));
+        assert_eq!(rows[7].label, "Line elements (Bar2/Beam2)");
+        assert!(
+            rows[7].value.contains("min 0.0000e0 m on element 19")
+                && rows[7]
+                    .value
+                    .contains("WARNING: degenerate zero-length line element present"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[7].tone, RowTone::Warning);
+
+        // Non-finite min/max are never rendered: UNAVAILABLE instead,
+        // and no NaN/inf text anywhere in the rows. A zero measured
+        // count with stale length fields is likewise UNAVAILABLE.
+        for mutate in [
+            (|q: &mut MeshQualityReport| q.min_line_length_m = Some(f64::NAN))
+                as fn(&mut MeshQualityReport),
+            |q: &mut MeshQualityReport| q.max_line_length_m = Some(f64::INFINITY),
+            |q: &mut MeshQualityReport| q.line_element_count = 0,
+            |q: &mut MeshQualityReport| q.max_line_length_m = None,
+        ] {
+            let mut bad = full_quality_report();
+            mutate(&mut bad);
+            let rows = mesh_quality_rows(Some(&bad));
+            assert!(rows[7].value.contains("UNAVAILABLE"), "{rows:?}");
+            assert_eq!(rows[7].tone, RowTone::Neutral);
+            let joined = rows
+                .iter()
+                .map(|r| format!("{}={}", r.label, r.value))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !joined.contains("NaN") && !joined.contains("inf"),
+                "{joined}"
+            );
+        }
+
+        // Finite min/max but non-finite mean: mean unavailable, the
+        // measured lengths still shown, no warning for a positive min.
+        let mut bad_mean = full_quality_report();
+        bad_mean.mean_line_length_m = Some(f64::NAN);
+        let rows = mesh_quality_rows(Some(&bad_mean));
+        assert!(
+            rows[7].value.contains(
+                "min 5.0000e-1 m on element 19, max 5.0000e0 m on element 23, \
+                 mean unavailable"
+            ),
+            "{rows:?}"
+        );
+        assert_eq!(rows[7].tone, RowTone::Neutral);
+        assert!(!rows[7].value.contains("NaN"), "{rows:?}");
     }
 
     #[test]
