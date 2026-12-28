@@ -34,6 +34,7 @@ use blackbird_structures::{
     LabelledStressPeak, MeshQualityReport, MeshStudyLevelResult, MeshStudyReport, PeakStressGrowth,
     PeakStressGrowthAssessment, SingularRegion, StressSingularitySummary, StructMesh,
     StructReceipt, StructResults, StructScene, MESH_PROVENANCE_SCHEMA,
+    MESH_QUALITY_DEGENERATE_MEASURE_EPS,
 };
 
 use crate::cad_workspace::{PersistentSelection, SelectionResolveStatus};
@@ -836,6 +837,82 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
             )
         },
     );
+    rows.push(match q.tet4_jacobian_det_min {
+        // A non-finite or unmeasured minimum is never rendered as a
+        // number: it is UNAVAILABLE, exactly like a legacy report
+        // written before the metric existed.
+        Some(min_det) if min_det.is_finite() && q.tet4_jacobian_det_measured_count > 0 => row(
+            "Tet4 Jacobian determinant",
+            format!(
+                "min {min_det:.4e} m^3{} ({} Tet4 elements measured; \
+                 det(J) = 6 * signed volume, constant per element, \
+                 negative is inverted; magnitude scales with element \
+                 size, so no absolute positive threshold){}",
+                q.worst_tet4_jacobian_det_element_id
+                    .map(|id| format!(" on element {id}"))
+                    .unwrap_or_else(|| ", element id unavailable".to_string()),
+                q.tet4_jacobian_det_measured_count,
+                if min_det <= MESH_QUALITY_DEGENERATE_MEASURE_EPS {
+                    "; WARNING: determinant <= 1e-15 indicates an \
+                     inverted/degenerate Tet4"
+                } else {
+                    ""
+                }
+            ),
+            if min_det <= MESH_QUALITY_DEGENERATE_MEASURE_EPS {
+                RowTone::Warning
+            } else {
+                RowTone::Neutral
+            },
+        ),
+        _ => row(
+            "Tet4 Jacobian determinant",
+            "UNAVAILABLE — no Tet4 elements measured for Jacobian \
+             determinant (none present, all excluded as \
+             malformed/non-finite, or a legacy report written before \
+             it was recorded); not assumed good.",
+            RowTone::Neutral,
+        ),
+    });
+    rows.push(match q.hex8_jacobian_det_min {
+        // A non-finite or unmeasured minimum is never rendered as a
+        // number: it is UNAVAILABLE, exactly like a legacy report
+        // written before the metric existed.
+        Some(min_det) if min_det.is_finite() && q.hex8_jacobian_det_measured_count > 0 => row(
+            "Hex8 Jacobian determinant (sampled)",
+            format!(
+                "min {min_det:.4e}{} ({} Hex8 elements measured; \
+                 minimum sampled det(J) over 8 corners + 2x2x2 Gauss \
+                 points, m^3 per unit natural volume; sampled only — \
+                 positivity at the sample points does not prove \
+                 positivity everywhere; magnitude scales with element \
+                 size, so no absolute positive threshold){}",
+                q.worst_hex8_jacobian_det_element_id
+                    .map(|id| format!(" on element {id}"))
+                    .unwrap_or_else(|| ", element id unavailable".to_string()),
+                q.hex8_jacobian_det_measured_count,
+                if min_det <= MESH_QUALITY_DEGENERATE_MEASURE_EPS {
+                    "; WARNING: determinant <= 1e-15 indicates \
+                     inverted/degenerate at the sample points"
+                } else {
+                    ""
+                }
+            ),
+            if min_det <= MESH_QUALITY_DEGENERATE_MEASURE_EPS {
+                RowTone::Warning
+            } else {
+                RowTone::Neutral
+            },
+        ),
+        _ => row(
+            "Hex8 Jacobian determinant (sampled)",
+            "UNAVAILABLE — no Hex8 elements measured for Jacobian \
+             determinant (none present, all excluded as \
+             malformed/non-finite, or a legacy report written before \
+             it was recorded); not assumed good.",
+            RowTone::Neutral,
+        ),
+    });
     let health_tone = if q.inverted_count > 0 || q.nonfinite_count > 0 || q.malformed_count > 0 {
         RowTone::Error
     } else if q.degenerate_count > 0 {
@@ -2782,6 +2859,12 @@ mod tests {
             mean_line_length_m: Some(2.75),
             longest_line_element_id: Some(23),
             shortest_line_element_id: Some(19),
+            tet4_jacobian_det_measured_count: 500,
+            tet4_jacobian_det_min: Some(1.2345e-6),
+            worst_tet4_jacobian_det_element_id: Some(7),
+            hex8_jacobian_det_measured_count: 120,
+            hex8_jacobian_det_min: Some(0.012345),
+            worst_hex8_jacobian_det_element_id: Some(11),
             boundary_face_count: 67,
             covered_boundary_face_count: 67,
             uncovered_boundary_face_count: 0,
@@ -2884,24 +2967,42 @@ mod tests {
         assert_eq!(rows[10].tone, RowTone::Neutral);
         assert_eq!(
             text[11],
-            "Element health=2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
+            "Tet4 Jacobian determinant=min 1.2345e-6 m^3 on element 7 \
+             (500 Tet4 elements measured; det(J) = 6 * signed volume, \
+             constant per element, negative is inverted; magnitude \
+             scales with element size, so no absolute positive threshold)"
         );
-        assert_eq!(rows[11].tone, RowTone::Error);
+        assert_eq!(rows[11].tone, RowTone::Neutral);
         assert_eq!(
             text[12],
-            "Physical groups=67 of 567 elements tagged, 500 untagged; 2 node sets, 3 element sets"
+            "Hex8 Jacobian determinant (sampled)=min 1.2345e-2 on \
+             element 11 (120 Hex8 elements measured; minimum sampled \
+             det(J) over 8 corners + 2x2x2 Gauss points, m^3 per unit \
+             natural volume; sampled only — positivity at the sample \
+             points does not prove positivity everywhere; magnitude \
+             scales with element size, so no absolute positive threshold)"
         );
         assert_eq!(rows[12].tone, RowTone::Neutral);
+        assert_eq!(
+            text[13],
+            "Element health=2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
+        );
+        assert_eq!(rows[13].tone, RowTone::Error);
+        assert_eq!(
+            text[14],
+            "Physical groups=67 of 567 elements tagged, 500 untagged; 2 node sets, 3 element sets"
+        );
+        assert_eq!(rows[14].tone, RowTone::Neutral);
     }
 
     #[test]
     fn mesh_quality_warnings_pass_through_verbatim() {
         let rows = mesh_quality_rows(Some(&full_quality_report()));
-        assert_eq!(rows.len(), 15, "{rows:?}");
-        assert_eq!(rows[13].label, "Mesh warning");
-        assert_eq!(rows[13].value, "3 elements with aspect ratio above 10");
-        assert_eq!(rows[13].tone, RowTone::Warning);
-        assert_eq!(rows[14].value, "1 inverted element");
+        assert_eq!(rows.len(), 17, "{rows:?}");
+        assert_eq!(rows[15].label, "Mesh warning");
+        assert_eq!(rows[15].value, "3 elements with aspect ratio above 10");
+        assert_eq!(rows[15].tone, RowTone::Warning);
+        assert_eq!(rows[16].value, "1 inverted element");
 
         let mut clean = full_quality_report();
         clean.warnings.clear();
@@ -2909,10 +3010,10 @@ mod tests {
         clean.inverted_count = 0;
         clean.malformed_count = 0;
         let rows = mesh_quality_rows(Some(&clean));
-        assert_eq!(rows[11].tone, RowTone::Ok);
-        assert_eq!(rows[13].label, "Mesh warnings");
-        assert_eq!(rows[13].value, "none reported by the quality report");
         assert_eq!(rows[13].tone, RowTone::Ok);
+        assert_eq!(rows[15].label, "Mesh warnings");
+        assert_eq!(rows[15].value, "none reported by the quality report");
+        assert_eq!(rows[15].tone, RowTone::Ok);
     }
 
     #[test]
@@ -2936,6 +3037,8 @@ mod tests {
             "Quad4 skewness=UNAVAILABLE — no Quad4 elements measured for skewness (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Line elements (Bar2/Beam2)=UNAVAILABLE — no Bar2/Beam2 line elements measured for length (none present, all excluded as malformed/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Boundary-face coverage=UNAVAILABLE — no boundary-face coverage recorded (no volume elements, inconsistent counts, or a legacy report written before it was recorded); not assumed covered.",
+            "Tet4 Jacobian determinant=UNAVAILABLE — no Tet4 elements measured for Jacobian determinant (none present, all excluded as malformed/non-finite, or a legacy report written before it was recorded); not assumed good.",
+            "Hex8 Jacobian determinant (sampled)=UNAVAILABLE — no Hex8 elements measured for Jacobian determinant (none present, all excluded as malformed/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Element health=0 degenerate, 0 inverted, 0 nonfinite, 0 malformed",
             "Physical groups=0 of 0 elements tagged, 0 untagged; 0 node sets, 0 element sets",
         ] {
@@ -2954,6 +3057,8 @@ mod tests {
         no_id.tri_quality_mean = None;
         no_id.worst_quad4_scaled_jacobian_element_id = None;
         no_id.quad4_scaled_jacobian_mean = None;
+        no_id.worst_tet4_jacobian_det_element_id = None;
+        no_id.worst_hex8_jacobian_det_element_id = None;
         no_id.longest_line_element_id = None;
         no_id.shortest_line_element_id = None;
         no_id.mean_line_length_m = None;
@@ -2988,6 +3093,18 @@ mod tests {
                 "min 5.0000e-1 m, element id unavailable, \
                  max 5.0000e0 m, element id unavailable, mean unavailable"
             ),
+            "{rows:?}"
+        );
+        assert!(
+            rows[11]
+                .value
+                .contains("min 1.2345e-6 m^3, element id unavailable"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[12]
+                .value
+                .contains("min 1.2345e-2, element id unavailable"),
             "{rows:?}"
         );
     }
@@ -3163,6 +3280,75 @@ mod tests {
         );
         assert_eq!(rows[9].tone, RowTone::Neutral);
         assert!(!rows[9].value.contains("NaN"), "{rows:?}");
+    }
+
+    #[test]
+    fn mesh_quality_jacobian_det_warns_and_nonfinite_unavailable() {
+        // Non-positive minima: Warning tone, scientific notation,
+        // worst element and measured count shown.
+        let mut poor = full_quality_report();
+        poor.tet4_jacobian_det_min = Some(-1.0);
+        poor.hex8_jacobian_det_min = Some(-0.125);
+        let rows = mesh_quality_rows(Some(&poor));
+        assert_eq!(rows[11].label, "Tet4 Jacobian determinant");
+        assert!(
+            rows[11].value.contains("min -1.0000e0 m^3 on element 7")
+                && rows[11].value.contains("500 Tet4 elements measured")
+                && rows[11].value.contains("WARNING: determinant <= 1e-15"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[11].tone, RowTone::Warning);
+        assert_eq!(rows[12].label, "Hex8 Jacobian determinant (sampled)");
+        assert!(
+            rows[12].value.contains("min -1.2500e-1 on element 11")
+                && rows[12].value.contains("120 Hex8 elements measured")
+                && rows[12]
+                    .value
+                    .contains("inverted/degenerate at the sample points"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[12].tone, RowTone::Warning);
+
+        // The warn boundary is the structures degenerate eps: at
+        // eps it warns, just above it does not (no absolute positive
+        // threshold is invented for a size-dependent magnitude).
+        let mut at_eps = full_quality_report();
+        at_eps.tet4_jacobian_det_min = Some(MESH_QUALITY_DEGENERATE_MEASURE_EPS);
+        at_eps.hex8_jacobian_det_min = Some(2.0 * MESH_QUALITY_DEGENERATE_MEASURE_EPS);
+        let rows = mesh_quality_rows(Some(&at_eps));
+        assert_eq!(rows[11].tone, RowTone::Warning);
+        assert_eq!(rows[12].tone, RowTone::Neutral);
+        assert!(!rows[12].value.contains("WARNING"), "{rows:?}");
+
+        // Non-finite, missing, or unmeasured (zero count with stale
+        // fields) minima are never rendered: UNAVAILABLE instead,
+        // and no NaN/inf text anywhere in the rows.
+        for mutate in [
+            (|q: &mut MeshQualityReport| q.tet4_jacobian_det_min = Some(f64::NAN))
+                as fn(&mut MeshQualityReport),
+            |q: &mut MeshQualityReport| q.hex8_jacobian_det_min = Some(f64::INFINITY),
+            |q: &mut MeshQualityReport| q.tet4_jacobian_det_measured_count = 0,
+            |q: &mut MeshQualityReport| q.hex8_jacobian_det_measured_count = 0,
+            |q: &mut MeshQualityReport| q.tet4_jacobian_det_min = None,
+            |q: &mut MeshQualityReport| q.hex8_jacobian_det_min = None,
+        ] {
+            let mut bad = full_quality_report();
+            mutate(&mut bad);
+            let rows = mesh_quality_rows(Some(&bad));
+            assert!(
+                rows[11].value.contains("UNAVAILABLE") || rows[12].value.contains("UNAVAILABLE"),
+                "{rows:?}"
+            );
+            let joined = rows
+                .iter()
+                .map(|r| format!("{}={}", r.label, r.value))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !joined.contains("NaN") && !joined.contains("inf"),
+                "{joined}"
+            );
+        }
     }
 
     #[test]
