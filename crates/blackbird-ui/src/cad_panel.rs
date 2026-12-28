@@ -30,10 +30,10 @@ use blackbird_cad::selection::SelectionKind;
 use blackbird_cad::sketch_feature::add_sketch_extrude_feature;
 use blackbird_cad::topological_rebind::RebuildNamingReport;
 use blackbird_structures::mesh_study::{MeshStudyConfig, MeshStudyReport};
-use blackbird_structures::MeshQualityReport;
 use blackbird_structures::workflow::{
     build_l_bracket_document_preview, LBracketParams, WorkflowResults,
 };
+use blackbird_structures::{summarize_element_stress, MeshQualityReport, StressSingularitySummary};
 use sha2::{Digest, Sha256};
 
 use crate::cad_jobs::{
@@ -250,6 +250,11 @@ pub struct CadPanelState {
     /// §10.2 quality of the solved mesh embedded in `loaded_results`,
     /// computed once at ingest (never per frame) and cleared with it.
     pub loaded_mesh_quality: Option<MeshQualityReport>,
+    /// §10.5 stress-singularity summary of the elemental von Mises
+    /// field in `loaded_results`, computed once at ingest (never per
+    /// frame) and cleared with it. `Err` keeps the labeller's refusal
+    /// verbatim so the Results tab names it instead of guessing.
+    pub loaded_stress_summary: Option<Result<StressSingularitySummary, String>>,
     pub results_path_text: String,
     pub results_out_dir_text: String,
     pub doc_path_text: String,
@@ -269,6 +274,23 @@ fn hash_bytes_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+/// §10.5 stress-singularity summary for loaded workflow results,
+/// computed once at ingest. No singular regions are passed: the UI
+/// names none yet, so the away-from-singular maximum stays `None`
+/// (unavailable) honestly instead of relabelling the global max.
+fn stress_singularity_summary(
+    results: &WorkflowResults,
+) -> Result<StressSingularitySummary, String> {
+    let values: Vec<(usize, f64)> = results
+        .run
+        .results
+        .element_stresses
+        .iter()
+        .map(|e| (e.element_id, e.von_mises_pa))
+        .collect();
+    summarize_element_stress(&results.scene.mesh, &values, &[]).map_err(|e| e.to_string())
 }
 
 /// Render pure `cad_rows` display rows with their severity tones.
@@ -691,6 +713,7 @@ impl CadPanelState {
             last_job_stage: None,
             loaded_results: None,
             loaded_mesh_quality: None,
+            loaded_stress_summary: None,
             results_path_text: "target/structural/l_bracket/results.json".to_string(),
             results_out_dir_text: "target/structural/l_bracket".to_string(),
             doc_path_text: "examples/structural/l_bracket/saved_bracket.bbdoc.json".to_string(),
@@ -1127,6 +1150,7 @@ impl CadPanelState {
             ) => {
                 self.results_path_text = results_path.display().to_string();
                 self.loaded_mesh_quality = Some(results.scene.mesh.quality_report());
+                self.loaded_stress_summary = Some(stress_singularity_summary(&results));
                 self.loaded_results = Some(*results);
                 match self.snapshot_freshness(&out_snapshot) {
                     SnapshotFreshness::Current => {
@@ -1420,6 +1444,7 @@ impl CadPanelState {
             },
         };
         self.loaded_mesh_quality = Some(loaded.scene.mesh.quality_report());
+        self.loaded_stress_summary = Some(stress_singularity_summary(&loaded));
         self.loaded_results = Some(loaded);
         self.last_error = None;
         self.last_message = format!("Loaded structural results from '{}'.", path.display());
@@ -1654,6 +1679,7 @@ impl CadPanelState {
         // rather than retaining under a false badge (accept-or-fix 14-b).
         self.loaded_results = None;
         self.loaded_mesh_quality = None;
+        self.loaded_stress_summary = None;
         self.mesh_study_report = None;
         // Reconstruct freshness from the persisted record binding alone
         // (slice 07 §5.2): bound+matching => Current, bound+moved =>
@@ -2791,6 +2817,22 @@ impl CadPanelState {
                     draw_display_rows(
                         ui,
                         &crate::cad_rows::mesh_quality_rows(self.loaded_mesh_quality.as_ref()),
+                        t,
+                    );
+                });
+            // §10.5 labelled peaks of the loaded elemental von Mises
+            // field (computed once at ingest). With nothing loaded the
+            // section still shows, as explicit UNAVAILABLE.
+            ui.separator();
+            egui::CollapsingHeader::new("Stress singularity (§10.5)")
+                .id_salt("stress_singularity_loaded_results")
+                .default_open(true)
+                .show(ui, |ui| {
+                    draw_display_rows(
+                        ui,
+                        &crate::cad_rows::stress_singularity_rows(
+                            self.loaded_stress_summary.as_ref(),
+                        ),
                         t,
                     );
                 });
