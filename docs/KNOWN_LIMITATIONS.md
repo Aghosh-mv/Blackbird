@@ -1,26 +1,172 @@
-# Known Limitations — Project Blackbird (CAD/CAE Milestone 40–50%)
+# Known Limitations — Project Blackbird
 
-- **Updated:** 2026-12-25
+- **Updated:** 2026-12-28
 
-## 1. External Tooling Requirements
+This file records what the current code does **not** do, or does only
+under stated conditions. It makes no overall maturity-percentage claim;
+accuracy gates and verification gaps below stand until measured evidence
+changes them.
 
-- **Exact B-rep kernel (`cadquery-ocp` / `OCP` or `freecadcmd`)**: Not installed on the current Dell Windows host. `CadJobHandle::spawn_analysis` and `CadJobHandle::spawn_mesh_study` fail loudly with a named missing-kernel error instead of mocking geometry.
-- **Mesher (`gmsh`)**: Not installed on the current host. Volume meshing (`step_mesh.rs`) cannot execute here.
-- **Independent FEA oracle (`ccx` / CalculiX)**: Not installed on the current host. No independent solver comparison is claimed for the L-bracket.
+## 1. External Tooling Requirements (host-dependent)
+
+Exact geometry, volume meshing, and the independent FEA oracle run as
+external processes. Whether they work depends on what is installed on
+the host running Blackbird; a missing tool fails loudly with a named
+error instead of mocking a result.
+
+- **Exact B-rep kernel (`cadquery-ocp` / `OCP` or `freecadcmd`)**:
+  probed at runtime (`program_available` in
+  `crates/blackbird-cad/src/kernel/external.rs`); when neither is
+  available the kernel reports `KernelError::Unavailable` with a remedy,
+  and there is no silent fallback to approximate geometry.
+  `CadJobHandle::spawn_analysis` and `CadJobHandle::spawn_mesh_study`
+  (`crates/blackbird-ui/src/cad_jobs.rs`) surface that failure rather
+  than inventing results.
+- **Mesher (`gmsh`)**: invoked as an external process
+  (`crates/blackbird-structures/src/mesh.rs`, `step_mesh.rs`). Hosts
+  without `gmsh` on `PATH` cannot execute volume meshing.
+- **Independent FEA oracle (`ccx` / CalculiX)**: invoked as an external
+  process (`crates/blackbird-structures/src/calculix.rs`). No
+  independent solver comparison is claimed on a host where `ccx` has
+  not actually run.
+- **Availability differs by host.** The Linux development VM has had
+  `gmsh`, `cadquery-ocp`, and `ccx` available; the target Windows PC
+  (Dell) fixture — installing `gmsh`/`ccx` there and running a live
+  Gmsh mesh plus a live CalculiX comparison end to end — is still
+  pending. Tool-gated tests skip with a printed reason when a tool is
+  absent; a skip is not a pass.
 
 ## 2. Geometry & Topology Limitations
 
-- **Curved sketches in preview mode**: `WireSegment` (`Arc`, `Circle`) profiles are evaluated only by `recompute_exact` (OCCT). Pure-Rust preview does not approximate curved wires.
-- **Non-XY sketch extrusions**: `sketch_feature.rs` refuses non-XY planes loudly until arbitrary plane transforms are verified end-to-end.
-- **Viewport-to-B-rep face picking**: Live ray-cast picking in the 3D viewport currently hits the display mesh triangles; automatic triangle-to-`KernelFace` mapping awaits exact-kernel face-tagged tessellation output. In the Topology tab, users must pick/enter a real kernel topology ID from an exact rebuild (no fake `F0`/`F1` IDs are pre-seeded).
+- **Curved sketches in preview mode**: `WireSegment` (`Arc`, `Circle`)
+  profiles are evaluated only by the exact kernel (`recompute_exact`).
+  The pure-Rust preview evaluator does not approximate curved wires
+  (`crates/blackbird-cad/src/document.rs`).
+- **Sketch-plane extrusion**: non-XY sketch planes are supported. The
+  sketch plane (XY, XZ, YZ, custom, or offset) travels as an
+  orthonormal `PlaneFrame` snapshot on the extrusion operation
+  (`crates/blackbird-cad/src/plane_frame.rs`,
+  `sketch_feature.rs`); extrusion runs along the frame normal.
+  Invalid frames (non-finite, non-unit, or non-orthogonal axes) and
+  multi-loop/hole sketches fail loudly and are never normalised into
+  validity. The frame is a snapshot: it is not re-resolved against a
+  face or datum afterwards, so editing the source sketch re-derives
+  the operation instead.
+- **Viewport-to-B-rep face picking**: implemented for faces, with
+  conditions. The CAD panel's exact-tessellation viewport wires clicks
+  through `CadPanelState::pick_at_uv` to the provenance-backed core
+  (`crates/blackbird-cad/src/picking.rs`): a display triangle is
+  pickable only when the kernel emitted triangle-to-face provenance
+  (`TessellationProvenance.triangle_face_ids`, produced by the OCCT
+  worker in `crates/blackbird-cad/src/kernel/occt.rs`). Without
+  provenance, picking refuses by name
+  (`PickError::ProvenanceUnavailable`); face identity is never guessed
+  from triangle order or proximity. Remaining limits:
+  - Face kind only: edge/vertex/body picking refuse by name; their
+    display geometry and provenance do not exist yet.
+  - The main wgpu aero viewport is not a CAD picking surface.
+  - A hit exactly on an edge shared by two faces (or on coincident
+    faces) is ambiguous and refuses rather than guessing.
+  - The scan is brute force over display triangles, with no
+    acceleration structure; fine at bracket scale, not yet proven on
+    large assemblies.
+  - No fake `F0`/`F1` topology IDs are pre-seeded; picks resolve to
+    real kernel face IDs from an exact rebuild.
 
 ## 3. Numerical & Convergence Limitations
 
-- **Accuracy gates `S2`, `S3`, `S4` remain RED**: Unchanged by this milestone.
-- **Richardson extrapolation / GCI**: `compute_richardson` uses the effective isotropic 3D refinement ratio `r = (N_fine / N_mid)^(1/3)`. On locally refined or anisotropic meshes, this estimate is approximate and should be checked against actual element sizes `h`. Sequences that are non-monotonic or yield apparent order `p > 10.0` omit Richardson/GCI and emit an explicit warning.
-- **Element stresses**: `cad_panel.rs` displays unaveraged elemental `Tet4` von Mises stresses directly from `bb-workflow-results/1`. Re-entrant corner singularities may cause peak stress to grow with mesh refinement without converging.
+- **Accuracy gates `S2`, `S3`, `S4` remain RED**: unchanged. See
+  `docs/VALIDATION_GATES.md` for the measured state; nothing in the
+  CAD/structures work above moves these aerodynamic gates.
+- **Richardson extrapolation / GCI**: the refinement ratio now prefers
+  measured characteristic size. When the last three mesh-study levels
+  all carry `characteristic_size_m`, `compute_richardson_from_h`
+  (`crates/blackbird-structures/src/mesh_study.rs`) uses
+  `r = h_medium / h_fine` and labels the estimate
+  `ratio_basis = "characteristic_size"`. Limits that remain:
+  - `characteristic_size_m` is a single global isotropic size,
+    `h = (total_positive_volume / volume_element_count)^(1/3)`; it
+    says nothing about local grading, anisotropy, or boundary-layer
+    spacing, so on locally refined meshes the ratio is still an
+    approximation.
+  - With no measured sizes, the fallback is the element-count ratio
+    `r = (N_fine / N_mid)^(1/3)` (`compute_richardson`,
+    `ratio_basis = "element_count"`), assuming approximately uniform
+    3D refinement; partial size coverage falls back with a warning.
+  - If measured sizes are present but not finite, positive, and
+    strictly decreasing coarse-to-fine, Richardson/GCI is omitted
+    outright rather than silently falling back to the count ratio.
+  - Non-monotonic sequences, or an apparent order `p > 10.0`, omit
+    Richardson/GCI with an explicit warning.
+- **Element stresses and singularities**: stresses are unaveraged
+  elemental von Mises values; no nodal averaging, interpolation, or
+  extrapolation is performed, so nothing is smoothed across material
+  discontinuities. Labelling now separates the global maximum from
+  the maximum away from caller-supplied singular regions, reports
+  each named singular region's own peak, and offers
+  stress-at-a-distance and nearest-element probe readings
+  (`summarize_element_stress`, `stress_at_distance`,
+  `stress_at_distance_from_regions`, `probe_element_stress` in
+  `crates/blackbird-structures/src/stress_singularity.rs`). Limits
+  that remain:
+  - The caller must name the singular regions (sharp corner, point
+    load, fixed edge, …); the code does not detect singularities
+    itself. With no regions supplied, the away-from-singular maximum
+    is unavailable (`None`), not the global maximum relabelled.
+  - A re-entrant corner peak may still grow with refinement without
+    converging. `assess_peak_stress_growth` flags a
+    `GrowingWithoutBoundSuspected` sequence and forces the mesh-study
+    `overall_status` to `NotConverged`; `Settling` means only "no
+    growth evidence in this sequence" and is not a convergence claim.
+    The growth rule is a stated heuristic over peak values only and
+    does not correct for unequal refinement ratios.
 
-## 4. Host Resource Constraints
+## 4. Element & Mesh-Quality Limitations
 
-- **Disk space on `F:`**: Only ~2.45 GB free during this session; full workspace builds with `RUSTFLAGS='-D warnings'` duplicate dependency caches and are avoided.
-- **Parallel GPU tests**: On Windows, `blackbird-ui` tests must run with `$env:RUST_TEST_THREADS='1'` to prevent wgpu adapter deadlocks.
+- **Supported structural elements** are `Bar2`, `Beam2`, `Tri3`,
+  `Quad4`, `Tet4`, and `Hex8`. `Tet10`, `Hex20`, `Wedge6`, and
+  `Pyramid5` are refused by name
+  (`MeshElementType::unsupported_reason` in
+  `crates/blackbird-cad/src/mesh_pipeline.rs`): no structural
+  formulation exists for them yet, so quadratic-element accuracy is
+  not available — use `Tet4`/`Hex8` with refinement.
+- **Mesh-quality metrics** (`StructMesh::quality_report` in
+  `crates/blackbird-structures/src/mesh.rs`) now cover every supported
+  kind, each with its own measure:
+  - `Tet4`: mean-ratio quality `q` (positive-volume elements only;
+    inverted/degenerate elements are counted, not scored).
+  - `Hex8`: corner scaled Jacobian (minimum over 8 corners).
+  - `Tri3`: mean-ratio quality `q`.
+  - `Quad4`: corner scaled Jacobian (minimum over 4 corners).
+  - `Bar2`/`Beam2`: length statistics (min/max/mean and the
+    longest/shortest element IDs); length alone says nothing about
+    slenderness or buckling without the cross-section, so no warning
+    threshold is invented for line elements.
+  - Edge aspect ratio covers `Tet4`/`Hex8`/`Tri3`/`Quad4`; line
+    elements are not aspect-ratio measured.
+  Limits that remain: the `Hex8`/`Quad4` scaled Jacobians are
+  corner-only metrics — interior distortion between corners is not
+  sampled, so a good score does not prove an element valid; sampled
+  Jacobian validation still governs inversion refusal. Poor-quality
+  thresholds only warn; they are not validation gates. Malformed and
+  non-finite elements are excluded from statistics and counted.
+
+## 5. Verification Gaps
+
+- **GUI visually unverified**: the CAD/results UI code paths are
+  covered by unit tests, but the rendered GUI has not been visually
+  verified with screenshots of a loaded results state in the current
+  development environment.
+- **Live external-tool fixture pending on the target PC**: a live
+  Gmsh volume mesh and a live CalculiX run compared against Blackbird
+  results on the Dell Windows host have not been completed yet
+  (see §1). Until then, exact-kernel/mesher/oracle behaviour is
+  verified only where those tools were actually present.
+- **Teammate alpha pending**: no teammate has yet run an alpha build
+  end to end, so first-run usability on a weak machine is unproven.
+
+## 6. Host Resource Constraints
+
+- **Parallel GPU tests**: on Windows, `blackbird-ui` tests must run
+  with `$env:RUST_TEST_THREADS='1'` to prevent wgpu adapter
+  deadlocks.
