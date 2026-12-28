@@ -6,8 +6,8 @@
 //! Pure row models for CAD topology blockers and result
 //! equilibrium/provenance/mesh-provenance/mesh-quality/stress-singularity/
 //! peak-stress-growth/mesh-study-convergence/failure-summary/
-//! face-binding-audit display (PLAN_55 rank 3, PLAN_12H §10.1, §10.2,
-//! §10.5).
+//! face-binding-audit/run-receipt display (PLAN_55 rank 3, PLAN_12H
+//! §10.1, §10.2, §10.5).
 //!
 //! Rendering lives in `cad_panel`; everything here is headless-testable
 //! string building. Nothing is invented: a missing equilibrium report or
@@ -18,8 +18,10 @@
 //! guesses a peak, a missing peak-stress growth assessment or
 //! per-level peak location renders as UNAVAILABLE, a missing or
 //! empty failure report never invents a worst element or a verdict,
-//! and a missing or empty face-binding list never assumes a
-//! CAD-face → mesh-surface association.
+//! a missing or empty face-binding list never assumes a
+//! CAD-face → mesh-surface association, and a missing run receipt
+//! renders UNAVAILABLE while a legacy receipt's empty material/input
+//! binding stays unverified, never back-filled.
 
 use std::collections::BTreeSet;
 
@@ -29,8 +31,8 @@ use blackbird_structures::workflow::{AnalysisProvenance, EquilibriumReport};
 use blackbird_structures::{
     AveragingPolicy, ConvergenceReport, ConvergenceStatus, FaceMeshBinding, FailureReport,
     LabelledStressPeak, MeshQualityReport, MeshStudyLevelResult, MeshStudyReport, PeakStressGrowth,
-    PeakStressGrowthAssessment, SingularRegion, StressSingularitySummary, StructMesh, StructScene,
-    MESH_PROVENANCE_SCHEMA,
+    PeakStressGrowthAssessment, SingularRegion, StressSingularitySummary, StructMesh,
+    StructReceipt, StructResults, StructScene, MESH_PROVENANCE_SCHEMA,
 };
 
 use crate::cad_workspace::{PersistentSelection, SelectionResolveStatus};
@@ -1374,6 +1376,235 @@ pub fn face_binding_rows(bindings: Option<&[FaceMeshBinding]>) -> Vec<DisplayRow
             ),
             tone,
         ));
+    }
+    rows
+}
+
+/// Receipt hash for display: truncated-and-labelled when long, or
+/// explicit UNAVAILABLE (with the caller's reason) when the receipt
+/// carries none; a hash is never invented.
+fn receipt_hash_text(hash: &str, empty_reason: &str) -> (String, RowTone) {
+    if hash.trim().is_empty() {
+        (
+            format!("UNAVAILABLE — {empty_reason}; not invented"),
+            RowTone::Warning,
+        )
+    } else {
+        (display_hash(hash), RowTone::Neutral)
+    }
+}
+
+/// One headline maximum as `"<scaled> <unit> (<value> <SI unit>)"`.
+/// A non-finite maximum renders unavailable, never NaN/inf; a
+/// negative maximum is invalid (these are magnitudes) and says so.
+fn receipt_maximum_text(
+    value: f64,
+    scale: f64,
+    decimals: usize,
+    unit: &str,
+    si_unit: &str,
+) -> (String, RowTone) {
+    if !value.is_finite() {
+        return (
+            "unavailable (non-finite value recorded); not rendered as a number".to_string(),
+            RowTone::Warning,
+        );
+    }
+    let scaled = value * scale;
+    let text = if scaled.is_finite() {
+        format!("{scaled:.decimals$} {unit} ({value:.3e} {si_unit})")
+    } else {
+        format!("{value:.3e} {si_unit}")
+    };
+    if value < 0.0 {
+        (
+            format!("{text} — INVALID: negative maximum (a magnitude cannot be negative)"),
+            RowTone::Warning,
+        )
+    } else {
+        (text, RowTone::Neutral)
+    }
+}
+
+/// Run-receipt rows (PLAN_55 P3) from the [`StructReceipt`] embedded
+/// in loaded workflow results, read as recorded — nothing is
+/// recomputed or back-filled here. `None` (nothing loaded) is a
+/// single UNAVAILABLE row and assumes no run identity. The only
+/// status the solver writes on a finished run is `"completed"`, so
+/// any other status warns. A legacy receipt's empty material
+/// name/hash and input hash render UNAVAILABLE with the material /
+/// input identity unverified. Hashes are truncated for display and
+/// labelled as such; the full hashes stay in the record. The three
+/// headline maxima are cross-checked against `results` when supplied:
+/// producers copy them exactly (and serde round-trips `f64` exactly),
+/// so any mismatch names the field and both values; without results
+/// the cross-check itself is UNAVAILABLE, never assumed to agree.
+pub fn run_receipt_rows(
+    receipt: Option<&StructReceipt>,
+    results: Option<&StructResults>,
+) -> Vec<DisplayRow> {
+    let Some(r) = receipt else {
+        return vec![row(
+            "Run receipt",
+            "UNAVAILABLE — no run receipt (nothing loaded); run identity, \
+             solver, material binding and headline maxima are not assumed.",
+            RowTone::Warning,
+        )];
+    };
+    let (run_id, run_id_tone) = if r.run_id.trim().is_empty() {
+        (
+            "UNAVAILABLE — empty on this receipt; not invented".to_string(),
+            RowTone::Warning,
+        )
+    } else {
+        (r.run_id.clone(), RowTone::Neutral)
+    };
+    let (status, status_tone) = if r.status.trim().is_empty() {
+        (
+            "UNAVAILABLE — empty on this receipt; not assumed completed".to_string(),
+            RowTone::Warning,
+        )
+    } else if r.status == "completed" {
+        (
+            "completed — the only status the solver writes on a finished run".to_string(),
+            RowTone::Ok,
+        )
+    } else {
+        (
+            format!(
+                "{} — not \"completed\" (the only status the solver writes on \
+                 a finished run); treat these results as not finished",
+                r.status
+            ),
+            RowTone::Warning,
+        )
+    };
+    let (solver, solver_tone) = if r.solver.trim().is_empty() {
+        (
+            "UNAVAILABLE — empty on this receipt; not invented".to_string(),
+            RowTone::Warning,
+        )
+    } else if r.solver_version.trim().is_empty() {
+        (
+            format!(
+                "{}, version UNAVAILABLE — not recorded; not invented",
+                r.solver
+            ),
+            RowTone::Warning,
+        )
+    } else {
+        (
+            format!("{} {}", r.solver, r.solver_version),
+            RowTone::Neutral,
+        )
+    };
+    let (material, material_tone) = if r.material_name.trim().is_empty() {
+        (
+            "UNAVAILABLE — legacy receipt records no material name; material \
+             unverified (an edited material file would not change this receipt)"
+                .to_string(),
+            RowTone::Warning,
+        )
+    } else {
+        (r.material_name.clone(), RowTone::Neutral)
+    };
+    let (material_hash, material_hash_tone) = receipt_hash_text(
+        &r.material_hash,
+        "legacy receipt records no material hash; material unverified",
+    );
+    let (scene_hash, scene_hash_tone) = receipt_hash_text(&r.scene_hash, "empty on this receipt");
+    let (input_hash, input_hash_tone) = receipt_hash_text(
+        &r.input_hash,
+        "legacy receipt records no input hash; full input identity unverified",
+    );
+    let (results_hash, results_hash_tone) =
+        receipt_hash_text(&r.results_hash, "empty on this receipt");
+    // (label, field, receipt value, results value, scale, decimals,
+    // unit, SI unit) for the three headline maxima.
+    let maxima = [
+        (
+            "Receipt max displacement",
+            "max_displacement_m",
+            r.max_displacement_m,
+            results.map(|res| res.max_displacement_m),
+            1e3,
+            4,
+            "mm",
+            "m",
+        ),
+        (
+            "Receipt max abs axial stress",
+            "max_abs_axial_stress_pa",
+            r.max_abs_axial_stress_pa,
+            results.map(|res| res.max_abs_axial_stress_pa),
+            1e-6,
+            3,
+            "MPa",
+            "Pa",
+        ),
+        (
+            "Receipt max von Mises",
+            "max_von_mises_pa",
+            r.max_von_mises_pa,
+            results.map(|res| res.max_von_mises_pa),
+            1e-6,
+            3,
+            "MPa",
+            "Pa",
+        ),
+    ];
+    let mut rows = vec![
+        row("Run ID", run_id, run_id_tone),
+        row("Status", status, status_tone),
+        row("Solver", solver, solver_tone),
+        row("Seed", format!("{}", r.seed), RowTone::Neutral),
+        row("Material", material, material_tone),
+        row("Material hash", material_hash, material_hash_tone),
+        row("Scene hash", scene_hash, scene_hash_tone),
+        row("Input hash", input_hash, input_hash_tone),
+        row("Results hash", results_hash, results_hash_tone),
+    ];
+    for (label, _field, value, _results_value, scale, decimals, unit, si_unit) in maxima {
+        let (text, tone) = receipt_maximum_text(value, scale, decimals, unit, si_unit);
+        rows.push(row(label, text, tone));
+    }
+    match results {
+        None => rows.push(row(
+            "Receipt cross-check",
+            "UNAVAILABLE — no results supplied to cross-check the receipt \
+             maxima against; agreement is not assumed.",
+            RowTone::Warning,
+        )),
+        Some(_) => {
+            let mut mismatches = 0;
+            for (_label, field, value, results_value, scale, decimals, unit, si_unit) in maxima {
+                let results_value = results_value.expect("results present in this arm");
+                if value != results_value {
+                    mismatches += 1;
+                    let (receipt_text, _) =
+                        receipt_maximum_text(value, scale, decimals, unit, si_unit);
+                    let (results_text, _) =
+                        receipt_maximum_text(results_value, scale, decimals, unit, si_unit);
+                    rows.push(row(
+                        format!("Receipt cross-check · {field}"),
+                        format!(
+                            "MISMATCH — receipt {receipt_text} vs results \
+                             {results_text}; producers copy this value exactly, \
+                             so the receipt and results do not belong to the \
+                             same run (or one was edited)"
+                        ),
+                        RowTone::Warning,
+                    ));
+                }
+            }
+            if mismatches == 0 {
+                rows.push(row(
+                    "Receipt cross-check",
+                    "all three headline maxima match the loaded results exactly",
+                    RowTone::Ok,
+                ));
+            }
+        }
     }
     rows
 }
@@ -3323,5 +3554,289 @@ mod tests {
             !rows[2].value.contains("single candidate"),
             "single-candidate reason must not be claimed for 4 candidates: {rows:?}"
         );
+    }
+
+    fn run_receipt() -> StructReceipt {
+        StructReceipt {
+            run_id: "struct-0123456789ab".into(),
+            scene_hash: "a".repeat(64),
+            material_name: "Al 7075-T6".into(),
+            material_hash: "b".repeat(64),
+            input_hash: "c".repeat(64),
+            solver: "linear_static".into(),
+            solver_version: "0.1.0".into(),
+            seed: 42,
+            status: "completed".into(),
+            results_hash: "d".repeat(64),
+            max_displacement_m: 0.00125,
+            max_abs_axial_stress_pa: 12.5e6,
+            max_von_mises_pa: 25.0e6,
+        }
+    }
+
+    fn run_results() -> StructResults {
+        StructResults {
+            max_displacement_m: 0.00125,
+            max_abs_axial_stress_pa: 12.5e6,
+            max_von_mises_pa: 25.0e6,
+            min_safety_factor_yield: Some(2.0),
+            reaction_sum_n: [0.0; 3],
+            applied_load_sum_n: [0.0; 3],
+            reaction_moment_sum_nm: [0.0; 3],
+            applied_load_moment_sum_nm: [0.0; 3],
+            nodal_displacements_m: Vec::new(),
+            element_stresses: Vec::new(),
+            load_path: blackbird_structures::recover::LoadPathSummary {
+                top_element_ids: Vec::new(),
+                peak_von_mises_pa: 25.0e6,
+                summary: String::new(),
+            },
+        }
+    }
+
+    fn receipt_row<'a>(rows: &'a [DisplayRow], label: &str) -> &'a DisplayRow {
+        rows.iter()
+            .find(|r| r.label == label)
+            .unwrap_or_else(|| panic!("no row labelled {label:?} in {rows:?}"))
+    }
+
+    #[test]
+    fn run_receipt_none_is_single_unavailable_row() {
+        for rows in [
+            run_receipt_rows(None, None),
+            run_receipt_rows(None, Some(&run_results())),
+        ] {
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].label, "Run receipt");
+            assert!(rows[0].value.contains("UNAVAILABLE"), "{rows:?}");
+            assert!(rows[0].value.contains("nothing loaded"), "{rows:?}");
+            assert!(
+                rows[0].value.contains("not assumed"),
+                "no run identity may be assumed: {rows:?}"
+            );
+            assert_eq!(rows[0].tone, RowTone::Warning);
+        }
+    }
+
+    #[test]
+    fn run_receipt_full_match_rows_are_complete() {
+        // Hand-computed: 0.00125 m = 1.2500 mm, 12.5e6 Pa = 12.500 MPa,
+        // 25e6 Pa = 25.000 MPa; 64-char hashes display as 16 chars
+        // plus an ellipsis, labelled truncated.
+        let rows = run_receipt_rows(Some(&run_receipt()), Some(&run_results()));
+        assert_eq!(receipt_row(&rows, "Run ID").value, "struct-0123456789ab");
+        let status = receipt_row(&rows, "Status");
+        assert!(status.value.starts_with("completed"), "{rows:?}");
+        assert_eq!(status.tone, RowTone::Ok);
+        assert_eq!(receipt_row(&rows, "Solver").value, "linear_static 0.1.0");
+        assert_eq!(receipt_row(&rows, "Seed").value, "42");
+        assert_eq!(receipt_row(&rows, "Material").value, "Al 7075-T6");
+        assert_eq!(
+            receipt_row(&rows, "Material hash").value,
+            "bbbbbbbbbbbbbbbb… (truncated for display)"
+        );
+        assert_eq!(
+            receipt_row(&rows, "Scene hash").value,
+            "aaaaaaaaaaaaaaaa… (truncated for display)"
+        );
+        assert_eq!(
+            receipt_row(&rows, "Input hash").value,
+            "cccccccccccccccc… (truncated for display)"
+        );
+        assert_eq!(
+            receipt_row(&rows, "Results hash").value,
+            "dddddddddddddddd… (truncated for display)"
+        );
+        assert_eq!(
+            receipt_row(&rows, "Receipt max displacement").value,
+            "1.2500 mm (1.250e-3 m)"
+        );
+        assert_eq!(
+            receipt_row(&rows, "Receipt max abs axial stress").value,
+            "12.500 MPa (1.250e7 Pa)"
+        );
+        assert_eq!(
+            receipt_row(&rows, "Receipt max von Mises").value,
+            "25.000 MPa (2.500e7 Pa)"
+        );
+        let cross_check = receipt_row(&rows, "Receipt cross-check");
+        assert_eq!(
+            cross_check.value,
+            "all three headline maxima match the loaded results exactly"
+        );
+        assert_eq!(cross_check.tone, RowTone::Ok);
+        assert!(
+            rows.iter().all(|r| r.tone != RowTone::Warning),
+            "a complete matching receipt warns about nothing: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn run_receipt_mismatch_per_field_names_both_values() {
+        // Each field in turn disagrees with the results; exactly that
+        // field gets a mismatch row naming both values, and no
+        // all-match row is claimed.
+        let mut results = run_results();
+        results.max_displacement_m = 0.0025;
+        let rows = run_receipt_rows(Some(&run_receipt()), Some(&results));
+        let mismatch = receipt_row(&rows, "Receipt cross-check · max_displacement_m");
+        assert_eq!(
+            mismatch.value,
+            "MISMATCH — receipt 1.2500 mm (1.250e-3 m) vs results \
+             2.5000 mm (2.500e-3 m); producers copy this value exactly, so \
+             the receipt and results do not belong to the same run (or one \
+             was edited)"
+        );
+        assert_eq!(mismatch.tone, RowTone::Warning);
+        assert!(
+            rows.iter().all(|r| r.label != "Receipt cross-check"),
+            "no all-match row beside a mismatch: {rows:?}"
+        );
+
+        let mut results = run_results();
+        results.max_abs_axial_stress_pa = 10.0e6;
+        let rows = run_receipt_rows(Some(&run_receipt()), Some(&results));
+        let mismatch = receipt_row(&rows, "Receipt cross-check · max_abs_axial_stress_pa");
+        assert!(
+            mismatch
+                .value
+                .contains("receipt 12.500 MPa (1.250e7 Pa) vs results 10.000 MPa (1.000e7 Pa)"),
+            "{rows:?}"
+        );
+        assert_eq!(mismatch.tone, RowTone::Warning);
+
+        let mut results = run_results();
+        results.max_von_mises_pa = 30.0e6;
+        let rows = run_receipt_rows(Some(&run_receipt()), Some(&results));
+        let mismatch = receipt_row(&rows, "Receipt cross-check · max_von_mises_pa");
+        assert!(
+            mismatch
+                .value
+                .contains("receipt 25.000 MPa (2.500e7 Pa) vs results 30.000 MPa (3.000e7 Pa)"),
+            "{rows:?}"
+        );
+        assert_eq!(mismatch.tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn run_receipt_legacy_empty_material_and_input_binding_unverified() {
+        let mut receipt = run_receipt();
+        receipt.material_name = String::new();
+        receipt.material_hash = String::new();
+        receipt.input_hash = String::new();
+        let rows = run_receipt_rows(Some(&receipt), Some(&run_results()));
+        for label in ["Material", "Material hash", "Input hash"] {
+            let row = receipt_row(&rows, label);
+            assert!(row.value.contains("UNAVAILABLE"), "{label}: {rows:?}");
+            assert!(row.value.contains("legacy receipt"), "{label}: {rows:?}");
+            assert!(row.value.contains("unverified"), "{label}: {rows:?}");
+            assert_eq!(row.tone, RowTone::Warning, "{label}: {rows:?}");
+        }
+        // The hashes a legacy receipt does carry still display.
+        assert_eq!(
+            receipt_row(&rows, "Scene hash").value,
+            "aaaaaaaaaaaaaaaa… (truncated for display)"
+        );
+        assert_eq!(
+            receipt_row(&rows, "Results hash").value,
+            "dddddddddddddddd… (truncated for display)"
+        );
+    }
+
+    #[test]
+    fn run_receipt_nonfinite_maxima_render_unavailable_never_nan_inf() {
+        let mut receipt = run_receipt();
+        receipt.max_displacement_m = f64::NAN;
+        receipt.max_abs_axial_stress_pa = f64::INFINITY;
+        receipt.max_von_mises_pa = f64::NEG_INFINITY;
+        let mut results = run_results();
+        results.max_displacement_m = f64::NAN;
+        results.max_abs_axial_stress_pa = f64::INFINITY;
+        results.max_von_mises_pa = f64::NEG_INFINITY;
+        let rows = run_receipt_rows(Some(&receipt), Some(&results));
+        for label in [
+            "Receipt max displacement",
+            "Receipt max abs axial stress",
+            "Receipt max von Mises",
+        ] {
+            let row = receipt_row(&rows, label);
+            assert!(
+                row.value
+                    .contains("unavailable (non-finite value recorded)"),
+                "{label}: {rows:?}"
+            );
+            assert_eq!(row.tone, RowTone::Warning, "{label}: {rows:?}");
+        }
+        // NaN never equals NaN, so the displacement cross-check
+        // mismatches rather than claiming agreement.
+        let mismatch = receipt_row(&rows, "Receipt cross-check · max_displacement_m");
+        assert!(mismatch.value.contains("MISMATCH"), "{rows:?}");
+        assert_eq!(mismatch.tone, RowTone::Warning);
+        let joined = rows
+            .iter()
+            .map(|r| r.value.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined.contains("NaN"), "{joined}");
+        assert!(!joined.contains("inf"), "{joined}");
+    }
+
+    #[test]
+    fn run_receipt_negative_maxima_warn_invalid() {
+        let mut receipt = run_receipt();
+        receipt.max_displacement_m = -0.001;
+        receipt.max_von_mises_pa = -5.0e6;
+        let mut results = run_results();
+        results.max_displacement_m = -0.001;
+        results.max_von_mises_pa = -5.0e6;
+        let rows = run_receipt_rows(Some(&receipt), Some(&results));
+        for (label, expected) in [
+            ("Receipt max displacement", "-1.0000 mm (-1.000e-3 m)"),
+            ("Receipt max von Mises", "-5.000 MPa (-5.000e6 Pa)"),
+        ] {
+            let row = receipt_row(&rows, label);
+            assert!(row.value.starts_with(expected), "{label}: {rows:?}");
+            assert!(
+                row.value.contains("INVALID: negative maximum"),
+                "{label}: {rows:?}"
+            );
+            assert_eq!(row.tone, RowTone::Warning, "{label}: {rows:?}");
+        }
+        // Equal-but-negative still matches exactly; the invalidity is
+        // carried by the maxima rows, not hidden by the cross-check.
+        assert_eq!(receipt_row(&rows, "Receipt cross-check").tone, RowTone::Ok);
+    }
+
+    #[test]
+    fn run_receipt_empty_solver_version_unavailable_not_invented() {
+        let mut receipt = run_receipt();
+        receipt.solver_version = String::new();
+        let rows = run_receipt_rows(Some(&receipt), Some(&run_results()));
+        let solver = receipt_row(&rows, "Solver");
+        assert_eq!(
+            solver.value,
+            "linear_static, version UNAVAILABLE — not recorded; not invented"
+        );
+        assert_eq!(solver.tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn run_receipt_status_not_completed_and_cross_check_unavailable_without_results() {
+        let mut receipt = run_receipt();
+        receipt.status = "failed".into();
+        let rows = run_receipt_rows(Some(&receipt), None);
+        let status = receipt_row(&rows, "Status");
+        assert!(
+            status.value.starts_with("failed — not \"completed\""),
+            "{rows:?}"
+        );
+        assert_eq!(status.tone, RowTone::Warning);
+        let cross_check = receipt_row(&rows, "Receipt cross-check");
+        assert!(cross_check.value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(
+            cross_check.value.contains("agreement is not assumed"),
+            "{rows:?}"
+        );
+        assert_eq!(cross_check.tone, RowTone::Warning);
     }
 }
