@@ -720,6 +720,46 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
             RowTone::Neutral,
         ),
     });
+    rows.push(
+        // All-zero boundary fields are UNAVAILABLE, exactly like a
+        // legacy report written before coverage was recorded (or a
+        // mesh with no volume elements): coverage is never assumed
+        // complete. Inconsistent counts (covered + uncovered not
+        // equalling the boundary total) are likewise never rendered
+        // as a coverage figure. Counts are integers, so no NaN/Inf
+        // can appear here.
+        if (q.boundary_face_count > 0 || q.non_manifold_face_count > 0)
+            && q.covered_boundary_face_count <= q.boundary_face_count
+            && q.uncovered_boundary_face_count
+                == q.boundary_face_count - q.covered_boundary_face_count
+        {
+            row(
+                "Boundary-face coverage",
+                format!(
+                    "{}/{} boundary faces covered by surface elements, {} \
+                     uncovered, {} non-manifold (exact node-set match \
+                     only; no geometric tolerance)",
+                    q.covered_boundary_face_count,
+                    q.boundary_face_count,
+                    q.uncovered_boundary_face_count,
+                    q.non_manifold_face_count
+                ),
+                if q.uncovered_boundary_face_count > 0 || q.non_manifold_face_count > 0 {
+                    RowTone::Warning
+                } else {
+                    RowTone::Neutral
+                },
+            )
+        } else {
+            row(
+                "Boundary-face coverage",
+                "UNAVAILABLE — no boundary-face coverage recorded (no volume \
+                 elements, inconsistent counts, or a legacy report written \
+                 before it was recorded); not assumed covered.",
+                RowTone::Neutral,
+            )
+        },
+    );
     let health_tone = if q.inverted_count > 0 || q.nonfinite_count > 0 || q.malformed_count > 0 {
         RowTone::Error
     } else if q.degenerate_count > 0 {
@@ -2656,6 +2696,10 @@ mod tests {
             mean_line_length_m: Some(2.75),
             longest_line_element_id: Some(23),
             shortest_line_element_id: Some(19),
+            boundary_face_count: 67,
+            covered_boundary_face_count: 67,
+            uncovered_boundary_face_count: 0,
+            non_manifold_face_count: 0,
             degenerate_count: 2,
             inverted_count: 1,
             nonfinite_count: 0,
@@ -2732,24 +2776,31 @@ mod tests {
         assert_eq!(rows[7].tone, RowTone::Neutral);
         assert_eq!(
             text[8],
-            "Element health=2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
+            "Boundary-face coverage=67/67 boundary faces covered by surface \
+             elements, 0 uncovered, 0 non-manifold (exact node-set match \
+             only; no geometric tolerance)"
         );
-        assert_eq!(rows[8].tone, RowTone::Error);
+        assert_eq!(rows[8].tone, RowTone::Neutral);
         assert_eq!(
             text[9],
+            "Element health=2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
+        );
+        assert_eq!(rows[9].tone, RowTone::Error);
+        assert_eq!(
+            text[10],
             "Physical groups=67 of 567 elements tagged, 500 untagged; 2 node sets, 3 element sets"
         );
-        assert_eq!(rows[9].tone, RowTone::Neutral);
+        assert_eq!(rows[10].tone, RowTone::Neutral);
     }
 
     #[test]
     fn mesh_quality_warnings_pass_through_verbatim() {
         let rows = mesh_quality_rows(Some(&full_quality_report()));
-        assert_eq!(rows.len(), 12, "{rows:?}");
-        assert_eq!(rows[10].label, "Mesh warning");
-        assert_eq!(rows[10].value, "3 elements with aspect ratio above 10");
-        assert_eq!(rows[10].tone, RowTone::Warning);
-        assert_eq!(rows[11].value, "1 inverted element");
+        assert_eq!(rows.len(), 13, "{rows:?}");
+        assert_eq!(rows[11].label, "Mesh warning");
+        assert_eq!(rows[11].value, "3 elements with aspect ratio above 10");
+        assert_eq!(rows[11].tone, RowTone::Warning);
+        assert_eq!(rows[12].value, "1 inverted element");
 
         let mut clean = full_quality_report();
         clean.warnings.clear();
@@ -2757,10 +2808,10 @@ mod tests {
         clean.inverted_count = 0;
         clean.malformed_count = 0;
         let rows = mesh_quality_rows(Some(&clean));
-        assert_eq!(rows[8].tone, RowTone::Ok);
-        assert_eq!(rows[10].label, "Mesh warnings");
-        assert_eq!(rows[10].value, "none reported by the quality report");
-        assert_eq!(rows[10].tone, RowTone::Ok);
+        assert_eq!(rows[9].tone, RowTone::Ok);
+        assert_eq!(rows[11].label, "Mesh warnings");
+        assert_eq!(rows[11].value, "none reported by the quality report");
+        assert_eq!(rows[11].tone, RowTone::Ok);
     }
 
     #[test]
@@ -2781,6 +2832,7 @@ mod tests {
             "Tri3 mean-ratio q=UNAVAILABLE — no Tri3 elements measured for mean-ratio q (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Quad4 scaled Jacobian=UNAVAILABLE — no Quad4 elements measured for scaled Jacobian (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Line elements (Bar2/Beam2)=UNAVAILABLE — no Bar2/Beam2 line elements measured for length (none present, all excluded as malformed/non-finite, or a legacy report written before it was recorded); not assumed good.",
+            "Boundary-face coverage=UNAVAILABLE — no boundary-face coverage recorded (no volume elements, inconsistent counts, or a legacy report written before it was recorded); not assumed covered.",
             "Element health=0 degenerate, 0 inverted, 0 nonfinite, 0 malformed",
             "Physical groups=0 of 0 elements tagged, 0 untagged; 0 node sets, 0 element sets",
         ] {
@@ -3008,6 +3060,62 @@ mod tests {
         );
         assert_eq!(rows[7].tone, RowTone::Neutral);
         assert!(!rows[7].value.contains("NaN"), "{rows:?}");
+    }
+
+    #[test]
+    fn mesh_quality_boundary_coverage_states() {
+        fn coverage_row(report: &MeshQualityReport) -> DisplayRow {
+            mesh_quality_rows(Some(report))
+                .into_iter()
+                .find(|r| r.label == "Boundary-face coverage")
+                .expect("boundary coverage row present")
+        }
+
+        // Legacy / no-volume report: all-zero fields are UNAVAILABLE,
+        // never assumed fully covered.
+        let row = coverage_row(&MeshQualityReport::default());
+        assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+        assert!(row.value.contains("not assumed covered"), "{row:?}");
+        assert_eq!(row.tone, RowTone::Neutral);
+
+        // Full coverage (the full report fixture): neutral.
+        let row = coverage_row(&full_quality_report());
+        assert!(
+            row.value.starts_with("67/67 boundary faces covered"),
+            "{row:?}"
+        );
+        assert!(row.value.contains("0 uncovered, 0 non-manifold"), "{row:?}");
+        assert_eq!(row.tone, RowTone::Neutral);
+
+        // Partial coverage warns with the uncovered count.
+        let mut partial = full_quality_report();
+        partial.covered_boundary_face_count = 60;
+        partial.uncovered_boundary_face_count = 7;
+        let row = coverage_row(&partial);
+        assert!(
+            row.value.starts_with("60/67 boundary faces covered"),
+            "{row:?}"
+        );
+        assert!(row.value.contains("7 uncovered, 0 non-manifold"), "{row:?}");
+        assert_eq!(row.tone, RowTone::Warning);
+
+        // Non-manifold faces warn even at full boundary coverage.
+        let mut non_manifold = full_quality_report();
+        non_manifold.non_manifold_face_count = 2;
+        let row = coverage_row(&non_manifold);
+        assert!(row.value.contains("0 uncovered, 2 non-manifold"), "{row:?}");
+        assert_eq!(row.tone, RowTone::Warning);
+
+        // Inconsistent counts are UNAVAILABLE, never rendered as a
+        // coverage figure (and integer counts cannot render NaN/Inf).
+        let mut inconsistent = full_quality_report();
+        inconsistent.covered_boundary_face_count = 68;
+        let row = coverage_row(&inconsistent);
+        assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+        assert!(
+            !row.value.contains("NaN") && !row.value.contains("inf"),
+            "{row:?}"
+        );
     }
 
     #[test]
