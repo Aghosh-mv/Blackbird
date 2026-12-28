@@ -301,6 +301,36 @@ pub const MESH_QUALITY_SKEWNESS_WARN: f64 = 0.85;
 ///   statistics (counted via `degenerate_count` / `nonfinite_count`
 ///   instead), so the report never carries a NaN here. Values above
 ///   [`MESH_QUALITY_SKEWNESS_WARN`] only warn.
+/// - Minimum Jacobian determinant (§10.2) is reported separately for
+///   Tet4 and Hex8 because the two determinants are not the same
+///   quantity and must not be pooled. For a Tet4 the Jacobian of the
+///   affine map from the reference tet is constant, so its
+///   determinant is the single exact value `det(J) = 6 * signed
+///   volume` in m^3: the sign is the orientation (negative =
+///   inverted, zero = degenerate), and a positive value scales with
+///   element size, so no absolute positive warn threshold is
+///   invented for it. It is measured for exactly the well-formed,
+///   finite Tet4 elements that enter the volume statistics above
+///   (inverted and degenerate tets included; their non-positive
+///   determinant is the point), provided `6 * volume` itself is
+///   finite. For a Hex8 the per-element value is the minimum sampled
+///   `det(J)` over the 8 corners and the 2x2x2 Gauss points, using
+///   the natural-coordinate Jacobian of `element.rs` (the same
+///   sampling [`StructMesh::validate`] refuses on): its units are
+///   m^3 per unit natural-coordinate volume (a unit cube scores
+///   `0.125 = (1/2)^3`, since each natural axis spans `[-1, 1]`), so
+///   it too scales with element size and earns no absolute positive
+///   warn threshold. The sampled minimum is *not* a proof of
+///   positivity everywhere in the element — only at those 16 sample
+///   points; distortion between sample points is not seen. It is
+///   measured for well-formed, finite Hex8 elements whose sampled
+///   minimum is finite (inverted elements included). For both kinds
+///   the report carries the minimum over measured elements and the
+///   first element attaining it on ties; malformed and non-finite
+///   elements are excluded, so the report never carries a NaN here.
+///   A minimum `<= MESH_QUALITY_DEGENERATE_MEASURE_EPS` only warns
+///   (inverted/degenerate; for Hex8, at the sample points) and never
+///   changes [`StructMesh::validate`] behaviour.
 /// - Line-element length statistics are over the lengths (the element
 ///   measure) of measured (well-formed, finite) Bar2/Beam2 elements.
 ///   Degenerate zero-length lines are included, mirroring the measured
@@ -453,6 +483,34 @@ pub struct MeshQualityReport {
     /// [`MESH_QUALITY_SKEWNESS_WARN`] (warning only).
     #[serde(default)]
     pub poor_quad4_skewness_count: usize,
+    /// Tet4 elements that contributed a Jacobian determinant
+    /// (well-formed and finite, the volume-statistics eligibility;
+    /// inverted/degenerate included). See the type-level definitions.
+    #[serde(default)]
+    pub tet4_jacobian_det_measured_count: usize,
+    /// Minimum Tet4 `det(J) = 6 * signed volume` in m^3 over measured
+    /// Tet4 elements (constant per element; negative = inverted).
+    #[serde(default)]
+    pub tet4_jacobian_det_min: Option<f64>,
+    /// Tet4 element id with the smallest Jacobian determinant (first
+    /// on ties).
+    #[serde(default)]
+    pub worst_tet4_jacobian_det_element_id: Option<usize>,
+    /// Hex8 elements that contributed a sampled Jacobian determinant
+    /// (well-formed and finite, with a finite sampled minimum;
+    /// inverted included). See the type-level definitions.
+    #[serde(default)]
+    pub hex8_jacobian_det_measured_count: usize,
+    /// Minimum over measured Hex8 elements of each element's minimum
+    /// sampled `det(J)` (8 corners + 2x2x2 Gauss points), in m^3 per
+    /// unit natural-coordinate volume. Sampled only: positivity at
+    /// the sample points does not prove positivity everywhere.
+    #[serde(default)]
+    pub hex8_jacobian_det_min: Option<f64>,
+    /// Hex8 element id with the smallest sampled Jacobian determinant
+    /// (first on ties).
+    #[serde(default)]
+    pub worst_hex8_jacobian_det_element_id: Option<usize>,
     /// Measured (well-formed, finite) Bar2/Beam2 elements, including
     /// degenerate zero-length lines (length 0).
     #[serde(default)]
@@ -725,6 +783,13 @@ impl StructMesh {
         let mut quad4_sj = StatAccum::default();
         let mut tri_skew = StatAccum::default();
         let mut quad4_skew = StatAccum::default();
+        let mut tet4_jacobian_det = StatAccum::default();
+        let mut hex8_jacobian_det = StatAccum::default();
+        // Elements at/below the degenerate eps, for the warnings
+        // only; no poor-count fields are invented for a quantity
+        // whose positive magnitude is size-dependent.
+        let mut poor_tet4_jacobian_det_count = 0_usize;
+        let mut poor_hex8_jacobian_det_count = 0_usize;
         let mut line_lengths = StatAccum::default();
 
         for el in &self.elements {
@@ -761,8 +826,13 @@ impl StructMesh {
             // A Hex8 can be locally inverted (non-positive sampled
             // Jacobian determinant) while its approximate signed volume
             // stays positive; that counts as inverted too, once.
-            let locally_inverted_hex8 = el.kind == ElementKind::Hex8
-                && hex8_min_sampled_jacobian_det(&pts) <= MESH_QUALITY_DEGENERATE_MEASURE_EPS;
+            // Computed once and reused for the Jacobian-determinant
+            // statistics below, so the inverted count and the
+            // reported minimum can never disagree on the sample set.
+            let hex8_min_det =
+                (el.kind == ElementKind::Hex8).then(|| hex8_min_sampled_jacobian_det(&pts));
+            let locally_inverted_hex8 =
+                hex8_min_det.is_some_and(|min_det| min_det <= MESH_QUALITY_DEGENERATE_MEASURE_EPS);
             let inverted = (is_volume && measure < -MESH_QUALITY_DEGENERATE_MEASURE_EPS)
                 || locally_inverted_hex8;
             if inverted {
@@ -932,6 +1002,47 @@ impl StructMesh {
                     }
                 }
             }
+
+            // Tet4 Jacobian determinant: constant per element,
+            // det(J) = 6 * signed volume. Same eligibility as the
+            // volume statistics (this point is only reached by
+            // well-formed, finite elements), so inverted/degenerate
+            // tets are measured; a non-finite determinant (overflow
+            // in 6 * volume) is excluded, never recorded as inf/NaN.
+            if el.kind == ElementKind::Tet4 {
+                let det = 6.0 * measure;
+                if det.is_finite() {
+                    if report
+                        .tet4_jacobian_det_min
+                        .is_none_or(|current_min| det < current_min)
+                    {
+                        report.worst_tet4_jacobian_det_element_id = Some(el.id);
+                    }
+                    tet4_jacobian_det.push(det);
+                    report.tet4_jacobian_det_min = tet4_jacobian_det.min();
+                    if det <= MESH_QUALITY_DEGENERATE_MEASURE_EPS {
+                        poor_tet4_jacobian_det_count += 1;
+                    }
+                }
+            }
+
+            // Hex8 Jacobian determinant: the element's minimum
+            // sampled det(J) over corners + Gauss points, already
+            // computed above for the inverted count. A non-finite
+            // sampled minimum is excluded, never recorded.
+            if let Some(min_det) = hex8_min_det.filter(|det| det.is_finite()) {
+                if report
+                    .hex8_jacobian_det_min
+                    .is_none_or(|current_min| min_det < current_min)
+                {
+                    report.worst_hex8_jacobian_det_element_id = Some(el.id);
+                }
+                hex8_jacobian_det.push(min_det);
+                report.hex8_jacobian_det_min = hex8_jacobian_det.min();
+                if min_det <= MESH_QUALITY_DEGENERATE_MEASURE_EPS {
+                    poor_hex8_jacobian_det_count += 1;
+                }
+            }
         }
 
         report.min_element_volume_m3 = volumes.min();
@@ -962,6 +1073,10 @@ impl StructMesh {
         report.quad4_skewness_measured_count = quad4_skew.count;
         report.quad4_skewness_max = quad4_skew.max();
         report.quad4_skewness_mean = quad4_skew.mean();
+        report.tet4_jacobian_det_measured_count = tet4_jacobian_det.count;
+        report.tet4_jacobian_det_min = tet4_jacobian_det.min();
+        report.hex8_jacobian_det_measured_count = hex8_jacobian_det.count;
+        report.hex8_jacobian_det_min = hex8_jacobian_det.min();
         (
             report.boundary_face_count,
             report.covered_boundary_face_count,
@@ -1068,6 +1183,30 @@ impl StructMesh {
                 MESH_QUALITY_SKEWNESS_WARN,
                 report.worst_quad4_skewness_element_id,
                 report.quad4_skewness_max.unwrap_or(f64::NAN)
+            ));
+        }
+        if poor_tet4_jacobian_det_count > 0 {
+            report.warnings.push(format!(
+                "{} Tet4 element(s) with Jacobian determinant <= {:.0e} \
+                 (worst tet {:?}, min det {:.3e} m^3; determinant <= eps \
+                 indicates an inverted/degenerate Tet4, whose Jacobian \
+                 determinant is constant over the element)",
+                poor_tet4_jacobian_det_count,
+                MESH_QUALITY_DEGENERATE_MEASURE_EPS,
+                report.worst_tet4_jacobian_det_element_id,
+                report.tet4_jacobian_det_min.unwrap_or(f64::NAN)
+            ));
+        }
+        if poor_hex8_jacobian_det_count > 0 {
+            report.warnings.push(format!(
+                "{} Hex8 element(s) with sampled Jacobian determinant <= {:.0e} \
+                 (worst element {:?}, min sampled det {:.3e}; determinant \
+                 <= eps indicates inverted/degenerate at the corner/Gauss \
+                 sample points)",
+                poor_hex8_jacobian_det_count,
+                MESH_QUALITY_DEGENERATE_MEASURE_EPS,
+                report.worst_hex8_jacobian_det_element_id,
+                report.hex8_jacobian_det_min.unwrap_or(f64::NAN)
             ));
         }
         if report.uncovered_boundary_face_count > 0 {
@@ -2930,6 +3069,207 @@ $EndElements
         assert!(back.hex8_scaled_jacobian_mean.is_none());
         assert!(back.worst_hex8_scaled_jacobian_element_id.is_none());
         assert_eq!(back.poor_hex8_scaled_jacobian_count, 0);
+        assert_eq!(back.node_count, rep.node_count);
+    }
+
+    #[test]
+    fn quality_tet4_jacobian_det_unit_tet_is_one() {
+        // Unit corner tet: signed volume 1/6, and the Tet4 Jacobian
+        // determinant is the constant det(J) = 6 * V = 1 m^3.
+        let rep = tet_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        .quality_report();
+        assert_eq!(rep.tet4_jacobian_det_measured_count, 1);
+        assert!((rep.tet4_jacobian_det_min.unwrap() - 1.0).abs() < 1e-12);
+        assert_eq!(rep.worst_tet4_jacobian_det_element_id, Some(42));
+        assert_eq!(rep.hex8_jacobian_det_measured_count, 0);
+        assert!(rep.hex8_jacobian_det_min.is_none());
+        assert!(
+            !rep.warnings
+                .iter()
+                .any(|w| w.contains("Jacobian determinant <=")),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn quality_tet4_jacobian_det_mirrored_tet_is_negative_and_warns() {
+        // Swapping two corners flips the signed volume to -1/6, so
+        // det(J) = -1: the inverted tet is still measured (unlike
+        // Tet4 q) and the determinant warning names it.
+        let rep = tet_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        .quality_report();
+        assert_eq!(rep.inverted_count, 1);
+        assert_eq!(rep.tet4_jacobian_det_measured_count, 1);
+        assert!((rep.tet4_jacobian_det_min.unwrap() + 1.0).abs() < 1e-12);
+        assert_eq!(rep.worst_tet4_jacobian_det_element_id, Some(42));
+        assert!(
+            rep.warnings.iter().any(|w| {
+                w.contains("1 Tet4 element(s) with Jacobian determinant <= 1e-15")
+                    && w.contains("worst tet Some(42)")
+                    && w.contains("min det -1.000e0 m^3")
+                    && w.contains("inverted/degenerate")
+            }),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn quality_hex8_jacobian_det_unit_cube_is_one_eighth() {
+        // Unit cube from natural coordinates [-1, 1]^3: each natural
+        // axis maps to 1/2 m, so det(J) = (1/2)^3 = 0.125 at every
+        // corner and Gauss point (the sign/scale convention guard;
+        // the mirrored fixture below reads -0.125).
+        let rep = hex8_mesh(unit_hex8_nodes()).quality_report();
+        assert_eq!(rep.hex8_jacobian_det_measured_count, 1);
+        assert!((rep.hex8_jacobian_det_min.unwrap() - 0.125).abs() < 1e-12);
+        assert_eq!(rep.worst_hex8_jacobian_det_element_id, Some(42));
+        assert_eq!(rep.tet4_jacobian_det_measured_count, 0);
+        assert!(rep.tet4_jacobian_det_min.is_none());
+        assert!(
+            !rep.warnings
+                .iter()
+                .any(|w| w.contains("sampled Jacobian determinant <=")),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn quality_hex8_jacobian_det_locally_inverted_is_negative_and_warns() {
+        // Same fixture as locally_inverted_hex8_is_caught_by_validate_
+        // and_quality: node 6 pulled to (0, 0, 1), approximate volume
+        // still positive, minimum sampled det(J) = -0.125 at the
+        // (+,+,+) corner.
+        let mut nodes = unit_hex8_nodes();
+        nodes[6] = [0.0, 0.0, 1.0];
+        let rep = hex8_mesh(nodes).quality_report();
+        assert_eq!(rep.inverted_count, 1);
+        assert_eq!(rep.hex8_jacobian_det_measured_count, 1);
+        assert!((rep.hex8_jacobian_det_min.unwrap() + 0.125).abs() < 1e-12);
+        assert_eq!(rep.worst_hex8_jacobian_det_element_id, Some(42));
+        assert!(
+            rep.warnings.iter().any(|w| {
+                w.contains("1 Hex8 element(s) with sampled Jacobian determinant <= 1e-15")
+                    && w.contains("worst element Some(42)")
+                    && w.contains("min sampled det -1.250e-1")
+                    && w.contains("inverted/degenerate at the corner/Gauss sample points")
+            }),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn quality_jacobian_det_worst_is_first_on_ties_and_nonfinite_excluded() {
+        // Two mirrored unit tets (both det = -1): the first in
+        // element order stays worst even though its id is larger.
+        let mesh = StructMesh {
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            elements: [9_usize, 3]
+                .into_iter()
+                .map(|id| ElementRecord {
+                    id,
+                    kind: ElementKind::Tet4,
+                    nodes: vec![0, 1, 2, 3],
+                    physical_tag: None,
+                })
+                .collect(),
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let rep = mesh.quality_report();
+        assert_eq!(rep.tet4_jacobian_det_measured_count, 2);
+        assert_eq!(rep.worst_tet4_jacobian_det_element_id, Some(9));
+
+        // Non-finite nodes are counted nonfinite and never measured,
+        // so no NaN reaches the report.
+        let rep = tet_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, f64::NAN, 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        .quality_report();
+        assert_eq!(rep.nonfinite_count, 1);
+        assert_eq!(rep.tet4_jacobian_det_measured_count, 0);
+        assert!(rep.tet4_jacobian_det_min.is_none());
+        assert!(rep.worst_tet4_jacobian_det_element_id.is_none());
+        assert!(!serde_json::to_string(&rep).unwrap().contains("NaN"));
+
+        let mut nodes = unit_hex8_nodes();
+        nodes[0][0] = f64::NAN;
+        let rep = hex8_mesh(nodes).quality_report();
+        assert_eq!(rep.nonfinite_count, 1);
+        assert_eq!(rep.hex8_jacobian_det_measured_count, 0);
+        assert!(rep.hex8_jacobian_det_min.is_none());
+        assert!(rep.worst_hex8_jacobian_det_element_id.is_none());
+    }
+
+    #[test]
+    fn quality_jacobian_det_empty_and_surface_only_meshes_are_unmeasured() {
+        for mesh in [
+            StructMesh::default(),
+            tri_mesh(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+        ] {
+            let rep = mesh.quality_report();
+            assert_eq!(rep.tet4_jacobian_det_measured_count, 0);
+            assert!(rep.tet4_jacobian_det_min.is_none());
+            assert!(rep.worst_tet4_jacobian_det_element_id.is_none());
+            assert_eq!(rep.hex8_jacobian_det_measured_count, 0);
+            assert!(rep.hex8_jacobian_det_min.is_none());
+            assert!(rep.worst_hex8_jacobian_det_element_id.is_none());
+            assert!(
+                !rep.warnings
+                    .iter()
+                    .any(|w| w.contains("Jacobian determinant")),
+                "{:?}",
+                rep.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn quality_jacobian_det_old_json_without_fields_loads() {
+        // A report written before the Jacobian-determinant fields
+        // existed must load with them defaulted (unmeasured), not
+        // fail.
+        let rep = hex8_mesh(unit_hex8_nodes()).quality_report();
+        let mut value = serde_json::to_value(&rep).unwrap();
+        let object = value.as_object_mut().unwrap();
+        for field in [
+            "tet4_jacobian_det_measured_count",
+            "tet4_jacobian_det_min",
+            "worst_tet4_jacobian_det_element_id",
+            "hex8_jacobian_det_measured_count",
+            "hex8_jacobian_det_min",
+            "worst_hex8_jacobian_det_element_id",
+        ] {
+            assert!(object.remove(field).is_some(), "field {field} present");
+        }
+        let back: MeshQualityReport = serde_json::from_value(value).unwrap();
+        assert_eq!(back.tet4_jacobian_det_measured_count, 0);
+        assert!(back.tet4_jacobian_det_min.is_none());
+        assert!(back.worst_tet4_jacobian_det_element_id.is_none());
+        assert_eq!(back.hex8_jacobian_det_measured_count, 0);
+        assert!(back.hex8_jacobian_det_min.is_none());
+        assert!(back.worst_hex8_jacobian_det_element_id.is_none());
         assert_eq!(back.node_count, rep.node_count);
     }
 
