@@ -2690,9 +2690,21 @@ impl CadPanelState {
                 for w in &rep.warnings {
                     ui.label(egui::RichText::new(format!("⚠ {w}")).small().color(t.warning));
                 }
-                // §10.2 quality embedded per level at run time; a legacy
-                // report without it renders UNAVAILABLE, never assumed good.
+                // §10.2 quality and §10.1 mesh provenance embedded per
+                // level at run time; a legacy report without either
+                // renders UNAVAILABLE, never assumed good or traced.
                 for level in &rep.levels {
+                    egui::CollapsingHeader::new(format!("Mesh provenance — {}", level.label))
+                        .id_salt(format!("mesh_provenance_level_{}", level.label))
+                        .show(ui, |ui| {
+                            draw_display_rows(
+                                ui,
+                                &crate::cad_rows::mesh_provenance_rows(
+                                    level.mesh_provenance.as_ref(),
+                                ),
+                                t,
+                            );
+                        });
                     egui::CollapsingHeader::new(format!("Mesh quality — {}", level.label))
                         .id_salt(format!("mesh_quality_level_{}", level.label))
                         .show(ui, |ui| {
@@ -2806,6 +2818,28 @@ impl CadPanelState {
                     .collect();
                 draw_display_rows(ui, &rows, t);
             }
+            // §10.1 mesh provenance embedded in the loaded results,
+            // read as recorded (never recomputed here). Both ingest
+            // sites — a completed analysis job and loading a saved
+            // results file — populate `loaded_results`, so this covers
+            // both. With nothing loaded, or a legacy results file
+            // without the record, the section still shows, as explicit
+            // UNAVAILABLE.
+            ui.separator();
+            egui::CollapsingHeader::new("Mesh provenance (§10.1)")
+                .id_salt("mesh_provenance_loaded_results")
+                .default_open(true)
+                .show(ui, |ui| {
+                    draw_display_rows(
+                        ui,
+                        &crate::cad_rows::mesh_provenance_rows(
+                            self.loaded_results
+                                .as_ref()
+                                .and_then(|res| res.mesh_provenance.as_ref()),
+                        ),
+                        t,
+                    );
+                });
             // §10.2 quality of the solved mesh embedded in the loaded
             // results (computed once at ingest). With nothing loaded the
             // section still shows, as explicit UNAVAILABLE.
