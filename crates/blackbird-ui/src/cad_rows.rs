@@ -5,7 +5,8 @@
 
 //! Pure row models for CAD topology blockers and result
 //! equilibrium/provenance/mesh-provenance/mesh-quality/stress-singularity/
-//! peak-stress-growth display (PLAN_55 rank 3, PLAN_12H §10.1, §10.2, §10.5).
+//! peak-stress-growth/mesh-study-convergence/failure-summary display
+//! (PLAN_55 rank 3, PLAN_12H §10.1, §10.2, §10.5).
 //!
 //! Rendering lives in `cad_panel`; everything here is headless-testable
 //! string building. Nothing is invented: a missing equilibrium report or
@@ -13,8 +14,9 @@
 //! missing mesh-provenance record or CAD-face association renders as
 //! UNAVAILABLE, a missing mesh-quality report or metric renders as
 //! unavailable, a missing or refused stress-singularity summary never
-//! guesses a peak, and a missing peak-stress growth assessment or
-//! per-level peak location renders as UNAVAILABLE.
+//! guesses a peak, a missing peak-stress growth assessment or
+//! per-level peak location renders as UNAVAILABLE, and a missing or
+//! empty failure report never invents a worst element or a verdict.
 
 use std::collections::BTreeSet;
 
@@ -22,8 +24,8 @@ use blackbird_structures::assemble::ConstraintPreset;
 use blackbird_structures::mesh_provenance::CadFaceAssociation;
 use blackbird_structures::workflow::{AnalysisProvenance, EquilibriumReport};
 use blackbird_structures::{
-    AveragingPolicy, ConvergenceReport, ConvergenceStatus, FaceMeshBinding, LabelledStressPeak,
-    MeshQualityReport, MeshStudyLevelResult, MeshStudyReport, PeakStressGrowth,
+    AveragingPolicy, ConvergenceReport, ConvergenceStatus, FaceMeshBinding, FailureReport,
+    LabelledStressPeak, MeshQualityReport, MeshStudyLevelResult, MeshStudyReport, PeakStressGrowth,
     PeakStressGrowthAssessment, SingularRegion, StressSingularitySummary, StructMesh, StructScene,
     MESH_PROVENANCE_SCHEMA,
 };
@@ -959,6 +961,212 @@ pub fn mesh_study_convergence_rows(report: Option<&MeshStudyReport>) -> Vec<Disp
         if !note.trim().is_empty() {
             rows.push(row(label, note.clone(), RowTone::Neutral));
         }
+    }
+    rows
+}
+
+/// Failure-summary rows from a structures [`FailureReport`] embedded
+/// in loaded workflow results, read as recorded — nothing is
+/// recomputed here beyond picking/counting over the recorded element
+/// assessments. `None` (nothing loaded) is a single UNAVAILABLE row
+/// and assumes no verdict. An empty element list names no worst
+/// element. The worst element is the maximum finite utilisation
+/// (ties: smallest element id); elements with a non-finite
+/// utilisation or governing stress are counted and never rendered
+/// as NaN/inf, and a non-finite utilisation is excluded from the
+/// worst pick. A missing minimum safety factor, a missing required
+/// safety factor, and a missing acceptance verdict each say so
+/// explicitly; no threshold or verdict is fabricated.
+pub fn failure_summary_rows(report: Option<&FailureReport>) -> Vec<DisplayRow> {
+    let Some(rep) = report else {
+        return vec![row(
+            "Failure assessment",
+            "UNAVAILABLE — no failure report (nothing loaded); no criterion, \
+             worst element, safety factor, or acceptance verdict is assumed.",
+            RowTone::Warning,
+        )];
+    };
+    let mut rows = vec![
+        row("Criterion", rep.criterion.as_str(), RowTone::Neutral),
+        row(
+            "Elements assessed",
+            format!("{} element(s)", rep.elements.len()),
+            if rep.elements.is_empty() {
+                RowTone::Warning
+            } else {
+                RowTone::Neutral
+            },
+        ),
+    ];
+    // Worst = maximum finite utilisation; ties go to the smallest
+    // element id so the pick is deterministic regardless of order.
+    let worst = rep
+        .elements
+        .iter()
+        .filter(|e| e.utilisation.is_finite())
+        .min_by(|a, b| {
+            b.utilisation
+                .total_cmp(&a.utilisation)
+                .then_with(|| a.element_id.cmp(&b.element_id))
+        });
+    rows.push(match worst {
+        Some(e) => {
+            let governing = if e.governing_stress_pa.is_finite() {
+                format!(
+                    "{:.3} MPa ({:.3e} Pa)",
+                    e.governing_stress_pa / 1e6,
+                    e.governing_stress_pa
+                )
+            } else {
+                "unavailable (non-finite value recorded)".to_string()
+            };
+            let safety_factor = match e.safety_factor {
+                Some(sf) if sf.is_finite() => format!("{sf:.3}"),
+                Some(_) => "unavailable (non-finite value recorded)".to_string(),
+                None => "unavailable (none recorded for this element)".to_string(),
+            };
+            row(
+                "Worst element",
+                format!(
+                    "element {}, utilisation {:.4}, governing stress {governing}, \
+                     safety factor {safety_factor}",
+                    e.element_id, e.utilisation
+                ),
+                if e.utilisation >= 1.0 {
+                    RowTone::Error
+                } else {
+                    RowTone::Neutral
+                },
+            )
+        }
+        None if rep.elements.is_empty() => row(
+            "Worst element",
+            "UNAVAILABLE — the failure report assessed no elements, so no \
+             worst element exists; none is invented.",
+            RowTone::Warning,
+        ),
+        None => row(
+            "Worst element",
+            "UNAVAILABLE — no element carries a finite utilisation, so no \
+             worst element can be picked; none is invented.",
+            RowTone::Warning,
+        ),
+    });
+    rows.push(match rep.min_safety_factor {
+        Some(sf) if sf.is_finite() => {
+            row("Min safety factor", format!("{sf:.3}"), RowTone::Neutral)
+        }
+        Some(_) => row(
+            "Min safety factor",
+            "unavailable — non-finite value recorded; not rendered as a number.",
+            RowTone::Warning,
+        ),
+        None => row(
+            "Min safety factor",
+            "unavailable — no finite minimum / no stress demand recorded; \
+             no safety factor is fabricated.",
+            RowTone::Neutral,
+        ),
+    });
+    rows.push(match rep.required_safety_factor {
+        Some(req) if req.is_finite() => row(
+            "Required safety factor",
+            format!("{req:.3}"),
+            RowTone::Neutral,
+        ),
+        Some(_) => row(
+            "Required safety factor",
+            "unavailable — non-finite value recorded; not rendered as a number.",
+            RowTone::Warning,
+        ),
+        None => row(
+            "Required safety factor",
+            "none stated — the policy states no required safety factor, so \
+             no acceptance threshold applies.",
+            RowTone::Neutral,
+        ),
+    });
+    rows.push(match rep.all_accepted {
+        Some(true) => row(
+            "Acceptance verdict",
+            "ACCEPTED — every assessed element meets the required safety factor.",
+            RowTone::Ok,
+        ),
+        Some(false) => row(
+            "Acceptance verdict",
+            "NOT ACCEPTED — at least one assessed element is below the \
+             required safety factor.",
+            RowTone::Error,
+        ),
+        None if rep.required_safety_factor.is_none() => row(
+            "Acceptance verdict",
+            "no verdict — without a policy threshold there is nothing to \
+             accept against; not assumed accepted or rejected.",
+            RowTone::Neutral,
+        ),
+        None => row(
+            "Acceptance verdict",
+            "no verdict recorded — a required safety factor is stated, but \
+             the report carries no overall verdict (for example no finite \
+             minimum to judge); not assumed accepted or rejected.",
+            RowTone::Neutral,
+        ),
+    });
+    let at_or_over = rep
+        .elements
+        .iter()
+        .filter(|e| e.utilisation.is_finite() && e.utilisation >= 1.0)
+        .count();
+    rows.push(row(
+        "At/over allowable",
+        format!(
+            "{at_or_over} of {} element(s) at utilisation >= 1.0000",
+            rep.elements.len()
+        ),
+        if at_or_over > 0 {
+            RowTone::Error
+        } else {
+            RowTone::Ok
+        },
+    ));
+    // Per-element policy verdicts only exist when a threshold was
+    // applied; without any, a rejected count would imply a verdict.
+    if rep.elements.iter().any(|e| e.accepted.is_some()) {
+        let rejected = rep
+            .elements
+            .iter()
+            .filter(|e| e.accepted == Some(false))
+            .count();
+        rows.push(row(
+            "Rejected elements",
+            format!(
+                "{rejected} of {} element(s) not accepted against the \
+                 required safety factor",
+                rep.elements.len()
+            ),
+            if rejected > 0 {
+                RowTone::Error
+            } else {
+                RowTone::Ok
+            },
+        ));
+    }
+    let non_finite = rep
+        .elements
+        .iter()
+        .filter(|e| !e.utilisation.is_finite() || !e.governing_stress_pa.is_finite())
+        .count();
+    if non_finite > 0 {
+        rows.push(row(
+            "Non-finite values",
+            format!(
+                "{non_finite} element(s) carry a non-finite utilisation \
+                 and/or governing stress; a non-finite utilisation is \
+                 excluded from the worst-element pick and no such value \
+                 is rendered as a number"
+            ),
+            RowTone::Error,
+        ));
     }
     rows
 }
@@ -2452,5 +2660,251 @@ mod tests {
             "NaN must never render as a percent: {rows:?}"
         );
         assert!(!rows[2].value.contains("NaN%"), "{rows:?}");
+    }
+
+    fn failure_element(
+        element_id: usize,
+        utilisation: f64,
+        governing_stress_pa: f64,
+        safety_factor: Option<f64>,
+        accepted: Option<bool>,
+    ) -> blackbird_structures::FailureAssessment {
+        blackbird_structures::FailureAssessment {
+            element_id,
+            criterion: blackbird_structures::FailureCriterion::VonMisesYield,
+            utilisation,
+            safety_factor,
+            governing_stress_pa,
+            allowables: Vec::new(),
+            accepted,
+            display_band: None,
+        }
+    }
+
+    fn failure_report(
+        elements: Vec<blackbird_structures::FailureAssessment>,
+        min_safety_factor: Option<f64>,
+        required_safety_factor: Option<f64>,
+        all_accepted: Option<bool>,
+    ) -> FailureReport {
+        FailureReport {
+            criterion: blackbird_structures::FailureCriterion::VonMisesYield,
+            elements,
+            min_safety_factor,
+            all_accepted,
+            required_safety_factor,
+        }
+    }
+
+    fn failure_row<'a>(rows: &'a [DisplayRow], label: &str) -> &'a DisplayRow {
+        rows.iter()
+            .find(|r| r.label == label)
+            .unwrap_or_else(|| panic!("no {label} row in {rows:?}"))
+    }
+
+    #[test]
+    fn failure_summary_none_is_single_unavailable_row() {
+        let rows = failure_summary_rows(None);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].label, "Failure assessment");
+        assert!(rows[0].value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[0].value.contains("nothing loaded"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn failure_summary_worst_pick_tie_counts_and_rejection() {
+        // Hand-computed: elements 5 and 3 tie at utilisation 1.25, so
+        // the worst pick is the smaller id 3 (300 MPa, SF 0.8); two
+        // elements are at/over allowable and two are rejected against
+        // the required 1.5.
+        let rep = failure_report(
+            vec![
+                failure_element(9, 0.5, 125.0e6, Some(2.0), Some(true)),
+                failure_element(5, 1.25, 312.5e6, Some(0.8), Some(false)),
+                failure_element(3, 1.25, 300.0e6, Some(0.8), Some(false)),
+            ],
+            Some(0.8),
+            Some(1.5),
+            Some(false),
+        );
+        let rows = failure_summary_rows(Some(&rep));
+        assert_eq!(failure_row(&rows, "Criterion").value, "von_mises_yield");
+        assert_eq!(failure_row(&rows, "Elements assessed").value, "3 element(s)");
+        let worst = failure_row(&rows, "Worst element");
+        assert_eq!(
+            worst.value,
+            "element 3, utilisation 1.2500, governing stress 300.000 MPa \
+             (3.000e8 Pa), safety factor 0.800"
+        );
+        assert_eq!(worst.tone, RowTone::Error);
+        assert_eq!(failure_row(&rows, "Min safety factor").value, "0.800");
+        assert_eq!(
+            failure_row(&rows, "Required safety factor").value,
+            "1.500"
+        );
+        let verdict = failure_row(&rows, "Acceptance verdict");
+        assert!(verdict.value.starts_with("NOT ACCEPTED"), "{rows:?}");
+        assert_eq!(verdict.tone, RowTone::Error);
+        let over = failure_row(&rows, "At/over allowable");
+        assert!(over.value.starts_with("2 of 3"), "{rows:?}");
+        assert_eq!(over.tone, RowTone::Error);
+        let rejected = failure_row(&rows, "Rejected elements");
+        assert!(rejected.value.starts_with("2 of 3"), "{rows:?}");
+        assert_eq!(rejected.tone, RowTone::Error);
+        assert!(
+            rows.iter().all(|r| r.label != "Non-finite values"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn failure_summary_empty_elements_invents_no_worst() {
+        let rep = failure_report(Vec::new(), None, None, None);
+        let rows = failure_summary_rows(Some(&rep));
+        assert_eq!(failure_row(&rows, "Elements assessed").value, "0 element(s)");
+        let worst = failure_row(&rows, "Worst element");
+        assert!(worst.value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(worst.value.contains("none is invented"), "{rows:?}");
+        assert_eq!(worst.tone, RowTone::Warning);
+        assert!(
+            rows.iter().all(|r| !r.value.contains("element 0,")),
+            "no worst element may be invented: {rows:?}"
+        );
+        let over = failure_row(&rows, "At/over allowable");
+        assert!(over.value.starts_with("0 of 0"), "{rows:?}");
+        // No per-element verdicts exist, so no rejected count is shown.
+        assert!(
+            rows.iter().all(|r| r.label != "Rejected elements"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn failure_summary_nonfinite_excluded_counted_never_rendered() {
+        // Element 1's NaN utilisation is excluded from the worst pick;
+        // element 2 (utilisation 0.95) is worst, but its governing
+        // stress is non-finite and renders unavailable. Two elements
+        // carry a non-finite utilisation and/or governing stress.
+        let rep = failure_report(
+            vec![
+                failure_element(1, f64::NAN, 100.0e6, None, None),
+                failure_element(2, 0.95, f64::INFINITY, Some(1.053), None),
+                failure_element(3, 0.9, 225.0e6, Some(1.111), None),
+            ],
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            None,
+        );
+        let rows = failure_summary_rows(Some(&rep));
+        let worst = failure_row(&rows, "Worst element");
+        assert!(worst.value.starts_with("element 2,"), "{rows:?}");
+        assert!(worst.value.contains("utilisation 0.9500"), "{rows:?}");
+        assert!(
+            worst.value.contains("governing stress unavailable (non-finite"),
+            "{rows:?}"
+        );
+        assert!(worst.value.contains("safety factor 1.053"), "{rows:?}");
+        let non_finite = failure_row(&rows, "Non-finite values");
+        assert!(non_finite.value.starts_with("2 element(s)"), "{rows:?}");
+        assert_eq!(non_finite.tone, RowTone::Error);
+        // Non-finite report-level factors render unavailable too.
+        assert!(
+            failure_row(&rows, "Min safety factor")
+                .value
+                .contains("unavailable — non-finite"),
+            "{rows:?}"
+        );
+        assert!(
+            failure_row(&rows, "Required safety factor")
+                .value
+                .contains("unavailable — non-finite"),
+            "{rows:?}"
+        );
+        let joined = rows
+            .iter()
+            .map(|r| r.value.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined.contains("NaN"), "{joined}");
+        assert!(!joined.contains("inf"), "{joined}");
+    }
+
+    #[test]
+    fn failure_summary_verdict_tones_and_missing_policy() {
+        // Accepted: verdict Ok, rejected count present and zero.
+        let rep = failure_report(
+            vec![failure_element(4, 0.5, 125.0e6, Some(2.0), Some(true))],
+            Some(2.0),
+            Some(1.5),
+            Some(true),
+        );
+        let rows = failure_summary_rows(Some(&rep));
+        let verdict = failure_row(&rows, "Acceptance verdict");
+        assert!(verdict.value.starts_with("ACCEPTED"), "{rows:?}");
+        assert_eq!(verdict.tone, RowTone::Ok);
+        let rejected = failure_row(&rows, "Rejected elements");
+        assert!(rejected.value.starts_with("0 of 1"), "{rows:?}");
+        assert_eq!(rejected.tone, RowTone::Ok);
+        assert_eq!(failure_row(&rows, "At/over allowable").tone, RowTone::Ok);
+
+        // No policy threshold: no verdict, no rejected count, and the
+        // required factor says none was stated.
+        let rep = failure_report(
+            vec![failure_element(4, 0.5, 125.0e6, Some(2.0), None)],
+            Some(2.0),
+            None,
+            None,
+        );
+        let rows = failure_summary_rows(Some(&rep));
+        let verdict = failure_row(&rows, "Acceptance verdict");
+        assert!(verdict.value.contains("no verdict"), "{rows:?}");
+        assert!(
+            verdict.value.contains("without a policy threshold"),
+            "{rows:?}"
+        );
+        assert_eq!(verdict.tone, RowTone::Neutral);
+        assert!(
+            failure_row(&rows, "Required safety factor")
+                .value
+                .contains("no required safety factor"),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().all(|r| r.label != "Rejected elements"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn failure_summary_min_safety_factor_none_is_unavailable() {
+        // Zero utilisation: no safety factor recorded anywhere, so the
+        // minimum is unavailable — never fabricated — and with a
+        // required factor stated but no finite minimum there is still
+        // no overall verdict.
+        let rep = failure_report(
+            vec![failure_element(6, 0.0, 0.0, None, None)],
+            None,
+            Some(1.5),
+            None,
+        );
+        let rows = failure_summary_rows(Some(&rep));
+        let min_sf = failure_row(&rows, "Min safety factor");
+        assert!(
+            min_sf
+                .value
+                .contains("unavailable — no finite minimum / no stress demand"),
+            "{rows:?}"
+        );
+        assert_eq!(min_sf.tone, RowTone::Neutral);
+        let worst = failure_row(&rows, "Worst element");
+        assert!(worst.value.starts_with("element 6,"), "{rows:?}");
+        assert!(
+            worst.value.contains("safety factor unavailable (none recorded"),
+            "{rows:?}"
+        );
+        let verdict = failure_row(&rows, "Acceptance verdict");
+        assert!(verdict.value.contains("no verdict recorded"), "{rows:?}");
+        assert_eq!(verdict.tone, RowTone::Neutral);
     }
 }
