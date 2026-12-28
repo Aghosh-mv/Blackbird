@@ -2933,6 +2933,23 @@ impl CadPanelState {
                     .collect();
                     draw_display_rows(ui, &rows, t);
                 });
+            // Failure assessment embedded in the loaded results, read
+            // as recorded; the one-line summary above stays. With
+            // nothing loaded the section still shows, as explicit
+            // UNAVAILABLE.
+            ui.separator();
+            egui::CollapsingHeader::new("Failure assessment")
+                .id_salt("failure_assessment_loaded_results")
+                .default_open(true)
+                .show(ui, |ui| {
+                    draw_display_rows(
+                        ui,
+                        &crate::cad_rows::failure_summary_rows(
+                            self.loaded_results.as_ref().map(|res| &res.failure),
+                        ),
+                        t,
+                    );
+                });
             ui.add_space(4.0);
             ui.small("Note: Independent CalculiX (ccx) verification is not yet executed on hosts without ccx.");
         });
