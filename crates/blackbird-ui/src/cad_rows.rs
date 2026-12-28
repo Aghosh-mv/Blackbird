@@ -6,7 +6,8 @@
 //! Pure row models for CAD topology blockers and result
 //! equilibrium/provenance/mesh-provenance/mesh-quality/stress-singularity/
 //! peak-stress-growth/mesh-study-convergence/failure-summary/
-//! face-binding-audit/run-receipt display (PLAN_55 rank 3, PLAN_12H
+//! face-binding-audit/run-receipt/result-field display (PLAN_55
+//! rank 3, PLAN_12H
 //! §10.1, §10.2, §10.5).
 //!
 //! Rendering lives in `cad_panel`; everything here is headless-testable
@@ -1605,6 +1606,338 @@ pub fn run_receipt_rows(
                 ));
             }
         }
+    }
+    rows
+}
+
+/// One resultant vector for display, or unavailable when any
+/// component is non-finite (never rendered as NaN/inf).
+fn resultant_text(v: [f64; 3], unit: &str) -> (String, RowTone) {
+    if v.iter().all(|c| c.is_finite()) {
+        (
+            format!("[{:.6e}, {:.6e}, {:.6e}] {unit}", v[0], v[1], v[2]),
+            RowTone::Neutral,
+        )
+    } else {
+        (
+            "unavailable (non-finite component recorded); not rendered as a number".to_string(),
+            RowTone::Warning,
+        )
+    }
+}
+
+/// Result-field rows (PLAN_55 P3) from the [`StructResults`] embedded
+/// in loaded workflow results, cross-checked against the stored
+/// fields themselves and, when supplied, the embedded scene `mesh`.
+/// `None` (nothing loaded) is a single UNAVAILABLE row.
+///
+/// Producers derive the headline maxima from the fields exactly
+/// (displacement magnitude folded from `0.0`, von Mises and
+/// `|axial|` likewise; the load-path ranking is a stable sort by
+/// descending von Mises, top five), and serde round-trips `f64`
+/// exactly, so every recomputation here must agree bit-for-bit: a
+/// mismatch names the field and both values instead of presenting
+/// the stored maximum as field-backed. Empty fields make the
+/// field-derived maximum UNAVAILABLE (the stored value is then
+/// unverified, never back-filled), field sizes that disagree with
+/// the mesh warn, non-finite field entries are counted and never
+/// rendered, and an absent yield safety factor stays UNAVAILABLE.
+pub fn result_field_rows(
+    results: Option<&StructResults>,
+    mesh: Option<&StructMesh>,
+) -> Vec<DisplayRow> {
+    let Some(r) = results else {
+        return vec![row(
+            "Result fields",
+            "UNAVAILABLE — no results loaded; field sizes, headline maxima \
+             and load path are not assumed.",
+            RowTone::Warning,
+        )];
+    };
+    let mut rows = Vec::new();
+
+    // Field sizes against the embedded mesh.
+    let sizes = format!(
+        "{} nodal displacement entries, {} element stress entries",
+        r.nodal_displacements_m.len(),
+        r.element_stresses.len()
+    );
+    match mesh {
+        Some(m)
+            if r.nodal_displacements_m.len() == m.nodes.len()
+                && r.element_stresses.len() == m.elements.len() =>
+        {
+            rows.push(row(
+                "Field sizes",
+                format!(
+                    "{sizes}; mesh has {} nodes, {} elements — sizes match",
+                    m.nodes.len(),
+                    m.elements.len()
+                ),
+                RowTone::Ok,
+            ));
+        }
+        Some(m) => rows.push(row(
+            "Field sizes",
+            format!(
+                "{sizes}; MISMATCH — mesh has {} nodes, {} elements, so the \
+                 fields do not belong to this mesh (or were truncated)",
+                m.nodes.len(),
+                m.elements.len()
+            ),
+            RowTone::Warning,
+        )),
+        None => rows.push(row(
+            "Field sizes",
+            format!(
+                "{sizes}; mesh UNAVAILABLE — sizes cannot be checked against \
+                 a mesh, agreement is not assumed"
+            ),
+            RowTone::Warning,
+        )),
+    }
+
+    // Non-finite entries, counted across every stored field value.
+    let nonfinite_disp = r
+        .nodal_displacements_m
+        .iter()
+        .flat_map(|u| u.iter())
+        .filter(|c| !c.is_finite())
+        .count();
+    let nonfinite_stress = r
+        .element_stresses
+        .iter()
+        .flat_map(|e| {
+            [
+                e.axial_strain,
+                e.axial_stress_pa,
+                e.von_mises_pa,
+                e.tresca_pa,
+            ]
+            .into_iter()
+            .chain(e.principal_stresses_pa)
+            .chain(e.voigt_stress_pa)
+        })
+        .filter(|c| !c.is_finite())
+        .count();
+    if nonfinite_disp + nonfinite_stress == 0 {
+        rows.push(row(
+            "Field finiteness",
+            "all stored displacement and stress values are finite",
+            RowTone::Ok,
+        ));
+    } else {
+        rows.push(row(
+            "Field finiteness",
+            format!(
+                "INVALID — {nonfinite_disp} non-finite displacement \
+                 component(s), {nonfinite_stress} non-finite stress \
+                 value(s); maxima below exclude them and must not be \
+                 read as complete"
+            ),
+            RowTone::Warning,
+        ));
+    }
+
+    // Headline maxima, stored vs field-derived, exact agreement.
+    let magnitude = |u: [f64; 3]| (u[0].powi(2) + u[1].powi(2) + u[2].powi(2)).sqrt();
+    let field_disp = r
+        .nodal_displacements_m
+        .iter()
+        .enumerate()
+        .filter(|(_, u)| u.iter().all(|c| c.is_finite()))
+        .fold(None::<(usize, f64)>, |best, (i, u)| {
+            let m = magnitude(*u);
+            match best {
+                Some((_, b)) if b >= m => best,
+                _ => Some((i, m)),
+            }
+        });
+    let maximum_row = |label: &str,
+                       stored: f64,
+                       field: Option<(String, f64)>,
+                       scale: f64,
+                       decimals: usize,
+                       unit: &str,
+                       si_unit: &str|
+     -> DisplayRow {
+        let (stored_text, stored_tone) =
+            receipt_maximum_text(stored, scale, decimals, unit, si_unit);
+        match field {
+            None => row(
+                label,
+                format!(
+                    "stored {stored_text}; field-derived UNAVAILABLE — the \
+                     field is empty or wholly non-finite, so the stored \
+                     maximum is unverified"
+                ),
+                RowTone::Warning,
+            ),
+            Some((where_, derived)) => {
+                let (derived_text, _) =
+                    receipt_maximum_text(derived, scale, decimals, unit, si_unit);
+                if stored == derived {
+                    row(
+                        label,
+                        format!(
+                            "{stored_text} at {where_} — matches the stored \
+                             field exactly"
+                        ),
+                        stored_tone,
+                    )
+                } else {
+                    row(
+                        label,
+                        format!(
+                            "MISMATCH — stored {stored_text} vs field-derived \
+                             {derived_text} at {where_}; producers derive \
+                             this maximum from the field exactly, so one \
+                             was edited or grafted from another run"
+                        ),
+                        RowTone::Warning,
+                    )
+                }
+            }
+        }
+    };
+    rows.push(maximum_row(
+        "Max displacement (field)",
+        r.max_displacement_m,
+        field_disp.map(|(i, m)| (format!("node entry {i}"), m.max(0.0))),
+        1e3,
+        4,
+        "mm",
+        "m",
+    ));
+    let field_peak = |pick: fn(&blackbird_structures::recover::ElementStressResult) -> f64| {
+        r.element_stresses
+            .iter()
+            .filter(|e| pick(e).is_finite())
+            .fold(None::<(usize, f64)>, |best, e| {
+                let v = pick(e);
+                match best {
+                    Some((_, b)) if b >= v => best,
+                    _ => Some((e.element_id, v)),
+                }
+            })
+            .map(|(id, v)| {
+                if v < 0.0 {
+                    // Producers fold from 0.0, so an all-negative
+                    // field derives 0 at no element.
+                    (
+                        "no element (every recorded value is negative)".to_string(),
+                        0.0,
+                    )
+                } else {
+                    (format!("element {id}"), v)
+                }
+            })
+    };
+    rows.push(maximum_row(
+        "Max von Mises (field)",
+        r.max_von_mises_pa,
+        field_peak(|e| e.von_mises_pa),
+        1e-6,
+        3,
+        "MPa",
+        "Pa",
+    ));
+    rows.push(maximum_row(
+        "Max abs axial stress (field)",
+        r.max_abs_axial_stress_pa,
+        field_peak(|e| e.axial_stress_pa.abs()),
+        1e-6,
+        3,
+        "MPa",
+        "Pa",
+    ));
+
+    // Yield safety factor: absent stays absent.
+    match r.min_safety_factor_yield {
+        Some(fos) if fos.is_finite() && fos > 0.0 => rows.push(row(
+            "Min safety factor (yield)",
+            format!("{fos:.4}"),
+            RowTone::Neutral,
+        )),
+        Some(_) => rows.push(row(
+            "Min safety factor (yield)",
+            "INVALID — recorded value is non-finite or non-positive; not \
+             rendered as a factor of safety",
+            RowTone::Warning,
+        )),
+        None => rows.push(row(
+            "Min safety factor (yield)",
+            "UNAVAILABLE — none recorded (no strength block, or zero peak \
+             stress); not assumed",
+            RowTone::Warning,
+        )),
+    }
+
+    // Resultants as recorded (equilibrium rows show only the
+    // normalised residuals).
+    for (label, v, unit) in [
+        ("Reaction sum", r.reaction_sum_n, "N"),
+        ("Applied load sum", r.applied_load_sum_n, "N"),
+        ("Reaction moment sum", r.reaction_moment_sum_nm, "N·m"),
+        (
+            "Applied load moment sum",
+            r.applied_load_moment_sum_nm,
+            "N·m",
+        ),
+    ] {
+        let (text, tone) = resultant_text(v, unit);
+        rows.push(row(label, text, tone));
+    }
+
+    // Load path as recorded, cross-checked against the ranking the
+    // producers derive from the element stresses.
+    let mut ranked: Vec<(usize, f64)> = r
+        .element_stresses
+        .iter()
+        .map(|e| (e.element_id, e.von_mises_pa))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let expected_top: Vec<usize> = ranked.iter().take(5).map(|x| x.0).collect();
+    let (peak_text, _) = receipt_maximum_text(r.load_path.peak_von_mises_pa, 1e-6, 3, "MPa", "Pa");
+    if r.load_path.top_element_ids == expected_top
+        && r.load_path.peak_von_mises_pa == r.max_von_mises_pa
+    {
+        rows.push(row(
+            "Load path",
+            format!(
+                "top elements {:?}, peak {peak_text} — matches the stored \
+                 element stresses exactly",
+                r.load_path.top_element_ids
+            ),
+            RowTone::Neutral,
+        ));
+    } else {
+        rows.push(row(
+            "Load path",
+            format!(
+                "MISMATCH — recorded top elements {:?}, peak {peak_text}; \
+                 the stored element stresses rank {:?} with stored max von \
+                 Mises {:.3} MPa, so the load path was edited or grafted \
+                 from another run",
+                r.load_path.top_element_ids,
+                expected_top,
+                r.max_von_mises_pa * 1e-6
+            ),
+            RowTone::Warning,
+        ));
+    }
+    if r.load_path.summary.trim().is_empty() {
+        rows.push(row(
+            "Load path summary",
+            "UNAVAILABLE — recorded summary is empty; not reconstructed",
+            RowTone::Warning,
+        ));
+    } else {
+        rows.push(row(
+            "Load path summary",
+            r.load_path.summary.clone(),
+            RowTone::Neutral,
+        ));
     }
     rows
 }
@@ -3838,5 +4171,207 @@ mod tests {
             "{rows:?}"
         );
         assert_eq!(cross_check.tone, RowTone::Warning);
+    }
+
+    fn field_results() -> StructResults {
+        use blackbird_structures::recover::ElementStressResult;
+        let stress = |element_id: usize, axial: f64, von_mises: f64| ElementStressResult {
+            element_id,
+            axial_strain: 0.0,
+            axial_stress_pa: axial,
+            von_mises_pa: von_mises,
+            principal_stresses_pa: [0.0; 3],
+            tresca_pa: von_mises,
+            voigt_stress_pa: [axial, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        StructResults {
+            nodal_displacements_m: vec![[0.00125, 0.0, 0.0], [0.0, 0.0005, 0.0]],
+            element_stresses: vec![stress(7, -12.5e6, 25.0e6), stress(3, 5.0e6, 10.0e6)],
+            reaction_sum_n: [0.0, 100.0, 0.0],
+            applied_load_sum_n: [0.0, -100.0, 0.0],
+            load_path: blackbird_structures::recover::LoadPathSummary {
+                top_element_ids: vec![7, 3],
+                peak_von_mises_pa: 25.0e6,
+                summary: "peak von Mises 25.000 MPa; primary load path carried \
+                          by elements [7, 3]"
+                    .into(),
+            },
+            ..run_results()
+        }
+    }
+
+    fn field_mesh(nodes: usize, elements: usize) -> StructMesh {
+        use blackbird_structures::{ElementKind, ElementRecord};
+        StructMesh {
+            nodes: vec![[0.0; 3]; nodes],
+            elements: (0..elements)
+                .map(|id| ElementRecord {
+                    id,
+                    kind: ElementKind::Tet4,
+                    nodes: vec![0, 1, 2, 3],
+                    physical_tag: None,
+                })
+                .collect(),
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        }
+    }
+
+    #[test]
+    fn result_field_none_is_single_unavailable_row() {
+        let rows = result_field_rows(None, Some(&field_mesh(2, 2)));
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].label, "Result fields");
+        assert!(rows[0].value.contains("UNAVAILABLE"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn result_field_full_match_rows_are_complete() {
+        // Hand-computed: node entry 0 magnitude 0.00125 m = 1.2500 mm;
+        // element 7 von Mises 25 MPa, |axial| 12.5 MPa.
+        let rows = result_field_rows(Some(&field_results()), Some(&field_mesh(2, 2)));
+        let sizes = receipt_row(&rows, "Field sizes");
+        assert!(sizes.value.contains("sizes match"), "{rows:?}");
+        assert_eq!(sizes.tone, RowTone::Ok);
+        assert_eq!(receipt_row(&rows, "Field finiteness").tone, RowTone::Ok);
+        assert_eq!(
+            receipt_row(&rows, "Max displacement (field)").value,
+            "1.2500 mm (1.250e-3 m) at node entry 0 — matches the stored \
+             field exactly"
+        );
+        assert_eq!(
+            receipt_row(&rows, "Max von Mises (field)").value,
+            "25.000 MPa (2.500e7 Pa) at element 7 — matches the stored \
+             field exactly"
+        );
+        assert_eq!(
+            receipt_row(&rows, "Max abs axial stress (field)").value,
+            "12.500 MPa (1.250e7 Pa) at element 7 — matches the stored \
+             field exactly"
+        );
+        assert_eq!(
+            receipt_row(&rows, "Min safety factor (yield)").value,
+            "2.0000"
+        );
+        assert_eq!(
+            receipt_row(&rows, "Reaction sum").value,
+            "[0.000000e0, 1.000000e2, 0.000000e0] N"
+        );
+        assert_eq!(
+            receipt_row(&rows, "Applied load sum").value,
+            "[0.000000e0, -1.000000e2, 0.000000e0] N"
+        );
+        let load_path = receipt_row(&rows, "Load path");
+        assert!(load_path.value.contains("top elements [7, 3]"), "{rows:?}");
+        assert!(load_path.value.contains("matches"), "{rows:?}");
+        assert!(
+            rows.iter().all(|r| r.tone != RowTone::Warning),
+            "complete matching fields warn about nothing: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn result_field_mismatch_per_maximum_names_both_values() {
+        let mut results = field_results();
+        results.max_von_mises_pa = 30.0e6;
+        let rows = result_field_rows(Some(&results), Some(&field_mesh(2, 2)));
+        let von = receipt_row(&rows, "Max von Mises (field)");
+        assert!(von.value.starts_with("MISMATCH"), "{rows:?}");
+        assert!(von.value.contains("30.000 MPa"), "{rows:?}");
+        assert!(von.value.contains("25.000 MPa"), "{rows:?}");
+        assert_eq!(von.tone, RowTone::Warning);
+        // The load-path peak no longer equals the stored maximum.
+        assert!(
+            receipt_row(&rows, "Load path")
+                .value
+                .starts_with("MISMATCH"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn result_field_empty_fields_leave_maxima_unverified() {
+        let rows = result_field_rows(Some(&run_results()), Some(&field_mesh(0, 0)));
+        for label in [
+            "Max displacement (field)",
+            "Max von Mises (field)",
+            "Max abs axial stress (field)",
+        ] {
+            let r = receipt_row(&rows, label);
+            assert!(r.value.contains("UNAVAILABLE"), "{label}: {rows:?}");
+            assert!(r.value.contains("unverified"), "{label}: {rows:?}");
+            assert_eq!(r.tone, RowTone::Warning);
+        }
+        assert!(
+            receipt_row(&rows, "Load path summary")
+                .value
+                .contains("UNAVAILABLE"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn result_field_size_mismatch_and_missing_mesh_warn() {
+        let rows = result_field_rows(Some(&field_results()), Some(&field_mesh(3, 2)));
+        let sizes = receipt_row(&rows, "Field sizes");
+        assert!(sizes.value.contains("MISMATCH"), "{rows:?}");
+        assert!(sizes.value.contains("3 nodes"), "{rows:?}");
+        assert_eq!(sizes.tone, RowTone::Warning);
+
+        let rows = result_field_rows(Some(&field_results()), None);
+        let sizes = receipt_row(&rows, "Field sizes");
+        assert!(sizes.value.contains("UNAVAILABLE"), "{rows:?}");
+        assert_eq!(sizes.tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn result_field_nonfinite_entries_counted_never_rendered() {
+        let mut results = field_results();
+        results.nodal_displacements_m[1][0] = f64::NAN;
+        results.element_stresses[1].von_mises_pa = f64::INFINITY;
+        results.reaction_sum_n[0] = f64::NAN;
+        let rows = result_field_rows(Some(&results), Some(&field_mesh(2, 2)));
+        let finiteness = receipt_row(&rows, "Field finiteness");
+        assert!(finiteness.value.contains("INVALID"), "{rows:?}");
+        assert!(
+            finiteness.value.contains("1 non-finite displacement"),
+            "{rows:?}"
+        );
+        assert!(finiteness.value.contains("1 non-finite stress"), "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|r| !r.value.contains("NaN") && !r.value.contains("inf")),
+            "non-finite values must never render: {rows:?}"
+        );
+        assert_eq!(receipt_row(&rows, "Reaction sum").tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn result_field_absent_or_invalid_safety_factor_not_assumed() {
+        let mut results = field_results();
+        results.min_safety_factor_yield = None;
+        let rows = result_field_rows(Some(&results), Some(&field_mesh(2, 2)));
+        let fos = receipt_row(&rows, "Min safety factor (yield)");
+        assert!(fos.value.contains("UNAVAILABLE"), "{rows:?}");
+        assert_eq!(fos.tone, RowTone::Warning);
+
+        results.min_safety_factor_yield = Some(-1.0);
+        let rows = result_field_rows(Some(&results), Some(&field_mesh(2, 2)));
+        let fos = receipt_row(&rows, "Min safety factor (yield)");
+        assert!(fos.value.contains("INVALID"), "{rows:?}");
+        assert_eq!(fos.tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn result_field_load_path_ranking_mismatch_warns() {
+        let mut results = field_results();
+        results.load_path.top_element_ids = vec![3, 7];
+        let rows = result_field_rows(Some(&results), Some(&field_mesh(2, 2)));
+        let load_path = receipt_row(&rows, "Load path");
+        assert!(load_path.value.starts_with("MISMATCH"), "{rows:?}");
+        assert!(load_path.value.contains("[3, 7]"), "{rows:?}");
+        assert!(load_path.value.contains("[7, 3]"), "{rows:?}");
+        assert_eq!(load_path.tone, RowTone::Warning);
     }
 }
