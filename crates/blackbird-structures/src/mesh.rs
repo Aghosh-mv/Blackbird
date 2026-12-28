@@ -277,6 +277,19 @@ pub const MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN: f64 = 0.2;
 ///   statistics (counted via `degenerate_count` / `nonfinite_count`
 ///   instead), so the report never carries a NaN here. Values below
 ///   [`MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN`] only warn.
+/// - Line-element length statistics are over the lengths (the element
+///   measure) of measured (well-formed, finite) Bar2/Beam2 elements.
+///   Degenerate zero-length lines are included, mirroring the measured
+///   surface/volume statistics (whose minimum area/volume can likewise
+///   be 0), so the minimum can be 0 and `shortest_line_element_id`
+///   names such an element; it is also counted in `degenerate_count`.
+///   Malformed and non-finite lines are excluded from every statistic
+///   (counted in `malformed_count` / `nonfinite_count` instead).
+///   `longest_line_element_id` / `shortest_line_element_id` are the
+///   first elements attaining the maximum/minimum on ties. Length
+///   alone says nothing about slenderness or buckling without the
+///   cross-section, so no warning threshold is invented for it and
+///   [`StructMesh::validate`] is untouched by these statistics.
 /// - `characteristic_size_m` is `h = (total_positive_volume_m3 /
 ///   volume_element_count)^(1/3)`, `None` when there is no positive
 ///   volume. It is a single global isotropic size: it assumes the
@@ -367,6 +380,22 @@ pub struct MeshQualityReport {
     /// [`MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN`] (warning only).
     #[serde(default)]
     pub poor_quad4_scaled_jacobian_count: usize,
+    /// Measured (well-formed, finite) Bar2/Beam2 elements, including
+    /// degenerate zero-length lines (length 0).
+    #[serde(default)]
+    pub line_element_count: usize,
+    #[serde(default)]
+    pub min_line_length_m: Option<f64>,
+    #[serde(default)]
+    pub max_line_length_m: Option<f64>,
+    #[serde(default)]
+    pub mean_line_length_m: Option<f64>,
+    /// Bar2/Beam2 element id with the longest length (first on ties).
+    #[serde(default)]
+    pub longest_line_element_id: Option<usize>,
+    /// Bar2/Beam2 element id with the shortest length (first on ties).
+    #[serde(default)]
+    pub shortest_line_element_id: Option<usize>,
     pub degenerate_count: usize,
     pub inverted_count: usize,
     pub nonfinite_count: usize,
@@ -600,6 +629,7 @@ impl StructMesh {
         let mut hex8_sj = StatAccum::default();
         let mut tri_q = StatAccum::default();
         let mut quad4_sj = StatAccum::default();
+        let mut line_lengths = StatAccum::default();
 
         for el in &self.elements {
             *report
@@ -657,6 +687,26 @@ impl StructMesh {
             } else if matches!(el.kind, ElementKind::Tri3 | ElementKind::Quad4) {
                 report.surface_element_count += 1;
                 areas.push(measure);
+            } else if matches!(el.kind, ElementKind::Bar2 | ElementKind::Beam2) {
+                // The measure is the line length. Degenerate
+                // zero-length lines stay in the statistics (minimum
+                // 0), mirroring measured surface/volume elements;
+                // they are also counted degenerate above.
+                if report
+                    .min_line_length_m
+                    .is_none_or(|current_min| measure < current_min)
+                {
+                    report.shortest_line_element_id = Some(el.id);
+                }
+                if report
+                    .max_line_length_m
+                    .is_none_or(|current_max| measure > current_max)
+                {
+                    report.longest_line_element_id = Some(el.id);
+                }
+                line_lengths.push(measure);
+                report.min_line_length_m = line_lengths.min();
+                report.max_line_length_m = line_lengths.max();
             }
 
             // Aspect ratio: Bar2/Beam2 have no edges here and are
@@ -778,6 +828,10 @@ impl StructMesh {
         report.quad4_scaled_jacobian_measured_count = quad4_sj.count;
         report.quad4_scaled_jacobian_min = quad4_sj.min();
         report.quad4_scaled_jacobian_mean = quad4_sj.mean();
+        report.line_element_count = line_lengths.count;
+        report.min_line_length_m = line_lengths.min();
+        report.max_line_length_m = line_lengths.max();
+        report.mean_line_length_m = line_lengths.mean();
 
         if report.total_positive_volume_m3 > 0.0 && report.volume_element_count > 0 {
             report.characteristic_size_m = Some(
@@ -2805,6 +2859,195 @@ $EndElements
     }
 
     #[test]
+    fn quality_line_lengths_hand_computed_with_first_id_on_ties() {
+        // Bar2 (0,0,0)->(3,4,0) has length 5 (3-4-5 triangle), Beam2
+        // (0,0,0)->(0,0,2) has length 2, and a second Bar2 of length 5
+        // ties for longest: the first id wins. Mean = (5+2+5)/3 = 4.
+        let mesh = StructMesh {
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [3.0, 4.0, 0.0],
+                [0.0, 0.0, 2.0],
+                [5.0, 0.0, 0.0],
+            ],
+            elements: vec![
+                ElementRecord {
+                    id: 10,
+                    kind: ElementKind::Bar2,
+                    nodes: vec![0, 1],
+                    physical_tag: None,
+                },
+                ElementRecord {
+                    id: 11,
+                    kind: ElementKind::Beam2,
+                    nodes: vec![0, 2],
+                    physical_tag: None,
+                },
+                ElementRecord {
+                    id: 12,
+                    kind: ElementKind::Bar2,
+                    nodes: vec![0, 3],
+                    physical_tag: None,
+                },
+            ],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let rep = mesh.quality_report();
+        assert_eq!(rep.line_element_count, 3);
+        assert_eq!(rep.min_line_length_m, Some(2.0));
+        assert_eq!(rep.max_line_length_m, Some(5.0));
+        assert_eq!(rep.mean_line_length_m, Some(4.0));
+        assert_eq!(rep.longest_line_element_id, Some(10), "first on ties");
+        assert_eq!(rep.shortest_line_element_id, Some(11));
+        assert_eq!(rep.degenerate_count, 0);
+        assert_eq!(rep.aspect_measured_count, 0, "lines have no aspect ratio");
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    }
+
+    #[test]
+    fn quality_line_zero_length_degenerate_is_measured() {
+        // A zero-length Bar2 (both ends on one node) is degenerate,
+        // but like a measured degenerate surface/volume element it
+        // stays in the length statistics: minimum 0, named by the
+        // shortest id. Mean = (0 + 2) / 2 = 1. validate() is
+        // untouched and still refuses it.
+        let mesh = StructMesh {
+            nodes: vec![[1.0, 1.0, 1.0], [1.0, 1.0, 3.0]],
+            elements: vec![
+                ElementRecord {
+                    id: 20,
+                    kind: ElementKind::Bar2,
+                    nodes: vec![0, 0],
+                    physical_tag: None,
+                },
+                ElementRecord {
+                    id: 21,
+                    kind: ElementKind::Beam2,
+                    nodes: vec![0, 1],
+                    physical_tag: None,
+                },
+            ],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        assert!(!mesh.validate().valid, "zero-length line is refused");
+        let rep = mesh.quality_report();
+        assert_eq!(rep.line_element_count, 2);
+        assert_eq!(rep.min_line_length_m, Some(0.0));
+        assert_eq!(rep.max_line_length_m, Some(2.0));
+        assert_eq!(rep.mean_line_length_m, Some(1.0));
+        assert_eq!(rep.shortest_line_element_id, Some(20));
+        assert_eq!(rep.longest_line_element_id, Some(21));
+        assert_eq!(rep.degenerate_count, 1);
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("degenerate")),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn quality_line_malformed_and_nonfinite_excluded() {
+        // Only the well-formed finite Bar2 of length 3 is measured.
+        // A one-node Bar2 and an out-of-range Beam2 are malformed; a
+        // Beam2 touching a NaN node is non-finite. All three still
+        // appear in element_counts_by_kind.
+        let mesh = StructMesh {
+            nodes: vec![[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [f64::NAN, 0.0, 0.0]],
+            elements: vec![
+                ElementRecord {
+                    id: 30,
+                    kind: ElementKind::Bar2,
+                    nodes: vec![0, 1],
+                    physical_tag: None,
+                },
+                ElementRecord {
+                    id: 31,
+                    kind: ElementKind::Bar2,
+                    nodes: vec![0],
+                    physical_tag: None,
+                },
+                ElementRecord {
+                    id: 32,
+                    kind: ElementKind::Beam2,
+                    nodes: vec![0, 99],
+                    physical_tag: None,
+                },
+                ElementRecord {
+                    id: 33,
+                    kind: ElementKind::Beam2,
+                    nodes: vec![0, 2],
+                    physical_tag: None,
+                },
+            ],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let rep = mesh.quality_report();
+        assert_eq!(rep.line_element_count, 1);
+        assert_eq!(rep.min_line_length_m, Some(3.0));
+        assert_eq!(rep.max_line_length_m, Some(3.0));
+        assert_eq!(rep.mean_line_length_m, Some(3.0));
+        assert_eq!(rep.longest_line_element_id, Some(30));
+        assert_eq!(rep.shortest_line_element_id, Some(30));
+        assert_eq!(rep.malformed_count, 2);
+        assert_eq!(rep.nonfinite_count, 1);
+        assert_eq!(rep.element_counts_by_kind.get("bar2"), Some(&2));
+        assert_eq!(rep.element_counts_by_kind.get("beam2"), Some(&2));
+        assert!(!serde_json::to_string(&rep).unwrap().contains("NaN"));
+    }
+
+    #[test]
+    fn quality_line_no_line_elements_and_old_json_without_fields_loads() {
+        // No Bar2/Beam2 at all: count 0 and every length field None.
+        let rep =
+            tri_mesh(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]).quality_report();
+        assert_eq!(rep.line_element_count, 0);
+        assert!(rep.min_line_length_m.is_none());
+        assert!(rep.max_line_length_m.is_none());
+        assert!(rep.mean_line_length_m.is_none());
+        assert!(rep.longest_line_element_id.is_none());
+        assert!(rep.shortest_line_element_id.is_none());
+
+        // A report written before the line fields existed must load
+        // with them defaulted (unmeasured), not fail.
+        let mesh = StructMesh {
+            nodes: vec![[0.0, 0.0, 0.0], [3.0, 4.0, 0.0]],
+            elements: vec![ElementRecord {
+                id: 40,
+                kind: ElementKind::Bar2,
+                nodes: vec![0, 1],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let rep = mesh.quality_report();
+        assert_eq!(rep.max_line_length_m, Some(5.0));
+        let mut value = serde_json::to_value(&rep).unwrap();
+        let object = value.as_object_mut().unwrap();
+        for field in [
+            "line_element_count",
+            "min_line_length_m",
+            "max_line_length_m",
+            "mean_line_length_m",
+            "longest_line_element_id",
+            "shortest_line_element_id",
+        ] {
+            assert!(object.remove(field).is_some(), "field {field} present");
+        }
+        let back: MeshQualityReport = serde_json::from_value(value).unwrap();
+        assert_eq!(back.line_element_count, 0);
+        assert!(back.min_line_length_m.is_none());
+        assert!(back.max_line_length_m.is_none());
+        assert!(back.mean_line_length_m.is_none());
+        assert!(back.longest_line_element_id.is_none());
+        assert!(back.shortest_line_element_id.is_none());
+        assert_eq!(back.node_count, rep.node_count);
+    }
+
+    #[test]
     fn quality_surface_areas_and_empty_mesh() {
         // 3-4-5 triangle (area 6, aspect 5/3) plus unit square quad
         // (area 1, aspect 1): mean area 3.5.
@@ -2864,6 +3107,12 @@ $EndElements
         assert!(empty.tri_quality_min.is_none());
         assert_eq!(empty.quad4_scaled_jacobian_measured_count, 0);
         assert!(empty.quad4_scaled_jacobian_min.is_none());
+        assert_eq!(empty.line_element_count, 0);
+        assert!(empty.min_line_length_m.is_none());
+        assert!(empty.max_line_length_m.is_none());
+        assert!(empty.mean_line_length_m.is_none());
+        assert!(empty.longest_line_element_id.is_none());
+        assert!(empty.shortest_line_element_id.is_none());
         assert!(empty.characteristic_size_m.is_none());
         assert_eq!(empty.degenerate_count, 0);
         assert!(empty.warnings.is_empty());
