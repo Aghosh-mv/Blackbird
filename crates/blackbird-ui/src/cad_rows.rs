@@ -651,6 +651,88 @@ fn surface_area_row(q: &MeshQualityReport) -> DisplayRow {
     )
 }
 
+/// Aspect-ratio row: longest/shortest-edge statistics, so every
+/// measured ratio is at least 1. Nothing measured (zero count, no
+/// statistics, no poor elements) is UNAVAILABLE with a neutral tone;
+/// statistics that cannot describe the recorded counts
+/// (missing/non-finite values, a minimum below 1, `min > max`, a mean
+/// outside `[min, max]`, or more poor elements than measured) are
+/// UNAVAILABLE with a warning tone, and no number is rendered. A
+/// rendered row warns when any measured element is above the warn
+/// threshold.
+fn aspect_ratio_row(q: &MeshQualityReport) -> DisplayRow {
+    if q.aspect_measured_count == 0 {
+        return if q.aspect_ratio_min.is_none()
+            && q.aspect_ratio_max.is_none()
+            && q.aspect_ratio_mean.is_none()
+            && q.poor_aspect_count == 0
+        {
+            row(
+                "Aspect ratio",
+                "UNAVAILABLE — no elements contributed an aspect ratio \
+                 (none present, or all excluded as malformed/non-finite); \
+                 not assumed good.",
+                RowTone::Neutral,
+            )
+        } else {
+            row(
+                "Aspect ratio",
+                "UNAVAILABLE — aspect-ratio statistics or poor-element \
+                 counts are recorded but the measured count is 0; \
+                 inconsistent report, not assumed good.",
+                RowTone::Warning,
+            )
+        };
+    }
+    let (Some(min), Some(max), Some(mean)) =
+        (q.aspect_ratio_min, q.aspect_ratio_max, q.aspect_ratio_mean)
+    else {
+        return row(
+            "Aspect ratio",
+            "UNAVAILABLE — elements were measured but the \
+             min/max/mean aspect-ratio statistics are incomplete; \
+             inconsistent report, not assumed good.",
+            RowTone::Warning,
+        );
+    };
+    if !min.is_finite()
+        || !max.is_finite()
+        || !mean.is_finite()
+        || min < 1.0
+        || min > max
+        || mean < min
+        || mean > max
+        || q.poor_aspect_count > q.aspect_measured_count
+    {
+        return row(
+            "Aspect ratio",
+            "UNAVAILABLE — recorded aspect-ratio statistics are \
+             non-finite or inconsistent (minimum below 1, min above \
+             max, mean outside [min, max], or more poor elements \
+             than measured); not assumed good.",
+            RowTone::Warning,
+        );
+    }
+    row(
+        "Aspect ratio",
+        format!(
+            "min {min:.2}, mean {mean:.2}, max {max:.2}{} \
+             ({} measured, {} above the warn threshold; \
+             longest/shortest edge, so 1 is equal-edged)",
+            q.worst_aspect_element_id
+                .map(|id| format!(" on element {id}"))
+                .unwrap_or_else(|| ", element id unavailable".to_string()),
+            q.aspect_measured_count,
+            q.poor_aspect_count
+        ),
+        if q.poor_aspect_count > 0 {
+            RowTone::Warning
+        } else {
+            RowTone::Neutral
+        },
+    )
+}
+
 /// Mesh-quality rows (PLAN_12H §10.2) from a structures
 /// [`MeshQualityReport`] — embedded in a mesh-study level, or computed
 /// once from the solved mesh embedded in loaded workflow results.
@@ -707,29 +789,7 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
     });
     rows.push(element_volume_row(q));
     rows.push(surface_area_row(q));
-    rows.push(match q.aspect_ratio_max {
-        Some(worst) => row(
-            "Worst aspect ratio",
-            format!(
-                "{worst:.2}{} ({} measured, {} above the warn threshold)",
-                q.worst_aspect_element_id
-                    .map(|id| format!(" on element {id}"))
-                    .unwrap_or_else(|| ", element id unavailable".to_string()),
-                q.aspect_measured_count,
-                q.poor_aspect_count
-            ),
-            if q.poor_aspect_count > 0 {
-                RowTone::Warning
-            } else {
-                RowTone::Neutral
-            },
-        ),
-        None => row(
-            "Worst aspect ratio",
-            "unavailable — no elements contributed an aspect ratio.",
-            RowTone::Neutral,
-        ),
-    });
+    rows.push(aspect_ratio_row(q));
     rows.push(match q.tet_quality_min {
         Some(min_q) => row(
             "Tet4 mean-ratio q",
@@ -3126,7 +3186,9 @@ mod tests {
             max_surface_area_m2: Some(9.0e-6),
             mean_surface_area_m2: Some(4.0e-6),
             aspect_measured_count: 500,
+            aspect_ratio_min: Some(1.25),
             aspect_ratio_max: Some(12.34),
+            aspect_ratio_mean: Some(2.5),
             worst_aspect_element_id: Some(42),
             poor_aspect_count: 3,
             tet_quality_measured_count: 480,
@@ -3193,7 +3255,6 @@ mod tests {
                 "3 elements with aspect ratio above 10".to_string(),
                 "1 inverted element".to_string(),
             ],
-            ..MeshQualityReport::default()
         }
     }
 
@@ -3232,7 +3293,9 @@ mod tests {
         assert_eq!(rows[3].tone, RowTone::Neutral);
         assert_eq!(
             text[4],
-            "Worst aspect ratio=12.34 on element 42 (500 measured, 3 above the warn threshold)"
+            "Aspect ratio=min 1.25, mean 2.50, max 12.34 on element 42 \
+             (500 measured, 3 above the warn threshold; longest/shortest \
+             edge, so 1 is equal-edged)"
         );
         assert_eq!(rows[4].tone, RowTone::Warning);
         assert_eq!(
@@ -3365,7 +3428,7 @@ mod tests {
             "Characteristic size h=unavailable — no positive-volume elements measured.",
             "Element volume=UNAVAILABLE — no Tet4/Hex8 volume elements measured (none present, or all excluded as malformed/non-finite); not assumed good.",
             "Surface area=UNAVAILABLE — no Tri3/Quad4 surface elements measured (none present, or all excluded as malformed/non-finite); not assumed good.",
-            "Worst aspect ratio=unavailable — no elements contributed an aspect ratio.",
+            "Aspect ratio=UNAVAILABLE — no elements contributed an aspect ratio (none present, or all excluded as malformed/non-finite); not assumed good.",
             "Tet4 mean-ratio q=unavailable — no positive-volume Tet4 elements measured.",
             "Hex8 scaled Jacobian=UNAVAILABLE — no Hex8 elements measured for scaled Jacobian (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Tri3 mean-ratio q=UNAVAILABLE — no Tri3 elements measured for mean-ratio q (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
@@ -3401,7 +3464,10 @@ mod tests {
         no_id.shortest_line_element_id = None;
         no_id.mean_line_length_m = None;
         let rows = mesh_quality_rows(Some(&no_id));
-        assert!(rows[4].value.contains("12.34, element id unavailable"), "{rows:?}");
+        assert!(
+            rows[4].value.contains("max 12.34, element id unavailable"),
+            "{rows:?}"
+        );
         assert!(
             rows[5]
                 .value
@@ -3994,6 +4060,97 @@ mod tests {
             let mut bad = full_quality_report();
             mutate(&mut bad);
             let row = find_row(&bad, "Surface area");
+            assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+            assert_eq!(row.tone, RowTone::Warning, "{row:?}");
+            let joined = mesh_quality_rows(Some(&bad))
+                .iter()
+                .map(|r| format!("{}={}", r.label, r.value))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !joined.contains("NaN") && !joined.contains("inf"),
+                "{joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_quality_aspect_ratio_states() {
+        fn find_row(report: &MeshQualityReport) -> DisplayRow {
+            mesh_quality_rows(Some(report))
+                .into_iter()
+                .find(|r| r.label == "Aspect ratio")
+                .unwrap_or_else(|| panic!("Aspect ratio row present"))
+        }
+
+        // Full statistics render min/mean/max with the worst element
+        // and both counts; poor elements above the warn threshold
+        // warn, none is neutral.
+        let row = find_row(&full_quality_report());
+        assert!(
+            row.value
+                .contains("min 1.25, mean 2.50, max 12.34 on element 42")
+                && row
+                    .value
+                    .contains("500 measured, 3 above the warn threshold"),
+            "{row:?}"
+        );
+        assert_eq!(row.tone, RowTone::Warning);
+        let mut clean = full_quality_report();
+        clean.poor_aspect_count = 0;
+        assert_eq!(find_row(&clean).tone, RowTone::Neutral);
+
+        // A minimum of exactly 1 (equal longest/shortest edge) is
+        // the smallest possible ratio and renders.
+        let mut unit = full_quality_report();
+        unit.aspect_ratio_min = Some(1.0);
+        unit.aspect_ratio_mean = Some(1.0);
+        unit.aspect_ratio_max = Some(1.0);
+        unit.poor_aspect_count = 0;
+        let row = find_row(&unit);
+        assert!(
+            row.value.contains("min 1.00, mean 1.00, max 1.00"),
+            "{row:?}"
+        );
+        assert_eq!(row.tone, RowTone::Neutral);
+
+        // Nothing measured (legacy/default report): UNAVAILABLE with
+        // a neutral tone, never assumed good.
+        let row = find_row(&MeshQualityReport::default());
+        assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+        assert_eq!(row.tone, RowTone::Neutral);
+
+        // Non-finite or inconsistent statistics/counts are never
+        // rendered: UNAVAILABLE with a warning tone, and no NaN/inf
+        // text anywhere in the rows.
+        for mutate in [
+            (|q: &mut MeshQualityReport| q.aspect_ratio_min = Some(f64::NAN))
+                as fn(&mut MeshQualityReport),
+            |q: &mut MeshQualityReport| q.aspect_ratio_max = Some(f64::INFINITY),
+            |q: &mut MeshQualityReport| q.aspect_ratio_mean = Some(f64::NEG_INFINITY),
+            // Incomplete statistics for a measured count.
+            |q: &mut MeshQualityReport| q.aspect_ratio_min = None,
+            |q: &mut MeshQualityReport| q.aspect_ratio_mean = None,
+            // Longest/shortest edge cannot be below 1.
+            |q: &mut MeshQualityReport| q.aspect_ratio_min = Some(0.99),
+            // min above max, and mean outside [min, max] either way.
+            |q: &mut MeshQualityReport| q.aspect_ratio_min = Some(13.0),
+            |q: &mut MeshQualityReport| q.aspect_ratio_mean = Some(1.0),
+            |q: &mut MeshQualityReport| q.aspect_ratio_mean = Some(13.0),
+            // More poor elements than measured, and statistics or a
+            // poor count recorded but a zero measured count.
+            |q: &mut MeshQualityReport| q.poor_aspect_count = 501,
+            |q: &mut MeshQualityReport| q.aspect_measured_count = 0,
+            |q: &mut MeshQualityReport| {
+                q.aspect_measured_count = 0;
+                q.aspect_ratio_min = None;
+                q.aspect_ratio_max = None;
+                q.aspect_ratio_mean = None;
+            },
+        ] {
+            let mut bad = full_quality_report();
+            mutate(&mut bad);
+            let row = find_row(&bad);
             assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
             assert_eq!(row.tone, RowTone::Warning, "{row:?}");
             let joined = mesh_quality_rows(Some(&bad))
