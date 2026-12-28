@@ -184,6 +184,15 @@ pub const MESH_QUALITY_TET_MEAN_RATIO_WARN: f64 = 0.1;
 /// for the scaled Jacobian): it is not a validation gate and never
 /// changes [`StructMesh::validate`] behaviour.
 pub const MESH_QUALITY_HEX8_SCALED_JACOBIAN_WARN: f64 = 0.2;
+/// Tri3 mean-ratio quality below this is warned about. This is a
+/// display/warning threshold only: it is not a validation gate and
+/// never changes [`StructMesh::validate`] behaviour.
+pub const MESH_QUALITY_TRI_MEAN_RATIO_WARN: f64 = 0.2;
+/// Quad4 scaled Jacobian below this is warned about. This is a
+/// display/warning threshold only (0.2 is a common poor-element cutoff
+/// for the scaled Jacobian): it is not a validation gate and never
+/// changes [`StructMesh::validate`] behaviour.
+pub const MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN: f64 = 0.2;
 
 /// Pure mesh-quality summary (plan 12H §10.2) plus the global
 /// characteristic size (§10.4). Produced by [`StructMesh::quality_report`];
@@ -240,6 +249,34 @@ pub const MESH_QUALITY_HEX8_SCALED_JACOBIAN_WARN: f64 = 0.2;
 ///   sampled Jacobian determinant in [`StructMesh::validate`] still
 ///   governs inversion refusal. Values below
 ///   [`MESH_QUALITY_HEX8_SCALED_JACOBIAN_WARN`] only warn.
+/// - Tri3 mean-ratio quality is `q = 4 * sqrt(3) * area /
+///   sum(edge_len^2)` over the 3 edges, in `(0, 1]`, with 1 =
+///   equilateral. Unlike edge aspect ratio it also catches skew: a
+///   sliver with two long near-parallel edges scores near 0. Only
+///   triangles with area above
+///   `MESH_QUALITY_DEGENERATE_MEASURE_EPS` are measured; degenerate
+///   triangles are excluded from `q` and counted in
+///   `degenerate_count`. Values below
+///   [`MESH_QUALITY_TRI_MEAN_RATIO_WARN`] only warn.
+/// - Quad4 scaled Jacobian is the element shape quality in `[-1, 1]`
+///   for perimeter node order. With the reference normal
+///   `n = cross(p2 - p0, p3 - p1)` (the diagonal cross product, twice
+///   the signed area vector of a planar quad), each corner `i` scores
+///   `dot(cross(u, v), n / |n|) / (|u| |v|)`, where `u` and `v` are
+///   the edge vectors from corner `i` to its next and previous
+///   perimeter neighbours; the element value is the minimum over its
+///   4 corners. A unit square in counter-clockwise order scores `+1`,
+///   a rhombus scores the sine of its acute corner angle (so skew
+///   that aspect ratio misses is caught), a concave corner scores
+///   negative, and warping out of plane reduces the value. This is a
+///   corner-only metric: distortion between corners is not sampled,
+///   so a good scaled Jacobian does not prove the element is valid.
+///   Elements whose reference normal is zero or non-finite (including
+///   a bowtie, whose diagonal cross product vanishes) or that have a
+///   zero-length or non-finite corner edge are excluded from the
+///   statistics (counted via `degenerate_count` / `nonfinite_count`
+///   instead), so the report never carries a NaN here. Values below
+///   [`MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN`] only warn.
 /// - `characteristic_size_m` is `h = (total_positive_volume_m3 /
 ///   volume_element_count)^(1/3)`, `None` when there is no positive
 ///   volume. It is a single global isotropic size: it assumes the
@@ -298,6 +335,38 @@ pub struct MeshQualityReport {
     /// [`MESH_QUALITY_HEX8_SCALED_JACOBIAN_WARN`] (warning only).
     #[serde(default)]
     pub poor_hex8_scaled_jacobian_count: usize,
+    /// Tri3 elements that contributed a mean-ratio `q` (area above the
+    /// degenerate threshold; degenerate triangles excluded).
+    #[serde(default)]
+    pub tri_quality_measured_count: usize,
+    #[serde(default)]
+    pub tri_quality_min: Option<f64>,
+    #[serde(default)]
+    pub tri_quality_mean: Option<f64>,
+    /// Tri3 element id with the smallest `q` (first on ties).
+    #[serde(default)]
+    pub worst_tri_id: Option<usize>,
+    /// Triangles with `q` below [`MESH_QUALITY_TRI_MEAN_RATIO_WARN`]
+    /// (warning only).
+    #[serde(default)]
+    pub poor_tri_quality_count: usize,
+    /// Quad4 elements that contributed a scaled Jacobian (finite
+    /// nodes, non-zero reference normal, no zero-length corner edge;
+    /// concave elements included).
+    #[serde(default)]
+    pub quad4_scaled_jacobian_measured_count: usize,
+    #[serde(default)]
+    pub quad4_scaled_jacobian_min: Option<f64>,
+    #[serde(default)]
+    pub quad4_scaled_jacobian_mean: Option<f64>,
+    /// Quad4 element id with the smallest scaled Jacobian (first on
+    /// ties).
+    #[serde(default)]
+    pub worst_quad4_scaled_jacobian_element_id: Option<usize>,
+    /// Quad4 elements with scaled Jacobian below
+    /// [`MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN`] (warning only).
+    #[serde(default)]
+    pub poor_quad4_scaled_jacobian_count: usize,
     pub degenerate_count: usize,
     pub inverted_count: usize,
     pub nonfinite_count: usize,
@@ -529,6 +598,8 @@ impl StructMesh {
         let mut aspects = StatAccum::default();
         let mut tet_q = StatAccum::default();
         let mut hex8_sj = StatAccum::default();
+        let mut tri_q = StatAccum::default();
+        let mut quad4_sj = StatAccum::default();
 
         for el in &self.elements {
             *report
@@ -645,6 +716,44 @@ impl StructMesh {
                     }
                 }
             }
+
+            if el.kind == ElementKind::Tri3 && measure > MESH_QUALITY_DEGENERATE_MEASURE_EPS {
+                let sum_edge_sq: f64 = edges.iter().map(|e| e * e).sum();
+                if sum_edge_sq > 0.0 {
+                    // Clamped to 1, its mathematical maximum
+                    // (equilateral), against floating-point overshoot.
+                    let q = (4.0 * 3.0_f64.sqrt() * measure / sum_edge_sq).min(1.0);
+                    if q.is_finite() {
+                        if report
+                            .tri_quality_min
+                            .is_none_or(|current_min| q < current_min)
+                        {
+                            report.worst_tri_id = Some(el.id);
+                        }
+                        tri_q.push(q);
+                        report.tri_quality_min = tri_q.min();
+                        if q < MESH_QUALITY_TRI_MEAN_RATIO_WARN {
+                            report.poor_tri_quality_count += 1;
+                        }
+                    }
+                }
+            }
+
+            if el.kind == ElementKind::Quad4 {
+                if let Some(scaled_jacobian) = quad4_scaled_jacobian(&pts) {
+                    if report
+                        .quad4_scaled_jacobian_min
+                        .is_none_or(|current_min| scaled_jacobian < current_min)
+                    {
+                        report.worst_quad4_scaled_jacobian_element_id = Some(el.id);
+                    }
+                    quad4_sj.push(scaled_jacobian);
+                    report.quad4_scaled_jacobian_min = quad4_sj.min();
+                    if scaled_jacobian < MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN {
+                        report.poor_quad4_scaled_jacobian_count += 1;
+                    }
+                }
+            }
         }
 
         report.min_element_volume_m3 = volumes.min();
@@ -663,6 +772,12 @@ impl StructMesh {
         report.hex8_scaled_jacobian_measured_count = hex8_sj.count;
         report.hex8_scaled_jacobian_min = hex8_sj.min();
         report.hex8_scaled_jacobian_mean = hex8_sj.mean();
+        report.tri_quality_measured_count = tri_q.count;
+        report.tri_quality_min = tri_q.min();
+        report.tri_quality_mean = tri_q.mean();
+        report.quad4_scaled_jacobian_measured_count = quad4_sj.count;
+        report.quad4_scaled_jacobian_min = quad4_sj.min();
+        report.quad4_scaled_jacobian_mean = quad4_sj.mean();
 
         if report.total_positive_volume_m3 > 0.0 && report.volume_element_count > 0 {
             report.characteristic_size_m = Some(
@@ -723,6 +838,24 @@ impl StructMesh {
                 MESH_QUALITY_HEX8_SCALED_JACOBIAN_WARN,
                 report.worst_hex8_scaled_jacobian_element_id,
                 report.hex8_scaled_jacobian_min.unwrap_or(f64::NAN)
+            ));
+        }
+        if report.poor_tri_quality_count > 0 {
+            report.warnings.push(format!(
+                "{} Tri3 element(s) with mean-ratio quality q < {} (worst tri {:?}, min q {:.4})",
+                report.poor_tri_quality_count,
+                MESH_QUALITY_TRI_MEAN_RATIO_WARN,
+                report.worst_tri_id,
+                report.tri_quality_min.unwrap_or(f64::NAN)
+            ));
+        }
+        if report.poor_quad4_scaled_jacobian_count > 0 {
+            report.warnings.push(format!(
+                "{} Quad4 element(s) with scaled Jacobian < {} (worst element {:?}, min {:.4})",
+                report.poor_quad4_scaled_jacobian_count,
+                MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN,
+                report.worst_quad4_scaled_jacobian_element_id,
+                report.quad4_scaled_jacobian_min.unwrap_or(f64::NAN)
             ));
         }
 
@@ -961,6 +1094,53 @@ fn hex8_scaled_jacobian(pts: &[[f64; 3]]) -> Option<f64> {
         let cr = cross(axes[1], axes[2]);
         let det = axes[0][0] * cr[0] + axes[0][1] * cr[1] + axes[0][2] * cr[2];
         let scaled = det / (lengths[0] * lengths[1] * lengths[2]);
+        if !scaled.is_finite() {
+            return None;
+        }
+        if scaled < min_scaled {
+            min_scaled = scaled;
+        }
+    }
+    Some(min_scaled.clamp(-1.0, 1.0))
+}
+
+/// Quad4 scaled Jacobian: the minimum over the 4 corners of
+/// `dot(cross(u, v), n / |n|) / (|u| |v|)`, where `u` and `v` are the
+/// edge vectors from the corner to its next and previous perimeter
+/// neighbours and `n = cross(p2 - p0, p3 - p1)` is the diagonal-cross
+/// reference normal. That normal makes a counter-clockwise unit
+/// square score `+1` at every corner, a rhombus score the sine of its
+/// acute corner angle, and a concave corner score negative. `None`
+/// when the reference normal is zero-length or non-finite (including
+/// a bowtie, whose diagonals are parallel so the cross product
+/// vanishes) or any corner edge is zero-length or non-finite, so
+/// callers exclude the element instead of recording a NaN. The result
+/// is clamped to `[-1, 1]`, its mathematical range, against
+/// floating-point overshoot. Corner-only: see [`MeshQualityReport`].
+/// `pts` must hold exactly 4 points in perimeter order.
+fn quad4_scaled_jacobian(pts: &[[f64; 3]]) -> Option<f64> {
+    debug_assert_eq!(pts.len(), 4);
+    let reference = cross(sub(pts[2], pts[0]), sub(pts[3], pts[1]));
+    let reference_len = norm(reference);
+    if !reference_len.is_finite() || reference_len == 0.0 {
+        return None;
+    }
+    let unit_reference = [
+        reference[0] / reference_len,
+        reference[1] / reference_len,
+        reference[2] / reference_len,
+    ];
+    let mut min_scaled = f64::INFINITY;
+    for corner in 0..4 {
+        let next = sub(pts[(corner + 1) % 4], pts[corner]);
+        let prev = sub(pts[(corner + 3) % 4], pts[corner]);
+        let lengths = [norm(next), norm(prev)];
+        if lengths.iter().any(|len| !len.is_finite() || *len == 0.0) {
+            return None;
+        }
+        let cr = cross(next, prev);
+        let dot = cr[0] * unit_reference[0] + cr[1] * unit_reference[1] + cr[2] * unit_reference[2];
+        let scaled = dot / (lengths[0] * lengths[1]);
         if !scaled.is_finite() {
             return None;
         }
@@ -2362,6 +2542,268 @@ $EndElements
         assert_eq!(back.node_count, rep.node_count);
     }
 
+    fn tri_mesh(nodes: Vec<[f64; 3]>) -> StructMesh {
+        StructMesh {
+            nodes,
+            elements: vec![ElementRecord {
+                id: 42,
+                kind: ElementKind::Tri3,
+                nodes: vec![0, 1, 2],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        }
+    }
+
+    fn quad_mesh(nodes: Vec<[f64; 3]>) -> StructMesh {
+        StructMesh {
+            nodes,
+            elements: vec![ElementRecord {
+                id: 42,
+                kind: ElementKind::Quad4,
+                nodes: vec![0, 1, 2, 3],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        }
+    }
+
+    #[test]
+    fn quality_tri_mean_ratio_equilateral_is_one() {
+        // Unit-edge equilateral triangle: area = sqrt(3)/4 and
+        // sum(edge^2) = 3, so q = 4*sqrt(3)*(sqrt(3)/4)/3 = 1.
+        let rep = tri_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.5, 3.0_f64.sqrt() / 2.0, 0.0],
+        ])
+        .quality_report();
+        assert_eq!(rep.tri_quality_measured_count, 1);
+        assert!((rep.tri_quality_min.unwrap() - 1.0).abs() < 1e-12);
+        assert!((rep.tri_quality_mean.unwrap() - 1.0).abs() < 1e-12);
+        assert_eq!(rep.worst_tri_id, Some(42));
+        assert_eq!(rep.poor_tri_quality_count, 0);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    }
+
+    #[test]
+    fn quality_tri_mean_ratio_right_isosceles_matches_hand_value() {
+        // Legs 1, hypotenuse sqrt(2): area = 1/2 and
+        // sum(edge^2) = 1 + 1 + 2 = 4, so
+        // q = 4*sqrt(3)*(1/2)/4 = sqrt(3)/2.
+        let rep =
+            tri_mesh(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]).quality_report();
+        let expected = 3.0_f64.sqrt() / 2.0;
+        assert_eq!(rep.tri_quality_measured_count, 1);
+        assert!((rep.tri_quality_min.unwrap() - expected).abs() < 1e-12);
+        assert!((rep.tri_quality_mean.unwrap() - expected).abs() < 1e-12);
+        assert_eq!(rep.poor_tri_quality_count, 0);
+    }
+
+    #[test]
+    fn quality_tri_mean_ratio_sliver_warns_but_still_validates() {
+        // Base 1, apex height 0.01: area = 0.005 and
+        // sum(edge^2) = 1 + 2*(0.5^2 + 0.01^2) = 1.5002, so
+        // q = 4*sqrt(3)*0.005/1.5002 ~= 0.0231 < 0.2 warn threshold.
+        // Warning only: the area is far above the degenerate
+        // threshold and validate() still passes it.
+        let mesh = tri_mesh(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.01, 0.0]]);
+        assert!(mesh.validate().valid, "warn threshold is not a gate");
+        let rep = mesh.quality_report();
+        let expected = 4.0 * 3.0_f64.sqrt() * 0.005 / 1.5002;
+        assert!(expected < MESH_QUALITY_TRI_MEAN_RATIO_WARN);
+        assert!((rep.tri_quality_min.unwrap() - expected).abs() < 1e-12);
+        assert_eq!(rep.poor_tri_quality_count, 1);
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("mean-ratio quality q < 0.2")
+                    && w.contains("worst tri Some(42)")),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn quality_tri_mean_ratio_degenerate_excluded() {
+        // Collinear corners: area = 0 exactly, so no q is recorded
+        // (never NaN) and the element is counted degenerate instead.
+        let rep =
+            tri_mesh(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]).quality_report();
+        assert_eq!(rep.degenerate_count, 1);
+        assert_eq!(rep.tri_quality_measured_count, 0);
+        assert!(rep.tri_quality_min.is_none());
+        assert!(rep.tri_quality_mean.is_none());
+        assert!(rep.worst_tri_id.is_none());
+        assert_eq!(rep.poor_tri_quality_count, 0);
+        assert!(!serde_json::to_string(&rep).unwrap().contains("NaN"));
+    }
+
+    #[test]
+    fn quality_quad4_scaled_jacobian_unit_square_is_one() {
+        // Counter-clockwise unit square: the reference normal is
+        // cross((1,1,0), (-1,1,0)) = (0,0,2) and at every corner the
+        // edge cross product is (0,0,1) with unit lengths, so the
+        // scaled Jacobian is exactly +1 (the sign convention guard).
+        let rep = quad_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ])
+        .quality_report();
+        assert_eq!(rep.quad4_scaled_jacobian_measured_count, 1);
+        assert!((rep.quad4_scaled_jacobian_min.unwrap() - 1.0).abs() < 1e-12);
+        assert!((rep.quad4_scaled_jacobian_mean.unwrap() - 1.0).abs() < 1e-12);
+        assert_eq!(rep.worst_quad4_scaled_jacobian_element_id, Some(42));
+        assert_eq!(rep.poor_quad4_scaled_jacobian_count, 0);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    }
+
+    #[test]
+    fn quality_quad4_scaled_jacobian_rhombus_catches_skew_aspect_misses() {
+        // Unit-edge rhombus with 10-degree acute corners: every edge
+        // is 1, so aspect ratio is 1.0 and sees nothing wrong, but
+        // each corner scores sin(corner angle) and the minimum is
+        // sin(10 degrees) ~= 0.17365 < 0.2 warn threshold. Warning
+        // only: validate() still passes it.
+        let angle = 10.0_f64.to_radians();
+        let mesh = quad_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0 + angle.cos(), angle.sin(), 0.0],
+            [angle.cos(), angle.sin(), 0.0],
+        ]);
+        assert!(mesh.validate().valid, "warn threshold is not a gate");
+        let rep = mesh.quality_report();
+        assert!((rep.aspect_ratio_max.unwrap() - 1.0).abs() < 1e-12);
+        assert_eq!(rep.poor_aspect_count, 0);
+        let expected = angle.sin();
+        assert!(expected < MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN);
+        assert_eq!(rep.quad4_scaled_jacobian_measured_count, 1);
+        assert!((rep.quad4_scaled_jacobian_min.unwrap() - expected).abs() < 1e-12);
+        assert!((rep.quad4_scaled_jacobian_mean.unwrap() - expected).abs() < 1e-12);
+        assert_eq!(rep.poor_quad4_scaled_jacobian_count, 1);
+        assert!(
+            rep.warnings.iter().any(
+                |w| w.contains("scaled Jacobian < 0.2") && w.contains("worst element Some(42)")
+            ),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn quality_quad4_scaled_jacobian_concave_is_negative() {
+        // Dart (0,0), (2,0), (1,0.5), (0,2): the reference normal is
+        // cross((1,0.5,0), (-2,2,0)) = (0,0,3). At the concave corner
+        // (1,0.5) the edge vectors are (-1,1.5,0) and (1,-0.5,0),
+        // whose cross product is (0,0,-1) with lengths sqrt(3.25) and
+        // sqrt(1.25), scoring -1/sqrt(4.0625) ~= -0.4961; the other
+        // corners score 1, 1/(2*sqrt(1.25)) and 1/sqrt(3.25), so the
+        // concave corner is the minimum.
+        let rep = quad_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [1.0, 0.5, 0.0],
+            [0.0, 2.0, 0.0],
+        ])
+        .quality_report();
+        let expected = -1.0 / 4.0625_f64.sqrt();
+        assert_eq!(rep.quad4_scaled_jacobian_measured_count, 1);
+        assert!((rep.quad4_scaled_jacobian_min.unwrap() - expected).abs() < 1e-12);
+        assert_eq!(rep.worst_quad4_scaled_jacobian_element_id, Some(42));
+        assert_eq!(rep.poor_quad4_scaled_jacobian_count, 1);
+    }
+
+    #[test]
+    fn quality_quad4_scaled_jacobian_warped_matches_hand_value() {
+        // Unit square with corner 2 lifted to z = 1. The reference
+        // normal is cross((1,1,1), (-1,1,0)) = (-1,-1,2), of length
+        // sqrt(6). Corners 0 and 2 score 2/sqrt(6) (corner 0: cross
+        // (0,0,1), unit lengths; corner 2: cross (-1,-1,1), lengths
+        // sqrt(2) each) and corners 1 and 3 score 3/sqrt(12), so the
+        // minimum is 2/sqrt(6) ~= 0.8165 < 1: warping is caught.
+        let rep = quad_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 0.0],
+        ])
+        .quality_report();
+        let expected = 2.0 / 6.0_f64.sqrt();
+        assert!(expected < 1.0);
+        assert_eq!(rep.quad4_scaled_jacobian_measured_count, 1);
+        assert!((rep.quad4_scaled_jacobian_min.unwrap() - expected).abs() < 1e-12);
+        assert!((rep.quad4_scaled_jacobian_mean.unwrap() - expected).abs() < 1e-12);
+        assert_eq!(rep.poor_quad4_scaled_jacobian_count, 0);
+    }
+
+    #[test]
+    fn quality_quad4_scaled_jacobian_bowtie_excluded() {
+        // Bowtie (0,0), (1,1), (1,0), (0,1): the diagonals (1,0) and
+        // (-1,0) are parallel, so the reference normal and the
+        // diagonal-cross area are both zero. No scaled Jacobian is
+        // recorded (never NaN) and the element is counted degenerate.
+        let rep = quad_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ])
+        .quality_report();
+        assert_eq!(rep.degenerate_count, 1);
+        assert_eq!(rep.quad4_scaled_jacobian_measured_count, 0);
+        assert!(rep.quad4_scaled_jacobian_min.is_none());
+        assert!(rep.quad4_scaled_jacobian_mean.is_none());
+        assert!(rep.worst_quad4_scaled_jacobian_element_id.is_none());
+        assert_eq!(rep.poor_quad4_scaled_jacobian_count, 0);
+        assert!(!serde_json::to_string(&rep).unwrap().contains("NaN"));
+    }
+
+    #[test]
+    fn quality_shell_old_json_without_fields_loads() {
+        // A report written before the Tri3/Quad4 fields existed must
+        // load with them defaulted (unmeasured), not fail.
+        let rep = quad_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ])
+        .quality_report();
+        let mut value = serde_json::to_value(&rep).unwrap();
+        let object = value.as_object_mut().unwrap();
+        for field in [
+            "tri_quality_measured_count",
+            "tri_quality_min",
+            "tri_quality_mean",
+            "worst_tri_id",
+            "poor_tri_quality_count",
+            "quad4_scaled_jacobian_measured_count",
+            "quad4_scaled_jacobian_min",
+            "quad4_scaled_jacobian_mean",
+            "worst_quad4_scaled_jacobian_element_id",
+            "poor_quad4_scaled_jacobian_count",
+        ] {
+            assert!(object.remove(field).is_some(), "field {field} present");
+        }
+        let back: MeshQualityReport = serde_json::from_value(value).unwrap();
+        assert_eq!(back.tri_quality_measured_count, 0);
+        assert!(back.tri_quality_min.is_none());
+        assert!(back.tri_quality_mean.is_none());
+        assert!(back.worst_tri_id.is_none());
+        assert_eq!(back.poor_tri_quality_count, 0);
+        assert_eq!(back.quad4_scaled_jacobian_measured_count, 0);
+        assert!(back.quad4_scaled_jacobian_min.is_none());
+        assert!(back.quad4_scaled_jacobian_mean.is_none());
+        assert!(back.worst_quad4_scaled_jacobian_element_id.is_none());
+        assert_eq!(back.poor_quad4_scaled_jacobian_count, 0);
+        assert_eq!(back.node_count, rep.node_count);
+    }
+
     #[test]
     fn quality_surface_areas_and_empty_mesh() {
         // 3-4-5 triangle (area 6, aspect 5/3) plus unit square quad
@@ -2400,6 +2842,12 @@ $EndElements
         assert!((rep.mean_surface_area_m2.unwrap() - 3.5).abs() < 1e-12);
         assert!((rep.aspect_ratio_max.unwrap() - 5.0 / 3.0).abs() < 1e-12);
         assert_eq!(rep.worst_aspect_element_id, Some(0));
+        // 3-4-5 triangle q = 4*sqrt(3)*6/(9+16+25); unit square
+        // scaled Jacobian = 1.
+        assert_eq!(rep.tri_quality_measured_count, 1);
+        assert!((rep.tri_quality_min.unwrap() - 4.0 * 3.0_f64.sqrt() * 6.0 / 50.0).abs() < 1e-12);
+        assert_eq!(rep.quad4_scaled_jacobian_measured_count, 1);
+        assert!((rep.quad4_scaled_jacobian_min.unwrap() - 1.0).abs() < 1e-12);
         assert!(rep.characteristic_size_m.is_none(), "no volume elements");
 
         let empty = StructMesh::default().quality_report();
@@ -2412,6 +2860,10 @@ $EndElements
         assert!(empty.tet_quality_min.is_none());
         assert_eq!(empty.hex8_scaled_jacobian_measured_count, 0);
         assert!(empty.hex8_scaled_jacobian_min.is_none());
+        assert_eq!(empty.tri_quality_measured_count, 0);
+        assert!(empty.tri_quality_min.is_none());
+        assert_eq!(empty.quad4_scaled_jacobian_measured_count, 0);
+        assert!(empty.quad4_scaled_jacobian_min.is_none());
         assert!(empty.characteristic_size_m.is_none());
         assert_eq!(empty.degenerate_count, 0);
         assert!(empty.warnings.is_empty());
