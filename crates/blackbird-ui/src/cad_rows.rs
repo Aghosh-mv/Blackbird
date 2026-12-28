@@ -928,22 +928,131 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
         ),
         health_tone,
     ));
+    // Per-group detail reconciles only when the named-group counts
+    // plus the blank-tag count equal the tagged total, as every
+    // report the structures code produces guarantees. A mismatch
+    // (tagged elements recorded but an empty map and no blank tags:
+    // a legacy report written before per-group counts existed, or
+    // inconsistent counts) renders the detail UNAVAILABLE, never as
+    // "no groups". Counts are integers, so no NaN/Inf can appear.
+    let grouped_count = q
+        .physical_group_element_counts
+        .values()
+        .fold(0_usize, |sum, count| sum.saturating_add(*count));
+    let group_detail_recorded =
+        grouped_count.saturating_add(q.blank_physical_tag_count) == q.physical_tagged_element_count;
+    let mut group_detail = if !group_detail_recorded {
+        "per-group counts UNAVAILABLE — per-group detail does not \
+         reconcile with the tagged total (legacy report written \
+         before per-group counts were recorded, or inconsistent \
+         counts); not assumed to be no groups"
+            .to_string()
+    } else if q.physical_group_element_counts.is_empty() && q.blank_physical_tag_count == 0 {
+        "per-group counts: none (no tagged elements)".to_string()
+    } else {
+        // Sorted by group name (BTreeMap order), capped at 8 named
+        // groups; any remainder is named as "+N more groups", never
+        // truncated silently.
+        const MAX_GROUPS_LISTED: usize = 8;
+        let mut parts: Vec<String> = q
+            .physical_group_element_counts
+            .iter()
+            .take(MAX_GROUPS_LISTED)
+            .map(|(name, count)| format!("{name}: {count}"))
+            .collect();
+        let unlisted = q
+            .physical_group_element_counts
+            .len()
+            .saturating_sub(MAX_GROUPS_LISTED);
+        if unlisted > 0 {
+            parts.push(format!("+{unlisted} more groups (not listed)"));
+        }
+        if parts.is_empty() {
+            "per-group counts: no named groups".to_string()
+        } else {
+            format!("per-group counts: {}", parts.join(", "))
+        }
+    };
+    if q.blank_physical_tag_count > 0 {
+        group_detail.push_str(&format!(
+            "; WARNING: {} element(s) carry a blank (empty or \
+             whitespace-only) physical tag — not a named group",
+            q.blank_physical_tag_count
+        ));
+    }
     rows.push(row(
         "Physical groups",
         format!(
-            "{} of {} elements tagged, {} untagged; {} node sets, {} element sets",
+            "{} of {} elements tagged, {} untagged; {} node sets, {} element sets; {}",
             q.physical_tagged_element_count,
             q.element_count,
             q.untagged_element_count,
             q.node_set_count,
-            q.element_set_count
+            q.element_set_count,
+            group_detail
         ),
-        if q.element_count > 0 && q.physical_tagged_element_count == 0 {
+        if (q.element_count > 0 && q.physical_tagged_element_count == 0)
+            || q.blank_physical_tag_count > 0
+            || !group_detail_recorded
+        {
             RowTone::Warning
         } else {
             RowTone::Neutral
         },
     ));
+    // Unreferenced nodes: a recorded count above 0 always warns. A
+    // recorded 0 is shown as the recorded value only when the
+    // per-group detail reconciles (evidence this report carries the
+    // current fields); when it does not, 0 is the legacy default and
+    // cannot be distinguished from "not recorded", so it renders
+    // UNAVAILABLE rather than proof that every node is referenced.
+    // A count above the node total is inconsistent and likewise
+    // never rendered as a fact.
+    let unreferenced_row = if q.unreferenced_node_count > q.node_count {
+        row(
+            "Unreferenced nodes",
+            format!(
+                "UNAVAILABLE — recorded unreferenced count {} exceeds \
+                 the node count {}; inconsistent counts, not assumed \
+                 referenced or unreferenced",
+                q.unreferenced_node_count, q.node_count
+            ),
+            RowTone::Warning,
+        )
+    } else if q.unreferenced_node_count > 0 {
+        row(
+            "Unreferenced nodes",
+            format!(
+                "{} of {} nodes are not referenced by any element \
+                 (node-set membership alone does not count as an \
+                 element reference); WARNING: unreferenced nodes present",
+                q.unreferenced_node_count, q.node_count
+            ),
+            RowTone::Warning,
+        )
+    } else if group_detail_recorded {
+        row(
+            "Unreferenced nodes",
+            format!(
+                "0 of {} nodes unreferenced (recorded value; \
+                 node-set membership alone does not count as an \
+                 element reference)",
+                q.node_count
+            ),
+            RowTone::Neutral,
+        )
+    } else {
+        row(
+            "Unreferenced nodes",
+            "UNAVAILABLE — recorded as 0, but this report's \
+             per-group detail does not reconcile (legacy report \
+             or inconsistent counts), so 0 cannot be \
+             distinguished from not recorded; not assumed that \
+             every node is referenced",
+            RowTone::Warning,
+        )
+    };
+    rows.push(unreferenced_row);
     if q.warnings.is_empty() {
         rows.push(row(
             "Mesh warnings",
@@ -2878,6 +2987,11 @@ mod tests {
             element_set_count: 3,
             physical_tagged_element_count: 67,
             untagged_element_count: 500,
+            physical_group_element_counts: [("fixed".to_string(), 20), ("load".to_string(), 47)]
+                .into_iter()
+                .collect(),
+            blank_physical_tag_count: 0,
+            unreferenced_node_count: 0,
             warnings: vec![
                 "3 elements with aspect ratio above 10".to_string(),
                 "1 inverted element".to_string(),
@@ -2990,19 +3104,26 @@ mod tests {
         assert_eq!(rows[13].tone, RowTone::Error);
         assert_eq!(
             text[14],
-            "Physical groups=67 of 567 elements tagged, 500 untagged; 2 node sets, 3 element sets"
+            "Physical groups=67 of 567 elements tagged, 500 untagged; 2 node sets, \
+             3 element sets; per-group counts: fixed: 20, load: 47"
         );
         assert_eq!(rows[14].tone, RowTone::Neutral);
+        assert_eq!(
+            text[15],
+            "Unreferenced nodes=0 of 1234 nodes unreferenced (recorded value; \
+             node-set membership alone does not count as an element reference)"
+        );
+        assert_eq!(rows[15].tone, RowTone::Neutral);
     }
 
     #[test]
     fn mesh_quality_warnings_pass_through_verbatim() {
         let rows = mesh_quality_rows(Some(&full_quality_report()));
-        assert_eq!(rows.len(), 17, "{rows:?}");
-        assert_eq!(rows[15].label, "Mesh warning");
-        assert_eq!(rows[15].value, "3 elements with aspect ratio above 10");
-        assert_eq!(rows[15].tone, RowTone::Warning);
-        assert_eq!(rows[16].value, "1 inverted element");
+        assert_eq!(rows.len(), 18, "{rows:?}");
+        assert_eq!(rows[16].label, "Mesh warning");
+        assert_eq!(rows[16].value, "3 elements with aspect ratio above 10");
+        assert_eq!(rows[16].tone, RowTone::Warning);
+        assert_eq!(rows[17].value, "1 inverted element");
 
         let mut clean = full_quality_report();
         clean.warnings.clear();
@@ -3011,9 +3132,9 @@ mod tests {
         clean.malformed_count = 0;
         let rows = mesh_quality_rows(Some(&clean));
         assert_eq!(rows[13].tone, RowTone::Ok);
-        assert_eq!(rows[15].label, "Mesh warnings");
-        assert_eq!(rows[15].value, "none reported by the quality report");
-        assert_eq!(rows[15].tone, RowTone::Ok);
+        assert_eq!(rows[16].label, "Mesh warnings");
+        assert_eq!(rows[16].value, "none reported by the quality report");
+        assert_eq!(rows[16].tone, RowTone::Ok);
     }
 
     #[test]
@@ -3040,7 +3161,8 @@ mod tests {
             "Tet4 Jacobian determinant=UNAVAILABLE — no Tet4 elements measured for Jacobian determinant (none present, all excluded as malformed/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Hex8 Jacobian determinant (sampled)=UNAVAILABLE — no Hex8 elements measured for Jacobian determinant (none present, all excluded as malformed/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Element health=0 degenerate, 0 inverted, 0 nonfinite, 0 malformed",
-            "Physical groups=0 of 0 elements tagged, 0 untagged; 0 node sets, 0 element sets",
+            "Physical groups=0 of 0 elements tagged, 0 untagged; 0 node sets, 0 element sets; per-group counts: none (no tagged elements)",
+            "Unreferenced nodes=0 of 0 nodes unreferenced (recorded value; node-set membership alone does not count as an element reference)",
         ] {
             assert!(joined.contains(needle), "missing {needle} in:\n{joined}");
         }
@@ -3405,6 +3527,111 @@ mod tests {
             !row.value.contains("NaN") && !row.value.contains("inf"),
             "{row:?}"
         );
+    }
+
+    #[test]
+    fn mesh_quality_physical_groups_and_unreferenced_nodes() {
+        fn find_row(report: &MeshQualityReport, label: &str) -> DisplayRow {
+            mesh_quality_rows(Some(report))
+                .into_iter()
+                .find(|r| r.label == label)
+                .unwrap_or_else(|| panic!("{label} row present"))
+        }
+
+        // Recorded detail: per-group counts sorted by name, and a
+        // recorded 0 unreferenced shown as the recorded value.
+        let row = find_row(&full_quality_report(), "Physical groups");
+        assert!(
+            row.value.contains("per-group counts: fixed: 20, load: 47"),
+            "{row:?}"
+        );
+        assert_eq!(row.tone, RowTone::Neutral);
+        let row = find_row(&full_quality_report(), "Unreferenced nodes");
+        assert!(row.value.starts_with("0 of 1234"), "{row:?}");
+        assert!(row.value.contains("recorded value"), "{row:?}");
+        assert_eq!(row.tone, RowTone::Neutral);
+
+        // More than 8 groups: first 8 listed, remainder named as
+        // "+N more groups", never truncated silently.
+        let mut many = full_quality_report();
+        many.physical_group_element_counts =
+            (1..=10).map(|i| (format!("g{i:02}"), 1_usize)).collect();
+        many.physical_tagged_element_count = 10;
+        many.untagged_element_count = 557;
+        let row = find_row(&many, "Physical groups");
+        assert!(row.value.contains("g01: 1"), "{row:?}");
+        assert!(row.value.contains("g08: 1"), "{row:?}");
+        assert!(row.value.contains("+2 more groups (not listed)"), "{row:?}");
+        assert!(!row.value.contains("g09"), "{row:?}");
+        assert_eq!(row.tone, RowTone::Neutral);
+
+        // Blank tags: no named group for them, warning tone, and the
+        // counts still reconcile (named 2 + blank 1 = tagged 3).
+        let mut blank = full_quality_report();
+        blank.physical_group_element_counts = [("solid".to_string(), 2)].into_iter().collect();
+        blank.blank_physical_tag_count = 1;
+        blank.physical_tagged_element_count = 3;
+        blank.untagged_element_count = 564;
+        let row = find_row(&blank, "Physical groups");
+        assert!(row.value.contains("per-group counts: solid: 2"), "{row:?}");
+        assert!(
+            row.value.contains(
+                "WARNING: 1 element(s) carry a blank (empty or \
+                 whitespace-only) physical tag"
+            ),
+            "{row:?}"
+        );
+        assert_eq!(row.tone, RowTone::Warning);
+
+        // Legacy report: tagged elements recorded but per-group
+        // detail defaulted empty. The detail is UNAVAILABLE, never
+        // "no groups", and the defaulted unreferenced 0 is likewise
+        // UNAVAILABLE rather than proof every node is referenced.
+        let mut legacy = full_quality_report();
+        legacy.physical_group_element_counts.clear();
+        legacy.blank_physical_tag_count = 0;
+        legacy.unreferenced_node_count = 0;
+        let row = find_row(&legacy, "Physical groups");
+        assert!(
+            row.value.contains("per-group counts UNAVAILABLE"),
+            "{row:?}"
+        );
+        assert!(row.value.contains("not assumed to be no groups"), "{row:?}");
+        assert_eq!(row.tone, RowTone::Warning);
+        let row = find_row(&legacy, "Unreferenced nodes");
+        assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+        assert!(
+            row.value
+                .contains("not assumed that every node is referenced"),
+            "{row:?}"
+        );
+        assert_eq!(row.tone, RowTone::Warning);
+
+        // A recorded unreferenced count above 0 warns with the count,
+        // even on an otherwise legacy-shaped report (a legacy default
+        // is 0, so a positive count was recorded).
+        let mut orphaned = legacy.clone();
+        orphaned.unreferenced_node_count = 5;
+        let row = find_row(&orphaned, "Unreferenced nodes");
+        assert!(row.value.starts_with("5 of 1234 nodes"), "{row:?}");
+        assert!(
+            row.value.contains("WARNING: unreferenced nodes present"),
+            "{row:?}"
+        );
+        assert_eq!(row.tone, RowTone::Warning);
+
+        // Inconsistent counts (unreferenced above the node total)
+        // are UNAVAILABLE, never rendered as a fact; integer counts
+        // cannot render NaN/Inf.
+        let mut inconsistent = full_quality_report();
+        inconsistent.unreferenced_node_count = inconsistent.node_count + 1;
+        let row = find_row(&inconsistent, "Unreferenced nodes");
+        assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+        assert!(
+            !row.value.contains("NaN") && !row.value.contains("inf"),
+            "{row:?}"
+        );
+        assert_eq!(row.tone, RowTone::Warning);
     }
 
     #[test]
