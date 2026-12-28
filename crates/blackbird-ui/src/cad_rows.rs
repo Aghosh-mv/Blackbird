@@ -4,16 +4,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure row models for CAD topology blockers and result
-//! equilibrium/provenance/mesh-quality display (PLAN_55 rank 3,
-//! PLAN_12H §10.2).
+//! equilibrium/provenance/mesh-quality/stress-singularity display
+//! (PLAN_55 rank 3, PLAN_12H §10.2, §10.5).
 //!
 //! Rendering lives in `cad_panel`; everything here is headless-testable
 //! string building. Nothing is invented: a missing equilibrium report or
-//! provenance block renders as UNKNOWN/UNVERIFIED, never as passing, and
-//! a missing mesh-quality report or metric renders as unavailable.
+//! provenance block renders as UNKNOWN/UNVERIFIED, never as passing, a
+//! missing mesh-quality report or metric renders as unavailable, and a
+//! missing or refused stress-singularity summary never guesses a peak.
 
 use blackbird_structures::workflow::{AnalysisProvenance, EquilibriumReport};
-use blackbird_structures::MeshQualityReport;
+use blackbird_structures::{
+    AveragingPolicy, LabelledStressPeak, MeshQualityReport, StressSingularitySummary,
+};
 
 use crate::cad_workspace::{PersistentSelection, SelectionResolveStatus};
 
@@ -403,11 +406,130 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
     rows
 }
 
+/// One labelled peak as `"<MPa> MPa (<Pa> Pa) on element <id>, ..."`,
+/// naming its singular regions, or that it is in no named one.
+fn stress_peak_text(peak: &LabelledStressPeak) -> String {
+    let regions = if peak.singular_region_labels.is_empty() {
+        "in no named singular region".to_string()
+    } else {
+        format!(
+            "in singular region(s): {}",
+            peak.singular_region_labels.join(", ")
+        )
+    };
+    format!(
+        "{:.3} MPa ({:.3e} Pa) on element {}, {regions}",
+        peak.von_mises_pa / 1e6,
+        peak.von_mises_pa,
+        peak.element_id
+    )
+}
+
+/// Stress-singularity rows (PLAN_12H §10.5) from a structures
+/// [`StressSingularitySummary`] computed once at results ingest.
+/// `None` (nothing loaded) is UNAVAILABLE and assumes nothing about
+/// the peak; `Some(Err(..))` names the labeller's refusal verbatim
+/// and guesses no global maximum. In an `Ok` summary the global
+/// maximum, the maximum away from named singular regions, and each
+/// region's own peak are labelled separately; when no singular
+/// regions are named (the UI names none yet) the away-from-singular
+/// maximum is UNAVAILABLE, never the global maximum relabelled, and
+/// the global maximum must not be read as converged. The summary's
+/// averaging note and note pass through verbatim.
+pub fn stress_singularity_rows(
+    summary: Option<&Result<StressSingularitySummary, String>>,
+) -> Vec<DisplayRow> {
+    let Some(summary) = summary else {
+        return vec![row(
+            "Stress singularity",
+            "UNAVAILABLE — no stress-singularity summary (nothing loaded); \
+             not assumed converged, singular, or away-from-singular.",
+            RowTone::Warning,
+        )];
+    };
+    let s = match summary {
+        Ok(s) => s,
+        Err(e) => {
+            return vec![row(
+                "Stress singularity",
+                format!(
+                    "stress-singularity summary could not be computed: {e}; \
+                     global max not guessed."
+                ),
+                RowTone::Error,
+            )];
+        }
+    };
+    let averaging = match s.averaging {
+        AveragingPolicy::Elemental => "elemental, unaveraged",
+        AveragingPolicy::NodalAveraged => "nodal-averaged",
+    };
+    let mut rows = vec![
+        row(
+            "Quantity / averaging",
+            format!("{} — {averaging}; {}", s.quantity, s.averaging_note),
+            RowTone::Neutral,
+        ),
+        row(
+            "Elements",
+            format!(
+                "{} elements, {} in named singular regions",
+                s.element_count, s.singular_element_count
+            ),
+            RowTone::Neutral,
+        ),
+        row(
+            "Global max",
+            stress_peak_text(&s.global_max),
+            if s.global_max.singular_region_labels.is_empty() {
+                RowTone::Neutral
+            } else {
+                RowTone::Warning
+            },
+        ),
+    ];
+    rows.push(match &s.max_away_from_singular {
+        Some(away) => row(
+            "Max away from singular",
+            stress_peak_text(away),
+            RowTone::Neutral,
+        ),
+        None if s.singular_regions.is_empty() => row(
+            "Max away from singular",
+            "UNAVAILABLE — no singular regions are named in the UI yet, so \
+             the away-from-singular maximum is not guessed; the global max \
+             must not be read as converged or away-from-singular.",
+            RowTone::Warning,
+        ),
+        None => row(
+            "Max away from singular",
+            "UNAVAILABLE — every element is in a named singular region, so \
+             no away-from-singular maximum exists for this mesh; the global \
+             max must not be read as converged or away-from-singular.",
+            RowTone::Warning,
+        ),
+    });
+    for region in &s.singular_regions {
+        rows.push(row(
+            format!("Singular region · {}", region.label),
+            format!(
+                "{} elements, max {}",
+                region.element_count,
+                stress_peak_text(&region.max)
+            ),
+            RowTone::Warning,
+        ));
+    }
+    rows.push(row("Note", s.note.clone(), RowTone::Warning));
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cad_workspace::TopologyEntityKind;
     use blackbird_structures::workflow::{ConvergenceState, MaterialProvenance};
+    use blackbird_structures::SingularRegionPeak;
 
     fn sel(name: &str, status: SelectionResolveStatus, id: Option<&str>) -> PersistentSelection {
         PersistentSelection {
@@ -661,5 +783,174 @@ mod tests {
         assert!(rows[0].value.contains("UNAVAILABLE"), "{rows:?}");
         assert!(rows[0].value.contains("not assumed good"), "{rows:?}");
         assert_eq!(rows[0].tone, RowTone::Warning);
+    }
+
+    fn stress_summary_with_regions() -> StressSingularitySummary {
+        StressSingularitySummary {
+            quantity: "elemental_von_mises_pa".to_string(),
+            averaging: AveragingPolicy::Elemental,
+            averaging_note: "elemental values only; no nodal averaging or \
+                             extrapolation is performed here"
+                .to_string(),
+            element_count: 100,
+            singular_element_count: 5,
+            global_max: LabelledStressPeak {
+                element_id: 42,
+                von_mises_pa: 250e6,
+                singular_region_labels: vec!["sharp corner".to_string(), "fixed edge".to_string()],
+            },
+            max_away_from_singular: Some(LabelledStressPeak {
+                element_id: 7,
+                von_mises_pa: 120e6,
+                singular_region_labels: Vec::new(),
+            }),
+            singular_regions: vec![
+                SingularRegionPeak {
+                    label: "sharp corner".to_string(),
+                    element_count: 3,
+                    max: LabelledStressPeak {
+                        element_id: 42,
+                        von_mises_pa: 250e6,
+                        singular_region_labels: vec![
+                            "sharp corner".to_string(),
+                            "fixed edge".to_string(),
+                        ],
+                    },
+                },
+                SingularRegionPeak {
+                    label: "fixed edge".to_string(),
+                    element_count: 4,
+                    max: LabelledStressPeak {
+                        element_id: 9,
+                        von_mises_pa: 200e6,
+                        singular_region_labels: vec!["fixed edge".to_string()],
+                    },
+                },
+            ],
+            note: "a peak inside a singular region may grow without bound \
+                   under refinement and must not be reported as converged"
+                .to_string(),
+        }
+    }
+
+    #[test]
+    fn stress_singularity_none_is_unavailable() {
+        let rows = stress_singularity_rows(None);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[0].value.contains("nothing loaded"), "{rows:?}");
+        assert!(rows[0].value.contains("not assumed"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn stress_singularity_error_names_refusal_verbatim() {
+        let summary: Result<StressSingularitySummary, String> = Err(
+            "field 'element_von_mises_pa': got 3 values for 4 mesh elements; \
+             lengths must match exactly"
+                .to_string(),
+        );
+        let rows = stress_singularity_rows(Some(&summary));
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].value.contains("could not be computed"), "{rows:?}");
+        assert!(
+            rows[0].value.contains(
+                "field 'element_von_mises_pa': got 3 values for 4 mesh \
+                 elements; lengths must match exactly"
+            ),
+            "{rows:?}"
+        );
+        assert!(rows[0].value.contains("global max not guessed"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Error);
+    }
+
+    #[test]
+    fn stress_singularity_with_regions_labels_each_peak() {
+        let summary = Ok(stress_summary_with_regions());
+        let rows = stress_singularity_rows(Some(&summary));
+        let text: Vec<String> = rows
+            .iter()
+            .map(|r| format!("{}={}", r.label, r.value))
+            .collect();
+        assert_eq!(rows.len(), 7, "{rows:?}");
+        assert_eq!(
+            text[0],
+            "Quantity / averaging=elemental_von_mises_pa — elemental, \
+             unaveraged; elemental values only; no nodal averaging or \
+             extrapolation is performed here"
+        );
+        assert_eq!(
+            text[1],
+            "Elements=100 elements, 5 in named singular regions"
+        );
+        assert_eq!(
+            text[2],
+            "Global max=250.000 MPa (2.500e8 Pa) on element 42, in singular \
+             region(s): sharp corner, fixed edge"
+        );
+        assert_eq!(rows[2].tone, RowTone::Warning);
+        assert_eq!(
+            text[3],
+            "Max away from singular=120.000 MPa (1.200e8 Pa) on element 7, \
+             in no named singular region"
+        );
+        assert_eq!(
+            text[4],
+            "Singular region · sharp corner=3 elements, max 250.000 MPa \
+             (2.500e8 Pa) on element 42, in singular region(s): sharp \
+             corner, fixed edge"
+        );
+        assert_eq!(
+            text[5],
+            "Singular region · fixed edge=4 elements, max 200.000 MPa \
+             (2.000e8 Pa) on element 9, in singular region(s): fixed edge"
+        );
+        assert_eq!(
+            text[6],
+            "Note=a peak inside a singular region may grow without bound \
+             under refinement and must not be reported as converged"
+        );
+    }
+
+    #[test]
+    fn stress_singularity_without_regions_away_is_unavailable_not_global() {
+        let mut summary = stress_summary_with_regions();
+        summary.singular_element_count = 0;
+        summary.global_max.singular_region_labels.clear();
+        summary.max_away_from_singular = None;
+        summary.singular_regions.clear();
+        summary.note = "no singular regions supplied: the away-from-singular \
+                        maximum is unavailable"
+            .to_string();
+        let summary = Ok(summary);
+        let rows = stress_singularity_rows(Some(&summary));
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert_eq!(
+            rows[2].value,
+            "250.000 MPa (2.500e8 Pa) on element 42, in no named singular region"
+        );
+        assert_eq!(rows[3].label, "Max away from singular");
+        assert!(rows[3].value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(
+            rows[3]
+                .value
+                .contains("no singular regions are named in the UI yet"),
+            "{rows:?}"
+        );
+        assert!(rows[3].value.contains("not guessed"), "{rows:?}");
+        assert!(
+            rows[3]
+                .value
+                .contains("must not be read as converged or away-from-singular"),
+            "{rows:?}"
+        );
+        // The unavailable away maximum must not reuse the global value.
+        assert!(!rows[3].value.contains("250.000 MPa"), "{rows:?}");
+        assert_eq!(rows[3].tone, RowTone::Warning);
+        assert_eq!(
+            rows[4].value,
+            "no singular regions supplied: the away-from-singular maximum \
+             is unavailable"
+        );
     }
 }
