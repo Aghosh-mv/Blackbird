@@ -179,6 +179,11 @@ pub const MESH_QUALITY_DEGENERATE_MEASURE_EPS: f64 = 1e-15;
 pub const MESH_QUALITY_ASPECT_RATIO_WARN: f64 = 10.0;
 /// Tet4 mean-ratio quality below this is warned about.
 pub const MESH_QUALITY_TET_MEAN_RATIO_WARN: f64 = 0.1;
+/// Hex8 scaled Jacobian below this is warned about. This is a
+/// display/warning threshold only (0.2 is a common poor-element cutoff
+/// for the scaled Jacobian): it is not a validation gate and never
+/// changes [`StructMesh::validate`] behaviour.
+pub const MESH_QUALITY_HEX8_SCALED_JACOBIAN_WARN: f64 = 0.2;
 
 /// Pure mesh-quality summary (plan 12H §10.2) plus the global
 /// characteristic size (§10.4). Produced by [`StructMesh::quality_report`];
@@ -217,6 +222,24 @@ pub const MESH_QUALITY_TET_MEAN_RATIO_WARN: f64 = 0.1;
 ///   `malformed_count` counts elements with the wrong node count for
 ///   their kind or an out-of-range node index. Malformed and non-finite
 ///   elements are excluded from every statistic.
+/// - Hex8 scaled Jacobian is the element shape quality in `[-1, 1]`:
+///   at each of the 8 corners, `det([a b c]) / (|a| |b| |c|)` where
+///   `a`, `b`, `c` are the three edge vectors meeting at that corner,
+///   each oriented along the positive natural axis (`xi`, `eta`,
+///   `zeta`) it runs parallel to, so a perfect unit cube scores `+1`
+///   at every corner. The element value is the minimum over its
+///   corners: `1` is a perfect cube, `0` is degenerate (coplanar
+///   corner edges), and a negative value is inverted at that corner.
+///   Inverted Hex8 elements are measured (their negative value is the
+///   point), unlike Tet4 `q`; elements with a zero-length or
+///   non-finite corner edge are excluded from the statistics (counted
+///   via `degenerate_count` / `nonfinite_count` instead), so the
+///   report never carries a NaN here. This is a corner-only metric:
+///   interior distortion between corners is not sampled, so a good
+///   scaled Jacobian does not prove the element is valid — the
+///   sampled Jacobian determinant in [`StructMesh::validate`] still
+///   governs inversion refusal. Values below
+///   [`MESH_QUALITY_HEX8_SCALED_JACOBIAN_WARN`] only warn.
 /// - `characteristic_size_m` is `h = (total_positive_volume_m3 /
 ///   volume_element_count)^(1/3)`, `None` when there is no positive
 ///   volume. It is a single global isotropic size: it assumes the
@@ -260,6 +283,21 @@ pub struct MeshQualityReport {
     pub worst_tet_id: Option<usize>,
     /// Tets with `q` below [`MESH_QUALITY_TET_MEAN_RATIO_WARN`].
     pub poor_tet_quality_count: usize,
+    /// Hex8 elements that contributed a scaled Jacobian (finite nodes,
+    /// no zero-length corner edge; inverted elements included).
+    #[serde(default)]
+    pub hex8_scaled_jacobian_measured_count: usize,
+    #[serde(default)]
+    pub hex8_scaled_jacobian_min: Option<f64>,
+    #[serde(default)]
+    pub hex8_scaled_jacobian_mean: Option<f64>,
+    /// Hex8 element id with the smallest scaled Jacobian (first on ties).
+    #[serde(default)]
+    pub worst_hex8_scaled_jacobian_element_id: Option<usize>,
+    /// Hex8 elements with scaled Jacobian below
+    /// [`MESH_QUALITY_HEX8_SCALED_JACOBIAN_WARN`] (warning only).
+    #[serde(default)]
+    pub poor_hex8_scaled_jacobian_count: usize,
     pub degenerate_count: usize,
     pub inverted_count: usize,
     pub nonfinite_count: usize,
@@ -490,6 +528,7 @@ impl StructMesh {
         let mut areas = StatAccum::default();
         let mut aspects = StatAccum::default();
         let mut tet_q = StatAccum::default();
+        let mut hex8_sj = StatAccum::default();
 
         for el in &self.elements {
             *report
@@ -590,6 +629,22 @@ impl StructMesh {
                     }
                 }
             }
+
+            if el.kind == ElementKind::Hex8 {
+                if let Some(scaled_jacobian) = hex8_scaled_jacobian(&pts) {
+                    if report
+                        .hex8_scaled_jacobian_min
+                        .is_none_or(|current_min| scaled_jacobian < current_min)
+                    {
+                        report.worst_hex8_scaled_jacobian_element_id = Some(el.id);
+                    }
+                    hex8_sj.push(scaled_jacobian);
+                    report.hex8_scaled_jacobian_min = hex8_sj.min();
+                    if scaled_jacobian < MESH_QUALITY_HEX8_SCALED_JACOBIAN_WARN {
+                        report.poor_hex8_scaled_jacobian_count += 1;
+                    }
+                }
+            }
         }
 
         report.min_element_volume_m3 = volumes.min();
@@ -605,6 +660,9 @@ impl StructMesh {
         report.tet_quality_measured_count = tet_q.count;
         report.tet_quality_min = tet_q.min();
         report.tet_quality_mean = tet_q.mean();
+        report.hex8_scaled_jacobian_measured_count = hex8_sj.count;
+        report.hex8_scaled_jacobian_min = hex8_sj.min();
+        report.hex8_scaled_jacobian_mean = hex8_sj.mean();
 
         if report.total_positive_volume_m3 > 0.0 && report.volume_element_count > 0 {
             report.characteristic_size_m = Some(
@@ -656,6 +714,15 @@ impl StructMesh {
                 MESH_QUALITY_TET_MEAN_RATIO_WARN,
                 report.worst_tet_id,
                 report.tet_quality_min.unwrap_or(f64::NAN)
+            ));
+        }
+        if report.poor_hex8_scaled_jacobian_count > 0 {
+            report.warnings.push(format!(
+                "{} Hex8 element(s) with scaled Jacobian < {} (worst element {:?}, min {:.4})",
+                report.poor_hex8_scaled_jacobian_count,
+                MESH_QUALITY_HEX8_SCALED_JACOBIAN_WARN,
+                report.worst_hex8_scaled_jacobian_element_id,
+                report.hex8_scaled_jacobian_min.unwrap_or(f64::NAN)
             ));
         }
 
@@ -844,6 +911,64 @@ fn hex8_min_sampled_jacobian_det(pts: &[[f64; 3]]) -> f64 {
         }
     }
     min_det
+}
+
+/// Corner neighbours of each Hex8 node in [`HEX8_NODE_SIGNS`] order:
+/// for node `i`, the nodes reached by flipping only the `xi`, only the
+/// `eta`, and only the `zeta` sign, in that order.
+const HEX8_CORNER_NEIGHBOURS: [[usize; 3]; 8] = [
+    [1, 3, 4],
+    [0, 2, 5],
+    [3, 1, 6],
+    [2, 0, 7],
+    [5, 7, 0],
+    [4, 6, 1],
+    [7, 5, 2],
+    [6, 4, 3],
+];
+
+/// Hex8 scaled Jacobian: the minimum over the 8 corners of
+/// `det([a b c]) / (|a| |b| |c|)`, where `a`, `b`, `c` are the corner's
+/// three edge vectors oriented along the positive `xi`/`eta`/`zeta`
+/// natural axes (the raw neighbour-minus-corner vector runs along the
+/// positive axis only when the corner's sign on that axis is negative,
+/// hence the `-sign` factor). That orientation makes a perfect unit
+/// cube score `+1` at every corner and a mirrored element score
+/// negative. `None` when any corner edge is zero-length or non-finite,
+/// so callers exclude the element instead of recording a NaN. The
+/// result is clamped to `[-1, 1]`, its mathematical range (Hadamard's
+/// inequality), against floating-point overshoot. Corner-only: see
+/// [`MeshQualityReport`]. `pts` must hold exactly 8 points in
+/// [`HEX8_NODE_SIGNS`] order.
+fn hex8_scaled_jacobian(pts: &[[f64; 3]]) -> Option<f64> {
+    debug_assert_eq!(pts.len(), 8);
+    let mut min_scaled = f64::INFINITY;
+    for (corner, signs) in HEX8_NODE_SIGNS.iter().enumerate() {
+        let mut axes = [[0.0_f64; 3]; 3];
+        for axis in 0..3 {
+            let neighbour = HEX8_CORNER_NEIGHBOURS[corner][axis];
+            let edge = sub(pts[neighbour], pts[corner]);
+            axes[axis] = [
+                -signs[axis] * edge[0],
+                -signs[axis] * edge[1],
+                -signs[axis] * edge[2],
+            ];
+        }
+        let lengths = [norm(axes[0]), norm(axes[1]), norm(axes[2])];
+        if lengths.iter().any(|len| !len.is_finite() || *len == 0.0) {
+            return None;
+        }
+        let cr = cross(axes[1], axes[2]);
+        let det = axes[0][0] * cr[0] + axes[0][1] * cr[1] + axes[0][2] * cr[2];
+        let scaled = det / (lengths[0] * lengths[1] * lengths[2]);
+        if !scaled.is_finite() {
+            return None;
+        }
+        if scaled < min_scaled {
+            min_scaled = scaled;
+        }
+    }
+    Some(min_scaled.clamp(-1.0, 1.0))
 }
 
 /// Generates a structured 3D Hex8 box mesh `[0, lx] x [0, ly] x [0, lz]`.
@@ -2082,6 +2207,162 @@ $EndElements
     }
 
     #[test]
+    fn quality_hex8_scaled_jacobian_unit_cube_is_one() {
+        // Perfect unit cube: at every corner the three natural-axis
+        // edge vectors are (1,0,0), (0,1,0), (0,0,1) up to the corner
+        // orientation, so det = 1 and each length is 1: scaled
+        // Jacobian exactly +1 (the sign convention guard).
+        let rep = hex8_mesh(unit_hex8_nodes()).quality_report();
+        assert_eq!(rep.hex8_scaled_jacobian_measured_count, 1);
+        assert!((rep.hex8_scaled_jacobian_min.unwrap() - 1.0).abs() < 1e-12);
+        assert!((rep.hex8_scaled_jacobian_mean.unwrap() - 1.0).abs() < 1e-12);
+        assert_eq!(rep.worst_hex8_scaled_jacobian_element_id, Some(42));
+        assert_eq!(rep.poor_hex8_scaled_jacobian_count, 0);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    }
+
+    #[test]
+    fn quality_hex8_scaled_jacobian_sheared_hex_matches_hand_value() {
+        // Shear x' = x + y turns the cube into a parallelepiped whose
+        // corner edge vectors are a = (1,0,0), b = (1,1,0),
+        // c = (0,0,1) at every corner. det([a b c]) = 1 (the shear
+        // preserves volume) and |a| |b| |c| = 1 * sqrt(2) * 1, so the
+        // scaled Jacobian is 1/sqrt(2) everywhere.
+        let nodes: Vec<[f64; 3]> = unit_hex8_nodes()
+            .into_iter()
+            .map(|p| [p[0] + p[1], p[1], p[2]])
+            .collect();
+        let rep = hex8_mesh(nodes).quality_report();
+        let expected = 1.0 / 2.0_f64.sqrt();
+        assert_eq!(rep.hex8_scaled_jacobian_measured_count, 1);
+        assert!((rep.hex8_scaled_jacobian_min.unwrap() - expected).abs() < 1e-12);
+        assert!((rep.hex8_scaled_jacobian_mean.unwrap() - expected).abs() < 1e-12);
+        assert_eq!(rep.poor_hex8_scaled_jacobian_count, 0);
+    }
+
+    #[test]
+    fn quality_hex8_scaled_jacobian_poor_shear_warns_but_still_validates() {
+        // Shear x' = x + 5y: as above det = 1 and
+        // |a| |b| |c| = sqrt(26), so scaled Jacobian = 1/sqrt(26)
+        // ~= 0.196 < 0.2 warn threshold. Warning only: the element is
+        // a valid parallelepiped and validate() still passes it.
+        let nodes: Vec<[f64; 3]> = unit_hex8_nodes()
+            .into_iter()
+            .map(|p| [p[0] + 5.0 * p[1], p[1], p[2]])
+            .collect();
+        let mesh = hex8_mesh(nodes);
+        assert!(mesh.validate().valid, "warn threshold is not a gate");
+        let rep = mesh.quality_report();
+        let expected = 1.0 / 26.0_f64.sqrt();
+        assert!(expected < MESH_QUALITY_HEX8_SCALED_JACOBIAN_WARN);
+        assert!((rep.hex8_scaled_jacobian_min.unwrap() - expected).abs() < 1e-12);
+        assert_eq!(rep.poor_hex8_scaled_jacobian_count, 1);
+        assert!(
+            rep.warnings.iter().any(
+                |w| w.contains("scaled Jacobian < 0.2") && w.contains("worst element Some(42)")
+            ),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn quality_hex8_scaled_jacobian_mirrored_hex_is_negative() {
+        // x -> 1 - x mirrors the cube: every corner determinant flips
+        // sign while lengths stay 1, so the scaled Jacobian is -1 and
+        // the inverted element is still measured (unlike Tet4 q).
+        let nodes: Vec<[f64; 3]> = unit_hex8_nodes()
+            .into_iter()
+            .map(|p| [1.0 - p[0], p[1], p[2]])
+            .collect();
+        let rep = hex8_mesh(nodes).quality_report();
+        assert_eq!(rep.inverted_count, 1);
+        assert_eq!(rep.hex8_scaled_jacobian_measured_count, 1);
+        assert!((rep.hex8_scaled_jacobian_min.unwrap() + 1.0).abs() < 1e-12);
+        assert!((rep.hex8_scaled_jacobian_mean.unwrap() + 1.0).abs() < 1e-12);
+        assert_eq!(rep.worst_hex8_scaled_jacobian_element_id, Some(42));
+        assert_eq!(rep.poor_hex8_scaled_jacobian_count, 1);
+    }
+
+    #[test]
+    fn quality_hex8_scaled_jacobian_worst_is_first_on_ties() {
+        // Two mirrored cubes (both -1): the first in element order
+        // stays worst even though its id is larger.
+        let nodes: Vec<[f64; 3]> = unit_hex8_nodes()
+            .into_iter()
+            .map(|p| [1.0 - p[0], p[1], p[2]])
+            .collect();
+        let mesh = StructMesh {
+            nodes,
+            elements: [9_usize, 3]
+                .into_iter()
+                .map(|id| ElementRecord {
+                    id,
+                    kind: ElementKind::Hex8,
+                    nodes: (0..8).collect(),
+                    physical_tag: None,
+                })
+                .collect(),
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let rep = mesh.quality_report();
+        assert_eq!(rep.hex8_scaled_jacobian_measured_count, 2);
+        assert_eq!(rep.worst_hex8_scaled_jacobian_element_id, Some(9));
+        assert_eq!(rep.poor_hex8_scaled_jacobian_count, 2);
+    }
+
+    #[test]
+    fn quality_hex8_scaled_jacobian_degenerate_and_nonfinite_excluded() {
+        // Node 1 collapsed onto node 0: zero-length corner edges, so
+        // no scaled Jacobian is recorded (never NaN) and the element
+        // is counted degenerate instead.
+        let mut nodes = unit_hex8_nodes();
+        nodes[1] = nodes[0];
+        let rep = hex8_mesh(nodes).quality_report();
+        assert_eq!(rep.degenerate_count, 1);
+        assert_eq!(rep.hex8_scaled_jacobian_measured_count, 0);
+        assert!(rep.hex8_scaled_jacobian_min.is_none());
+        assert!(rep.hex8_scaled_jacobian_mean.is_none());
+        assert!(rep.worst_hex8_scaled_jacobian_element_id.is_none());
+        assert_eq!(rep.poor_hex8_scaled_jacobian_count, 0);
+        assert!(!serde_json::to_string(&rep).unwrap().contains("NaN"));
+
+        // Non-finite node: counted nonfinite, likewise unmeasured.
+        let mut nodes = unit_hex8_nodes();
+        nodes[0][0] = f64::NAN;
+        let rep = hex8_mesh(nodes).quality_report();
+        assert_eq!(rep.nonfinite_count, 1);
+        assert_eq!(rep.hex8_scaled_jacobian_measured_count, 0);
+        assert!(rep.hex8_scaled_jacobian_min.is_none());
+    }
+
+    #[test]
+    fn quality_hex8_scaled_jacobian_old_json_without_fields_loads() {
+        // A report written before the scaled-Jacobian fields existed
+        // must load with them defaulted (unmeasured), not fail.
+        let rep = hex8_mesh(unit_hex8_nodes()).quality_report();
+        let mut value = serde_json::to_value(&rep).unwrap();
+        let object = value.as_object_mut().unwrap();
+        for field in [
+            "hex8_scaled_jacobian_measured_count",
+            "hex8_scaled_jacobian_min",
+            "hex8_scaled_jacobian_mean",
+            "worst_hex8_scaled_jacobian_element_id",
+            "poor_hex8_scaled_jacobian_count",
+        ] {
+            assert!(object.remove(field).is_some(), "field {field} present");
+        }
+        let back: MeshQualityReport = serde_json::from_value(value).unwrap();
+        assert_eq!(back.hex8_scaled_jacobian_measured_count, 0);
+        assert!(back.hex8_scaled_jacobian_min.is_none());
+        assert!(back.hex8_scaled_jacobian_mean.is_none());
+        assert!(back.worst_hex8_scaled_jacobian_element_id.is_none());
+        assert_eq!(back.poor_hex8_scaled_jacobian_count, 0);
+        assert_eq!(back.node_count, rep.node_count);
+    }
+
+    #[test]
     fn quality_surface_areas_and_empty_mesh() {
         // 3-4-5 triangle (area 6, aspect 5/3) plus unit square quad
         // (area 1, aspect 1): mean area 3.5.
@@ -2129,6 +2410,8 @@ $EndElements
         assert!(empty.mean_surface_area_m2.is_none());
         assert!(empty.aspect_ratio_max.is_none());
         assert!(empty.tet_quality_min.is_none());
+        assert_eq!(empty.hex8_scaled_jacobian_measured_count, 0);
+        assert!(empty.hex8_scaled_jacobian_min.is_none());
         assert!(empty.characteristic_size_m.is_none());
         assert_eq!(empty.degenerate_count, 0);
         assert!(empty.warnings.is_empty());
