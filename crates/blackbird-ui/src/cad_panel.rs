@@ -2898,6 +2898,28 @@ impl CadPanelState {
                         t,
                     );
                 });
+            // Result fields embedded in the loaded results, cross-checked
+            // against the stored displacement/stress fields and the
+            // embedded scene mesh (PLAN_55 P3). With nothing loaded the
+            // section still shows, as explicit UNAVAILABLE.
+            ui.separator();
+            egui::CollapsingHeader::new("Result fields")
+                .id_salt("result_fields_loaded_results")
+                .default_open(true)
+                .show(ui, |ui| {
+                    draw_display_rows(
+                        ui,
+                        &crate::cad_rows::result_field_rows(
+                            self.loaded_results
+                                .as_ref()
+                                .map(|res| &res.run.results),
+                            self.loaded_results
+                                .as_ref()
+                                .map(|res| &res.scene.mesh),
+                        ),
+                        t,
+                    );
+                });
             // §10.1 mesh provenance embedded in the loaded results,
             // read as recorded (never recomputed here). Both ingest
             // sites — a completed analysis job and loading a saved
