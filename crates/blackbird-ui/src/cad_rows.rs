@@ -22,9 +22,10 @@ use blackbird_structures::assemble::ConstraintPreset;
 use blackbird_structures::mesh_provenance::CadFaceAssociation;
 use blackbird_structures::workflow::{AnalysisProvenance, EquilibriumReport};
 use blackbird_structures::{
-    AveragingPolicy, FaceMeshBinding, LabelledStressPeak, MeshQualityReport, MeshStudyLevelResult,
-    PeakStressGrowth, PeakStressGrowthAssessment, SingularRegion, StressSingularitySummary,
-    StructMesh, StructScene, MESH_PROVENANCE_SCHEMA,
+    AveragingPolicy, ConvergenceReport, ConvergenceStatus, FaceMeshBinding, LabelledStressPeak,
+    MeshQualityReport, MeshStudyLevelResult, MeshStudyReport, PeakStressGrowth,
+    PeakStressGrowthAssessment, SingularRegion, StressSingularitySummary, StructMesh, StructScene,
+    MESH_PROVENANCE_SCHEMA,
 };
 
 use crate::cad_workspace::{PersistentSelection, SelectionResolveStatus};
@@ -859,6 +860,105 @@ pub fn peak_stress_growth_rows(
             format!("{peak}, {location}"),
             tone,
         ));
+    }
+    rows
+}
+
+fn convergence_percent(value: f64) -> String {
+    if value.is_finite() {
+        format!("{value:.2}%")
+    } else {
+        "unavailable (non-finite value recorded)".to_string()
+    }
+}
+
+fn observed_order(value: Option<f64>) -> String {
+    match value {
+        Some(p) if p.is_finite() => format!("{p:.2}"),
+        _ => "unavailable (fewer than three levels or non-monotonic sequence)".to_string(),
+    }
+}
+
+/// Mesh-study convergence verdicts exactly as stored in the report
+/// (PLAN_12H §10.4/§10.5): the overall status plus each quantity judged
+/// by its own per-quantity status at its own tolerance. The coupled
+/// single-criterion `ConvergenceReport::status` is deliberately never
+/// shown — the displacement report is assessed at the displacement
+/// tolerance, so its coupled status would also fail on a stress change
+/// that is inside the looser stress tolerance (and vice versa). Nothing
+/// is recomputed here; no report renders UNAVAILABLE, never converged.
+pub fn mesh_study_convergence_rows(report: Option<&MeshStudyReport>) -> Vec<DisplayRow> {
+    let Some(rep) = report else {
+        return vec![row(
+            "Mesh-study convergence",
+            "UNAVAILABLE — no mesh study report recorded; convergence is \
+             not assumed.",
+            RowTone::Warning,
+        )];
+    };
+    let (overall, overall_tone) = match rep.overall_status {
+        ConvergenceStatus::Converged => (
+            "CONVERGED — as recorded at run time: displacement and peak \
+             stress each met their own tolerance and no unbounded \
+             peak-stress growth was suspected."
+                .to_string(),
+            RowTone::Ok,
+        ),
+        ConvergenceStatus::NotConverged => (
+            "NOT CONVERGED — as recorded at run time; do not report these \
+             results as mesh-converged. See the per-quantity verdicts and \
+             peak-stress growth below."
+                .to_string(),
+            RowTone::Warning,
+        ),
+    };
+    let quantity = |label: &str,
+                    status: ConvergenceStatus,
+                    change_percent: f64,
+                    report: &ConvergenceReport,
+                    order: Option<f64>| {
+        let (verdict, tone) = match status {
+            ConvergenceStatus::Converged => ("CONVERGED", RowTone::Ok),
+            ConvergenceStatus::NotConverged => ("NOT CONVERGED", RowTone::Warning),
+        };
+        row(
+            label,
+            format!(
+                "{verdict} — finest-level change {} against its own {} \
+                 tolerance ({} level(s), finest '{}'); observed order {}",
+                convergence_percent(change_percent),
+                convergence_percent(report.criterion_percent),
+                report.levels,
+                report.finest_label,
+                observed_order(order),
+            ),
+            tone,
+        )
+    };
+    let mut rows = vec![
+        row("Overall", overall, overall_tone),
+        quantity(
+            "Displacement",
+            rep.displacement_convergence.displacement_status,
+            rep.displacement_convergence.displacement_change_percent,
+            &rep.displacement_convergence,
+            rep.displacement_convergence.observed_order_displacement,
+        ),
+        quantity(
+            "Peak stress",
+            rep.stress_convergence.stress_status,
+            rep.stress_convergence.stress_change_percent,
+            &rep.stress_convergence,
+            rep.stress_convergence.observed_order_stress,
+        ),
+    ];
+    for (label, note) in [
+        ("Displacement note", &rep.displacement_convergence.note),
+        ("Peak-stress note", &rep.stress_convergence.note),
+    ] {
+        if !note.trim().is_empty() {
+            rows.push(row(label, note.clone(), RowTone::Neutral));
+        }
     }
     rows
 }
@@ -2248,5 +2348,109 @@ mod tests {
         );
         assert!(peaks[2].value.contains("not guessed"), "{peaks:?}");
         assert_eq!(peaks[2].tone, RowTone::Warning);
+    }
+
+    fn convergence_report(
+        criterion_percent: f64,
+        displacement_status: ConvergenceStatus,
+        stress_status: ConvergenceStatus,
+    ) -> ConvergenceReport {
+        ConvergenceReport {
+            criterion_percent,
+            levels: 3,
+            finest_label: "fine".into(),
+            displacement_change_percent: 0.42,
+            stress_change_percent: 8.55,
+            observed_order_displacement: Some(1.87),
+            observed_order_stress: None,
+            displacement_status,
+            stress_status,
+            // Coupled single-criterion verdict: must never be rendered.
+            status: ConvergenceStatus::NotConverged,
+            note: "recorded convergence note".into(),
+        }
+    }
+
+    fn mesh_study_report(overall_status: ConvergenceStatus) -> MeshStudyReport {
+        MeshStudyReport {
+            schema_version: "test".into(),
+            config: blackbird_structures::MeshStudyConfig::default(),
+            geometry_hash: "geom".into(),
+            bc_hash: "bc".into(),
+            material: "steel".into(),
+            levels: Vec::new(),
+            // Displacement judged at 1%: converged. Its coupled status
+            // is NotConverged only because stress exceeds 1%.
+            displacement_convergence: convergence_report(
+                1.0,
+                ConvergenceStatus::Converged,
+                ConvergenceStatus::NotConverged,
+            ),
+            // Stress judged at its own looser 5%: still not converged
+            // at 8.55%, and that per-quantity verdict is what shows.
+            stress_convergence: convergence_report(
+                5.0,
+                ConvergenceStatus::Converged,
+                ConvergenceStatus::NotConverged,
+            ),
+            richardson_displacement: None,
+            richardson_stress: None,
+            peak_stress_growth: None,
+            overall_status,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mesh_study_convergence_none_is_single_unavailable_row() {
+        let rows = mesh_study_convergence_rows(None);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[0].value.contains("not assumed"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn mesh_study_convergence_shows_per_quantity_verdicts_at_own_tolerances() {
+        let rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert_eq!(rows[0].label, "Overall");
+        assert!(rows[0].value.starts_with("NOT CONVERGED"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Warning);
+        // Displacement passes at its own 1% tolerance even though the
+        // coupled status in its report is NotConverged.
+        assert_eq!(rows[1].label, "Displacement");
+        assert!(rows[1].value.starts_with("CONVERGED"), "{rows:?}");
+        assert!(rows[1].value.contains("0.42%"), "{rows:?}");
+        assert!(rows[1].value.contains("1.00% tolerance"), "{rows:?}");
+        assert!(rows[1].value.contains("observed order 1.87"), "{rows:?}");
+        assert_eq!(rows[1].tone, RowTone::Ok);
+        // Stress fails at its own 5% tolerance; no observed order is
+        // invented for the non-monotonic sequence.
+        assert_eq!(rows[2].label, "Peak stress");
+        assert!(rows[2].value.starts_with("NOT CONVERGED"), "{rows:?}");
+        assert!(rows[2].value.contains("8.55%"), "{rows:?}");
+        assert!(rows[2].value.contains("5.00% tolerance"), "{rows:?}");
+        assert!(rows[2].value.contains("observed order unavailable"), "{rows:?}");
+        assert_eq!(rows[2].tone, RowTone::Warning);
+        assert!(
+            rows.iter()
+                .any(|r| r.value.contains("recorded convergence note")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn mesh_study_convergence_converged_overall_and_nonfinite_change() {
+        let mut rep = mesh_study_report(ConvergenceStatus::Converged);
+        rep.stress_convergence.stress_change_percent = f64::NAN;
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[0].value.starts_with("CONVERGED"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Ok);
+        assert!(
+            rows[2].value.contains("unavailable (non-finite"),
+            "NaN must never render as a percent: {rows:?}"
+        );
+        assert!(!rows[2].value.contains("NaN%"), "{rows:?}");
     }
 }
