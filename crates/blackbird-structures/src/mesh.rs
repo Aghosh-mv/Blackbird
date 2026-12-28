@@ -371,6 +371,37 @@ pub const MESH_QUALITY_SKEWNESS_WARN: f64 = 0.85;
 /// - `element_counts_by_kind` keys are the snake-case kind names
 ///   (`bar2`, `beam2`, `tri3`, `quad4`, `tet4`, `hex8`); only kinds
 ///   present in the mesh appear, and malformed elements are included.
+/// - Physical-group coverage counts every element, malformed and
+///   non-finite included, mirroring `element_counts_by_kind`. The
+///   pre-existing totals keep their meaning: any `Some(physical_tag)`
+///   counts in `physical_tagged_element_count` and `None` counts in
+///   `untagged_element_count`. `physical_group_element_counts` breaks
+///   the tagged total down by named group: a tag that is empty or
+///   whitespace-only is not a named group, so such elements are
+///   counted in `blank_physical_tag_count` instead of under a blank
+///   map key, and
+///   `physical_group_element_counts.values().sum() +
+///   blank_physical_tag_count == physical_tagged_element_count`
+///   always holds for a report this code produces. A non-blank tag is
+///   used as the map key exactly as recorded, with no trimming, so
+///   `" wall "` and `"wall"` are distinct groups — silently merging
+///   them would hide a tagging inconsistency. Blank tags only warn;
+///   they never change [`StructMesh::validate`] behaviour.
+/// - `unreferenced_node_count` counts nodes that no element's node
+///   list references. Only in-range references count (an out-of-range
+///   id references nothing), but a reference from a malformed element
+///   (wrong node count, non-finite coordinates) still counts: the
+///   element does name the node, and its malformation is reported
+///   separately. Membership in a node set alone does not count as a
+///   reference — element reference is the solver-relevant relation,
+///   so a node held only by a set is still unreferenced here. Such
+///   nodes only warn; they never change [`StructMesh::validate`]
+///   behaviour. In a legacy report written before these fields
+///   existed they default to empty/0, which for
+///   `unreferenced_node_count` is indistinguishable from a recorded
+///   0; readers must not present that default as proof that every
+///   node is referenced (see the UI's legacy detection via the
+///   physical-group reconciliation above).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct MeshQualityReport {
     pub node_count: usize,
@@ -557,6 +588,30 @@ pub struct MeshQualityReport {
     pub element_set_count: usize,
     pub physical_tagged_element_count: usize,
     pub untagged_element_count: usize,
+    /// Per-physical-group element counts keyed by the exact
+    /// non-blank `physical_tag` string (no trimming; `" wall "` and
+    /// `"wall"` are distinct). Every element counts, malformed and
+    /// non-finite included. Empty/whitespace-only tags are not named
+    /// groups and are counted in `blank_physical_tag_count` instead,
+    /// so `values().sum() + blank_physical_tag_count ==
+    /// physical_tagged_element_count`. Defaults to empty in legacy
+    /// reports written before this field existed.
+    #[serde(default)]
+    pub physical_group_element_counts: BTreeMap<String, usize>,
+    /// Elements whose `physical_tag` is `Some` but empty or
+    /// whitespace-only. They still count in
+    /// `physical_tagged_element_count` (its meaning is unchanged)
+    /// but belong to no named group. Defaults to 0 in legacy
+    /// reports.
+    #[serde(default)]
+    pub blank_physical_tag_count: usize,
+    /// Nodes referenced by no element's node list (in-range
+    /// references only; a malformed element's in-range references
+    /// still count, node-set membership alone does not). Defaults
+    /// to 0 in legacy reports, where 0 is indistinguishable from a
+    /// recorded "every node referenced".
+    #[serde(default)]
+    pub unreferenced_node_count: usize,
     /// Human-readable poor-quality warnings with counts; empty when clean.
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -791,16 +846,42 @@ impl StructMesh {
         let mut poor_tet4_jacobian_det_count = 0_usize;
         let mut poor_hex8_jacobian_det_count = 0_usize;
         let mut line_lengths = StatAccum::default();
+        // Nodes named by some element's node list. Marked for every
+        // element before the malformed/non-finite skips below, so a
+        // malformed element's in-range references still count; an
+        // out-of-range id references nothing. Node sets deliberately
+        // do not mark a node (see the type-level definitions).
+        let mut referenced_nodes = vec![false; self.nodes.len()];
 
         for el in &self.elements {
             *report
                 .element_counts_by_kind
                 .entry(element_kind_key(el.kind).to_string())
                 .or_insert(0) += 1;
-            if el.physical_tag.is_some() {
-                report.physical_tagged_element_count += 1;
-            } else {
-                report.untagged_element_count += 1;
+            // Physical-group coverage mirrors element_counts_by_kind:
+            // every element counts, malformed/non-finite included.
+            // Any Some(tag) stays "tagged" (the totals' meaning is
+            // unchanged); a blank tag is no named group and is
+            // counted separately, a non-blank tag keys the map
+            // exactly as recorded, untrimmed.
+            match &el.physical_tag {
+                Some(tag) => {
+                    report.physical_tagged_element_count += 1;
+                    if tag.trim().is_empty() {
+                        report.blank_physical_tag_count += 1;
+                    } else {
+                        *report
+                            .physical_group_element_counts
+                            .entry(tag.clone())
+                            .or_insert(0) += 1;
+                    }
+                }
+                None => report.untagged_element_count += 1,
+            }
+            for &nid in &el.nodes {
+                if let Some(referenced) = referenced_nodes.get_mut(nid) {
+                    *referenced = true;
+                }
             }
 
             if el.nodes.len() != el.kind.expected_node_count()
@@ -1083,6 +1164,10 @@ impl StructMesh {
             report.uncovered_boundary_face_count,
             report.non_manifold_face_count,
         ) = boundary_face_coverage(self);
+        report.unreferenced_node_count = referenced_nodes
+            .iter()
+            .filter(|&&referenced| !referenced)
+            .count();
         report.line_element_count = line_lengths.count;
         report.min_line_length_m = line_lengths.min();
         report.max_line_length_m = line_lengths.max();
@@ -1223,6 +1308,21 @@ impl StructMesh {
             report.warnings.push(format!(
                 "{} non-manifold face(s) shared by more than 2 volume elements",
                 report.non_manifold_face_count
+            ));
+        }
+        if report.blank_physical_tag_count > 0 {
+            report.warnings.push(format!(
+                "{} element(s) carry a blank (empty or whitespace-only) \
+                 physical tag; a blank tag is not a named physical group",
+                report.blank_physical_tag_count
+            ));
+        }
+        if report.unreferenced_node_count > 0 {
+            report.warnings.push(format!(
+                "{} node(s) are not referenced by any element \
+                 (node-set membership alone does not count as an \
+                 element reference)",
+                report.unreferenced_node_count
             ));
         }
 
@@ -4050,6 +4150,188 @@ $EndElements
         assert_eq!(back.uncovered_boundary_face_count, 0);
         assert_eq!(back.non_manifold_face_count, 0);
         assert_eq!(back.volume_element_count, rep.volume_element_count);
+    }
+
+    #[test]
+    fn quality_physical_group_counts_reconcile_blank_untagged_and_malformed() {
+        // Named groups, a blank tag in both spellings, an untagged
+        // element, and a malformed element carrying a named tag.
+        // Physical-group coverage counts every element, malformed
+        // included, mirroring element_counts_by_kind; the tagged /
+        // untagged totals keep their meaning (any Some(tag) is
+        // tagged), and map + blank reconciles to the tagged total.
+        let tri = |id: usize, physical_tag: Option<&str>| ElementRecord {
+            id,
+            kind: ElementKind::Tri3,
+            nodes: vec![0, 1, 2],
+            physical_tag: physical_tag.map(str::to_string),
+        };
+        let mesh = StructMesh {
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+            ],
+            elements: vec![
+                tri(0, Some("solid")),
+                tri(1, Some("solid")),
+                // Non-blank tags key the map exactly, untrimmed:
+                // " wall " is its own group, not merged into "wall".
+                tri(2, Some(" wall ")),
+                // Malformed (out-of-range node) but still counted
+                // in its named group.
+                ElementRecord {
+                    id: 3,
+                    kind: ElementKind::Tet4,
+                    nodes: vec![3, 4, 5, 99],
+                    physical_tag: Some("solid".into()),
+                },
+                tri(4, Some("")),
+                tri(5, Some("  \t")),
+                tri(6, None),
+            ],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let rep = mesh.quality_report();
+        assert_eq!(rep.element_count, 7);
+        assert_eq!(rep.malformed_count, 1);
+        assert_eq!(rep.physical_tagged_element_count, 6);
+        assert_eq!(rep.untagged_element_count, 1);
+        assert_eq!(
+            rep.physical_group_element_counts,
+            BTreeMap::from([(" wall ".to_string(), 1), ("solid".to_string(), 3)])
+        );
+        assert_eq!(rep.blank_physical_tag_count, 2);
+        // Reconciliation: every tagged element is in exactly one
+        // named group or in the blank-tag count.
+        let grouped: usize = rep.physical_group_element_counts.values().sum();
+        assert_eq!(
+            grouped + rep.blank_physical_tag_count,
+            rep.physical_tagged_element_count
+        );
+        assert_eq!(rep.unreferenced_node_count, 0);
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("2 element(s) carry a blank")),
+            "{:?}",
+            rep.warnings
+        );
+        // Report round-trips through serde unchanged.
+        let back: MeshQualityReport =
+            serde_json::from_str(&serde_json::to_string(&rep).unwrap()).unwrap();
+        assert_eq!(back, rep);
+    }
+
+    #[test]
+    fn quality_unreferenced_nodes_ignore_node_sets_and_bad_ids() {
+        // Node 3 is referenced only by a malformed element (wrong
+        // node count, plus an out-of-range id): that in-range
+        // reference still counts. Node 4 is held only by a node
+        // set, which is not an element reference, so it alone is
+        // unreferenced. The out-of-range id 99 references nothing
+        // and must not panic.
+        let mut mesh = StructMesh {
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [2.0, 2.0, 2.0],
+            ],
+            elements: vec![
+                ElementRecord {
+                    id: 0,
+                    kind: ElementKind::Tri3,
+                    nodes: vec![0, 1, 2],
+                    physical_tag: None,
+                },
+                ElementRecord {
+                    id: 1,
+                    kind: ElementKind::Tet4,
+                    nodes: vec![3, 99],
+                    physical_tag: None,
+                },
+            ],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        mesh.node_sets.insert("orphan".to_string(), vec![4]);
+        let rep = mesh.quality_report();
+        assert_eq!(rep.malformed_count, 1);
+        assert_eq!(rep.unreferenced_node_count, 1);
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("1 node(s) are not referenced by any element")),
+            "{:?}",
+            rep.warnings
+        );
+
+        // Every node referenced: recorded 0 and no such warning.
+        let rep =
+            tri_mesh(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]).quality_report();
+        assert_eq!(rep.unreferenced_node_count, 0);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+
+        // Empty mesh: no groups, no blank tags, no unreferenced
+        // nodes, no warnings.
+        let empty = StructMesh::default().quality_report();
+        assert!(empty.physical_group_element_counts.is_empty());
+        assert_eq!(empty.blank_physical_tag_count, 0);
+        assert_eq!(empty.unreferenced_node_count, 0);
+        assert!(empty.warnings.is_empty(), "{:?}", empty.warnings);
+    }
+
+    #[test]
+    fn quality_physical_group_and_unreferenced_old_json_without_fields_loads() {
+        // A report written before these fields existed must load
+        // with them defaulted (empty map, 0, 0), not fail. The
+        // defaulted unreferenced 0 is indistinguishable from a
+        // recorded 0 — readers must not treat it as proof.
+        let mesh = StructMesh {
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [2.0, 2.0, 2.0],
+            ],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Tri3,
+                nodes: vec![0, 1, 2],
+                physical_tag: Some("solid".into()),
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let rep = mesh.quality_report();
+        assert_eq!(
+            rep.physical_group_element_counts,
+            BTreeMap::from([("solid".to_string(), 1)])
+        );
+        assert_eq!(rep.unreferenced_node_count, 1);
+        let mut value = serde_json::to_value(&rep).unwrap();
+        let object = value.as_object_mut().unwrap();
+        for field in [
+            "physical_group_element_counts",
+            "blank_physical_tag_count",
+            "unreferenced_node_count",
+        ] {
+            assert!(object.remove(field).is_some(), "field {field} present");
+        }
+        let back: MeshQualityReport = serde_json::from_value(value).unwrap();
+        assert!(back.physical_group_element_counts.is_empty());
+        assert_eq!(back.blank_physical_tag_count, 0);
+        assert_eq!(back.unreferenced_node_count, 0);
+        assert_eq!(
+            back.physical_tagged_element_count,
+            rep.physical_tagged_element_count
+        );
     }
 
     #[test]
