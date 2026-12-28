@@ -2950,6 +2950,26 @@ impl CadPanelState {
                         t,
                     );
                 });
+            // Face-binding audit embedded in the loaded results, read
+            // as recorded, so the CAD-face → mesh-surface association
+            // behind supports/loads can be checked. With nothing
+            // loaded the section still shows, as explicit
+            // UNAVAILABLE.
+            ui.separator();
+            egui::CollapsingHeader::new("Face bindings (CAD → mesh)")
+                .id_salt("face_bindings_loaded_results")
+                .default_open(true)
+                .show(ui, |ui| {
+                    draw_display_rows(
+                        ui,
+                        &crate::cad_rows::face_binding_rows(
+                            self.loaded_results
+                                .as_ref()
+                                .map(|res| res.face_bindings.as_slice()),
+                        ),
+                        t,
+                    );
+                });
             ui.add_space(4.0);
             ui.small("Note: Independent CalculiX (ccx) verification is not yet executed on hosts without ccx.");
         });
