@@ -568,6 +568,40 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
             RowTone::Neutral,
         ),
     });
+    rows.push(match q.hex8_scaled_jacobian_min {
+        // A non-finite or unmeasured minimum is never rendered as a
+        // number: it is UNAVAILABLE, exactly like a legacy report
+        // written before the metric existed.
+        Some(min_sj) if min_sj.is_finite() && q.hex8_scaled_jacobian_measured_count > 0 => row(
+            "Hex8 scaled Jacobian",
+            format!(
+                "min {min_sj:.4}{}, mean {} ({} Hex8 elements measured, \
+                 {} below the warn threshold; 1 is a perfect cube, \
+                 negative is inverted)",
+                q.worst_hex8_scaled_jacobian_element_id
+                    .map(|id| format!(" on element {id}"))
+                    .unwrap_or_else(|| ", element id unavailable".to_string()),
+                q.hex8_scaled_jacobian_mean
+                    .filter(|mean| mean.is_finite())
+                    .map(|mean| format!("{mean:.4}"))
+                    .unwrap_or_else(|| "unavailable".to_string()),
+                q.hex8_scaled_jacobian_measured_count,
+                q.poor_hex8_scaled_jacobian_count
+            ),
+            if q.poor_hex8_scaled_jacobian_count > 0 {
+                RowTone::Warning
+            } else {
+                RowTone::Neutral
+            },
+        ),
+        _ => row(
+            "Hex8 scaled Jacobian",
+            "UNAVAILABLE — no Hex8 elements measured for scaled Jacobian \
+             (none present, all excluded as degenerate/non-finite, or a \
+             legacy report written before it was recorded); not assumed good.",
+            RowTone::Neutral,
+        ),
+    });
     let health_tone = if q.inverted_count > 0 || q.nonfinite_count > 0 || q.malformed_count > 0 {
         RowTone::Error
     } else if q.degenerate_count > 0 {
@@ -2483,6 +2517,11 @@ mod tests {
             tet_quality_mean: Some(0.6543),
             worst_tet_id: Some(7),
             poor_tet_quality_count: 5,
+            hex8_scaled_jacobian_measured_count: 120,
+            hex8_scaled_jacobian_min: Some(0.4321),
+            hex8_scaled_jacobian_mean: Some(0.8765),
+            worst_hex8_scaled_jacobian_element_id: Some(11),
+            poor_hex8_scaled_jacobian_count: 0,
             degenerate_count: 2,
             inverted_count: 1,
             nonfinite_count: 0,
@@ -2530,24 +2569,31 @@ mod tests {
         assert_eq!(rows[3].tone, RowTone::Warning);
         assert_eq!(
             text[4],
-            "Element health=2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
+            "Hex8 scaled Jacobian=min 0.4321 on element 11, mean 0.8765 \
+             (120 Hex8 elements measured, 0 below the warn threshold; \
+             1 is a perfect cube, negative is inverted)"
         );
-        assert_eq!(rows[4].tone, RowTone::Error);
+        assert_eq!(rows[4].tone, RowTone::Neutral);
         assert_eq!(
             text[5],
+            "Element health=2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
+        );
+        assert_eq!(rows[5].tone, RowTone::Error);
+        assert_eq!(
+            text[6],
             "Physical groups=67 of 567 elements tagged, 500 untagged; 2 node sets, 3 element sets"
         );
-        assert_eq!(rows[5].tone, RowTone::Neutral);
+        assert_eq!(rows[6].tone, RowTone::Neutral);
     }
 
     #[test]
     fn mesh_quality_warnings_pass_through_verbatim() {
         let rows = mesh_quality_rows(Some(&full_quality_report()));
-        assert_eq!(rows.len(), 8, "{rows:?}");
-        assert_eq!(rows[6].label, "Mesh warning");
-        assert_eq!(rows[6].value, "3 elements with aspect ratio above 10");
-        assert_eq!(rows[6].tone, RowTone::Warning);
-        assert_eq!(rows[7].value, "1 inverted element");
+        assert_eq!(rows.len(), 9, "{rows:?}");
+        assert_eq!(rows[7].label, "Mesh warning");
+        assert_eq!(rows[7].value, "3 elements with aspect ratio above 10");
+        assert_eq!(rows[7].tone, RowTone::Warning);
+        assert_eq!(rows[8].value, "1 inverted element");
 
         let mut clean = full_quality_report();
         clean.warnings.clear();
@@ -2555,10 +2601,10 @@ mod tests {
         clean.inverted_count = 0;
         clean.malformed_count = 0;
         let rows = mesh_quality_rows(Some(&clean));
-        assert_eq!(rows[4].tone, RowTone::Ok);
-        assert_eq!(rows[6].label, "Mesh warnings");
-        assert_eq!(rows[6].value, "none reported by the quality report");
-        assert_eq!(rows[6].tone, RowTone::Ok);
+        assert_eq!(rows[5].tone, RowTone::Ok);
+        assert_eq!(rows[7].label, "Mesh warnings");
+        assert_eq!(rows[7].value, "none reported by the quality report");
+        assert_eq!(rows[7].tone, RowTone::Ok);
     }
 
     #[test]
@@ -2575,6 +2621,7 @@ mod tests {
             "Characteristic size h=unavailable — no positive-volume elements measured.",
             "Worst aspect ratio=unavailable — no elements contributed an aspect ratio.",
             "Tet4 mean-ratio q=unavailable — no positive-volume Tet4 elements measured.",
+            "Hex8 scaled Jacobian=UNAVAILABLE — no Hex8 elements measured for scaled Jacobian (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Element health=0 degenerate, 0 inverted, 0 nonfinite, 0 malformed",
             "Physical groups=0 of 0 elements tagged, 0 untagged; 0 node sets, 0 element sets",
         ] {
@@ -2587,6 +2634,8 @@ mod tests {
         no_id.worst_aspect_element_id = None;
         no_id.worst_tet_id = None;
         no_id.tet_quality_mean = None;
+        no_id.worst_hex8_scaled_jacobian_element_id = None;
+        no_id.hex8_scaled_jacobian_mean = None;
         let rows = mesh_quality_rows(Some(&no_id));
         assert!(rows[2].value.contains("12.34, element id unavailable"), "{rows:?}");
         assert!(
@@ -2595,6 +2644,59 @@ mod tests {
                 .contains("min 0.0876, element id unavailable, mean unavailable"),
             "{rows:?}"
         );
+        assert!(
+            rows[4]
+                .value
+                .contains("min 0.4321, element id unavailable, mean unavailable"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn mesh_quality_hex8_scaled_jacobian_poor_warns_and_nonfinite_unavailable() {
+        // Poor elements below the warn threshold: Warning tone, count
+        // and worst element shown.
+        let mut poor = full_quality_report();
+        poor.hex8_scaled_jacobian_min = Some(0.1234);
+        poor.poor_hex8_scaled_jacobian_count = 4;
+        let rows = mesh_quality_rows(Some(&poor));
+        assert_eq!(rows[4].label, "Hex8 scaled Jacobian");
+        assert!(
+            rows[4].value.contains("min 0.1234 on element 11")
+                && rows[4].value.contains("4 below the warn threshold"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[4].tone, RowTone::Warning);
+
+        // A non-finite minimum is never rendered: UNAVAILABLE instead,
+        // and no NaN/inf text anywhere in the rows.
+        let mut nonfinite = full_quality_report();
+        nonfinite.hex8_scaled_jacobian_min = Some(f64::NAN);
+        nonfinite.hex8_scaled_jacobian_mean = Some(f64::INFINITY);
+        let rows = mesh_quality_rows(Some(&nonfinite));
+        assert!(rows[4].value.contains("UNAVAILABLE"), "{rows:?}");
+        let joined = rows
+            .iter()
+            .map(|r| format!("{}={}", r.label, r.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !joined.contains("NaN") && !joined.contains("inf"),
+            "{joined}"
+        );
+
+        // Finite minimum but non-finite mean: mean unavailable, the
+        // measured minimum still shown.
+        let mut bad_mean = full_quality_report();
+        bad_mean.hex8_scaled_jacobian_mean = Some(f64::NAN);
+        let rows = mesh_quality_rows(Some(&bad_mean));
+        assert!(
+            rows[4]
+                .value
+                .contains("min 0.4321 on element 11, mean unavailable"),
+            "{rows:?}"
+        );
+        assert!(!rows[4].value.contains("NaN"), "{rows:?}");
     }
 
     #[test]
