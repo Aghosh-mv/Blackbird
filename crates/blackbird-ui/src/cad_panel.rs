@@ -30,6 +30,7 @@ use blackbird_cad::selection::SelectionKind;
 use blackbird_cad::sketch_feature::add_sketch_extrude_feature;
 use blackbird_cad::topological_rebind::RebuildNamingReport;
 use blackbird_structures::mesh_study::{MeshStudyConfig, MeshStudyReport};
+use blackbird_structures::MeshQualityReport;
 use blackbird_structures::workflow::{
     build_l_bracket_document_preview, LBracketParams, WorkflowResults,
 };
@@ -246,6 +247,9 @@ pub struct CadPanelState {
     pub doc_generation: u64,
     pub last_job_stage: Option<CadJobStage>,
     pub loaded_results: Option<WorkflowResults>,
+    /// §10.2 quality of the solved mesh embedded in `loaded_results`,
+    /// computed once at ingest (never per frame) and cleared with it.
+    pub loaded_mesh_quality: Option<MeshQualityReport>,
     pub results_path_text: String,
     pub results_out_dir_text: String,
     pub doc_path_text: String,
@@ -265,6 +269,23 @@ fn hash_bytes_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+/// Render pure `cad_rows` display rows with their severity tones.
+fn draw_display_rows(ui: &mut egui::Ui, rows: &[crate::cad_rows::DisplayRow], t: &Tokens) {
+    for r in rows {
+        let color = match r.tone {
+            crate::cad_rows::RowTone::Error => t.error,
+            crate::cad_rows::RowTone::Warning => t.warning,
+            crate::cad_rows::RowTone::Ok => t.success,
+            crate::cad_rows::RowTone::Neutral => t.text_secondary,
+        };
+        ui.label(
+            egui::RichText::new(format!("{}: {}", r.label, r.value))
+                .small()
+                .color(color),
+        );
+    }
 }
 
 /// D3 structures sync: when a completed exact recompute reports a
@@ -669,6 +690,7 @@ impl CadPanelState {
             doc_generation: 0,
             last_job_stage: None,
             loaded_results: None,
+            loaded_mesh_quality: None,
             results_path_text: "target/structural/l_bracket/results.json".to_string(),
             results_out_dir_text: "target/structural/l_bracket".to_string(),
             doc_path_text: "examples/structural/l_bracket/saved_bracket.bbdoc.json".to_string(),
@@ -1104,6 +1126,7 @@ impl CadPanelState {
                 }),
             ) => {
                 self.results_path_text = results_path.display().to_string();
+                self.loaded_mesh_quality = Some(results.scene.mesh.quality_report());
                 self.loaded_results = Some(*results);
                 match self.snapshot_freshness(&out_snapshot) {
                     SnapshotFreshness::Current => {
@@ -1396,6 +1419,7 @@ impl CadPanelState {
                     .to_string(),
             },
         };
+        self.loaded_mesh_quality = Some(loaded.scene.mesh.quality_report());
         self.loaded_results = Some(loaded);
         self.last_error = None;
         self.last_message = format!("Loaded structural results from '{}'.", path.display());
@@ -1629,6 +1653,7 @@ impl CadPanelState {
         // Prior results/study describe the previous document: clear them
         // rather than retaining under a false badge (accept-or-fix 14-b).
         self.loaded_results = None;
+        self.loaded_mesh_quality = None;
         self.mesh_study_report = None;
         // Reconstruct freshness from the persisted record binding alone
         // (slice 07 §5.2): bound+matching => Current, bound+moved =>
@@ -2639,6 +2664,19 @@ impl CadPanelState {
                 for w in &rep.warnings {
                     ui.label(egui::RichText::new(format!("⚠ {w}")).small().color(t.warning));
                 }
+                // §10.2 quality embedded per level at run time; a legacy
+                // report without it renders UNAVAILABLE, never assumed good.
+                for level in &rep.levels {
+                    egui::CollapsingHeader::new(format!("Mesh quality — {}", level.label))
+                        .id_salt(format!("mesh_quality_level_{}", level.label))
+                        .show(ui, |ui| {
+                            draw_display_rows(
+                                ui,
+                                &crate::cad_rows::mesh_quality_rows(level.quality.as_ref()),
+                                t,
+                            );
+                        });
+                }
             });
         } else {
             ui.small("No mesh study executed on this session. External OCCT + Gmsh workers are required for live multi-level refinement.");
@@ -2736,19 +2774,26 @@ impl CadPanelState {
                 ));
                 ui.small("Stress values shown directly from elemental Tet4 outputs (unaveraged).");
                 ui.separator();
-                for r in crate::cad_rows::equilibrium_rows(res.equilibrium.as_ref())
+                let rows: Vec<_> = crate::cad_rows::equilibrium_rows(res.equilibrium.as_ref())
                     .into_iter()
                     .chain(crate::cad_rows::provenance_rows(res.provenance.as_ref()))
-                {
-                    let color = match r.tone {
-                        crate::cad_rows::RowTone::Error => t.error,
-                        crate::cad_rows::RowTone::Warning => t.warning,
-                        crate::cad_rows::RowTone::Ok => t.success,
-                        crate::cad_rows::RowTone::Neutral => t.text_secondary,
-                    };
-                    ui.label(egui::RichText::new(format!("{}: {}", r.label, r.value)).small().color(color));
-                }
+                    .collect();
+                draw_display_rows(ui, &rows, t);
             }
+            // §10.2 quality of the solved mesh embedded in the loaded
+            // results (computed once at ingest). With nothing loaded the
+            // section still shows, as explicit UNAVAILABLE.
+            ui.separator();
+            egui::CollapsingHeader::new("Mesh quality (§10.2)")
+                .id_salt("mesh_quality_loaded_results")
+                .default_open(true)
+                .show(ui, |ui| {
+                    draw_display_rows(
+                        ui,
+                        &crate::cad_rows::mesh_quality_rows(self.loaded_mesh_quality.as_ref()),
+                        t,
+                    );
+                });
             ui.add_space(4.0);
             ui.small("Note: Independent CalculiX (ccx) verification is not yet executed on hosts without ccx.");
         });
