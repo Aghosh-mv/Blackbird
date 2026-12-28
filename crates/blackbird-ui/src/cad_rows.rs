@@ -4,16 +4,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure row models for CAD topology blockers and result
-//! equilibrium/provenance/mesh-provenance/mesh-quality/stress-singularity
-//! display (PLAN_55 rank 3, PLAN_12H §10.1, §10.2, §10.5).
+//! equilibrium/provenance/mesh-provenance/mesh-quality/stress-singularity/
+//! peak-stress-growth display (PLAN_55 rank 3, PLAN_12H §10.1, §10.2, §10.5).
 //!
 //! Rendering lives in `cad_panel`; everything here is headless-testable
 //! string building. Nothing is invented: a missing equilibrium report or
 //! provenance block renders as UNKNOWN/UNVERIFIED, never as passing, a
 //! missing mesh-provenance record or CAD-face association renders as
 //! UNAVAILABLE, a missing mesh-quality report or metric renders as
-//! unavailable, and a missing or refused stress-singularity summary
-//! never guesses a peak.
+//! unavailable, a missing or refused stress-singularity summary never
+//! guesses a peak, and a missing peak-stress growth assessment or
+//! per-level peak location renders as UNAVAILABLE.
 
 use std::collections::BTreeSet;
 
@@ -21,8 +22,9 @@ use blackbird_structures::assemble::ConstraintPreset;
 use blackbird_structures::mesh_provenance::CadFaceAssociation;
 use blackbird_structures::workflow::{AnalysisProvenance, EquilibriumReport};
 use blackbird_structures::{
-    AveragingPolicy, FaceMeshBinding, LabelledStressPeak, MeshQualityReport, SingularRegion,
-    StressSingularitySummary, StructMesh, StructScene, MESH_PROVENANCE_SCHEMA,
+    AveragingPolicy, FaceMeshBinding, LabelledStressPeak, MeshQualityReport, MeshStudyLevelResult,
+    PeakStressGrowth, PeakStressGrowthAssessment, SingularRegion, StressSingularitySummary,
+    StructMesh, StructScene, MESH_PROVENANCE_SCHEMA,
 };
 
 use crate::cad_workspace::{PersistentSelection, SelectionResolveStatus};
@@ -719,6 +721,145 @@ pub fn stress_singularity_rows(
         ));
     }
     rows.push(row("Note", s.note.clone(), RowTone::Warning));
+    rows
+}
+
+/// Peak-stress growth rows (PLAN_12H §10.5) from the diagnostic stored
+/// in a mesh-study report (`MeshStudyReport::peak_stress_growth`) and
+/// that report's per-level peak locations, read as recorded — nothing
+/// is recomputed here. `None` assessment (no study run, or a legacy
+/// report written before the diagnostic was recorded) is a single
+/// UNAVAILABLE row and assumes nothing about the peak.
+/// `GrowingWithoutBoundSuspected` is the singularity signature: it
+/// renders as a warning, says the peak must not be reported as
+/// converged, and names that it forces the study's overall status to
+/// `NotConverged`. `Settling` says explicitly that it is not a
+/// convergence claim. A level whose peak element id and/or centroid
+/// was not recorded (legacy) renders that part UNAVAILABLE, never
+/// guessed.
+pub fn peak_stress_growth_rows(
+    growth: Option<&PeakStressGrowthAssessment>,
+    levels: &[MeshStudyLevelResult],
+) -> Vec<DisplayRow> {
+    let Some(g) = growth else {
+        return vec![row(
+            "Peak-stress growth",
+            "UNAVAILABLE — no peak-stress growth assessment recorded (no mesh \
+             study run, or a legacy report written before the diagnostic was \
+             recorded); not assumed settling, singular, or converged.",
+            RowTone::Warning,
+        )];
+    };
+    let (verdict, verdict_tone) = match g.classification {
+        PeakStressGrowth::GrowingWithoutBoundSuspected => (
+            "GROWING WITHOUT BOUND SUSPECTED — singularity suspected: the peak \
+             stress keeps rising under refinement, must not be reported as \
+             converged, and forces the study overall status to NotConverged \
+             regardless of the stress tolerance."
+                .to_string(),
+            RowTone::Warning,
+        ),
+        PeakStressGrowth::Settling => (
+            "SETTLING — no unbounded-growth evidence in this sequence; this is \
+             NOT a convergence claim, and a sharp-corner peak must still not be \
+             reported as converged."
+                .to_string(),
+            RowTone::Neutral,
+        ),
+        PeakStressGrowth::InsufficientData => (
+            "INSUFFICIENT DATA — this sequence cannot support a growth or \
+             settling label; that is not evidence the peak stress has settled \
+             or converged."
+                .to_string(),
+            RowTone::Neutral,
+        ),
+    };
+    let mut rows = vec![
+        row("Peak-stress growth", verdict, verdict_tone),
+        row(
+            "Levels assessed",
+            format!("{} refinement level(s)", g.levels),
+            RowTone::Neutral,
+        ),
+        row(
+            "Peak change per refinement",
+            if g.relative_changes_percent.is_empty() {
+                "unavailable — fewer than two levels, so no refinement step \
+                 was recorded."
+                    .to_string()
+            } else {
+                g.relative_changes_percent
+                    .iter()
+                    .map(|change| format!("{change:+.2}%"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+            RowTone::Neutral,
+        ),
+        row("Reason", g.reason.clone(), verdict_tone),
+        row("Note", g.note.clone(), RowTone::Warning),
+    ];
+    for level in levels {
+        let peak = if level.max_von_mises_pa.is_finite() {
+            format!(
+                "{:.3} MPa ({:.3e} Pa)",
+                level.max_von_mises_pa / 1e6,
+                level.max_von_mises_pa
+            )
+        } else {
+            "peak value unavailable (non-finite value recorded)".to_string()
+        };
+        let centroid = level
+            .peak_stress_centroid_m
+            .filter(|c| c.iter().all(|v| v.is_finite()));
+        let (location, tone) = match (level.peak_stress_element_id, centroid) {
+            (Some(id), Some(c)) => (
+                format!(
+                    "on element {id}, centroid [{:.4}, {:.4}, {:.4}] mm \
+                     ([{:.6}, {:.6}, {:.6}] m)",
+                    c[0] * 1e3,
+                    c[1] * 1e3,
+                    c[2] * 1e3,
+                    c[0],
+                    c[1],
+                    c[2]
+                ),
+                RowTone::Neutral,
+            ),
+            (Some(id), None) => (
+                format!(
+                    "on element {id}, centroid UNAVAILABLE — not recorded for \
+                     this level (legacy report); location not guessed"
+                ),
+                RowTone::Warning,
+            ),
+            (None, Some(c)) => (
+                format!(
+                    "element id UNAVAILABLE — not recorded for this level \
+                     (legacy report); centroid [{:.4}, {:.4}, {:.4}] mm \
+                     ([{:.6}, {:.6}, {:.6}] m)",
+                    c[0] * 1e3,
+                    c[1] * 1e3,
+                    c[2] * 1e3,
+                    c[0],
+                    c[1],
+                    c[2]
+                ),
+                RowTone::Warning,
+            ),
+            (None, None) => (
+                "peak element/centroid UNAVAILABLE — not recorded for this \
+                 level (legacy report); location not guessed"
+                    .to_string(),
+                RowTone::Warning,
+            ),
+        };
+        rows.push(row(
+            format!("Peak · {}", level.label),
+            format!("{peak}, {location}"),
+            tone,
+        ));
+    }
     rows
 }
 
@@ -1941,5 +2082,171 @@ mod tests {
             .find(|r| r.label == "Untagged elements")
             .unwrap();
         assert_eq!(untagged.tone, RowTone::Ok);
+    }
+
+    fn peak_level(
+        label: &str,
+        peak_pa: f64,
+        peak_element_id: Option<usize>,
+        peak_centroid_m: Option<[f64; 3]>,
+    ) -> MeshStudyLevelResult {
+        MeshStudyLevelResult {
+            label: label.into(),
+            mesh_size_m: 0.004,
+            node_count: 100,
+            element_count: 500,
+            max_displacement_m: 1.0e-3,
+            max_von_mises_pa: peak_pa,
+            force_residual_n: 0.0,
+            moment_residual_nm: 0.0,
+            run_id: None,
+            results_hash: None,
+            results_path: None,
+            characteristic_size_m: None,
+            quality: None,
+            mesh_provenance: None,
+            peak_stress_element_id: peak_element_id,
+            peak_stress_centroid_m: peak_centroid_m,
+        }
+    }
+
+    fn peak_assessment(
+        classification: PeakStressGrowth,
+        relative_changes_percent: Vec<f64>,
+    ) -> PeakStressGrowthAssessment {
+        PeakStressGrowthAssessment {
+            classification,
+            levels: 3,
+            relative_changes_percent,
+            reason: "recorded reason".into(),
+            note: "recorded note: 'settling' is not a convergence claim".into(),
+        }
+    }
+
+    #[test]
+    fn peak_stress_growth_none_is_single_unavailable_row() {
+        // Even with levels present, no recorded assessment is one
+        // UNAVAILABLE row; nothing is assumed about the peak.
+        let levels = vec![peak_level(
+            "fine",
+            165.0e6,
+            Some(42),
+            Some([0.01, 0.0, 0.0]),
+        )];
+        let rows = peak_stress_growth_rows(None, &levels);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].label, "Peak-stress growth");
+        assert!(rows[0].value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[0].value.contains("not assumed"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn peak_stress_growth_growing_warns_singularity_and_not_converged() {
+        let growth = peak_assessment(
+            PeakStressGrowth::GrowingWithoutBoundSuspected,
+            vec![30.0, 26.923_076_9],
+        );
+        let rows = peak_stress_growth_rows(Some(&growth), &[]);
+        assert_eq!(rows[0].label, "Peak-stress growth");
+        assert_eq!(rows[0].tone, RowTone::Warning);
+        for needle in [
+            "GROWING WITHOUT BOUND SUSPECTED",
+            "singularity suspected",
+            "must not be reported as converged",
+            "forces the study overall status to NotConverged",
+        ] {
+            assert!(
+                rows[0].value.contains(needle),
+                "missing {needle} in {rows:?}"
+            );
+        }
+        let joined = rows
+            .iter()
+            .map(|r| format!("{}={}", r.label, r.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in [
+            "Levels assessed=3 refinement level(s)",
+            "Peak change per refinement=+30.00%, +26.92%",
+            "Reason=recorded reason",
+            "Note=recorded note",
+        ] {
+            assert!(joined.contains(needle), "missing {needle} in:\n{joined}");
+        }
+    }
+
+    #[test]
+    fn peak_stress_growth_settling_is_not_a_convergence_claim() {
+        let growth = peak_assessment(PeakStressGrowth::Settling, vec![10.0, 4.545_454_5]);
+        let rows = peak_stress_growth_rows(Some(&growth), &[]);
+        assert!(rows[0].value.starts_with("SETTLING"), "{rows:?}");
+        assert!(
+            rows[0].value.contains("NOT a convergence claim"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[0]
+                .value
+                .contains("must still not be reported as converged"),
+            "{rows:?}"
+        );
+        // Settling is never rendered as a passing/green verdict.
+        assert_eq!(rows[0].tone, RowTone::Neutral);
+        assert!(rows[2].value.contains("+10.00%, +4.55%"), "{rows:?}");
+    }
+
+    #[test]
+    fn peak_stress_growth_insufficient_data_is_plain_and_not_settled() {
+        let growth = peak_assessment(PeakStressGrowth::InsufficientData, Vec::new());
+        let rows = peak_stress_growth_rows(Some(&growth), &[]);
+        assert!(rows[0].value.starts_with("INSUFFICIENT DATA"), "{rows:?}");
+        assert!(
+            rows[0]
+                .value
+                .contains("not evidence the peak stress has settled"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[0].tone, RowTone::Neutral);
+        assert!(rows[2].value.contains("unavailable"), "{rows:?}");
+    }
+
+    #[test]
+    fn peak_stress_growth_per_level_peak_and_legacy_unavailable() {
+        let growth = peak_assessment(
+            PeakStressGrowth::GrowingWithoutBoundSuspected,
+            vec![30.0, 26.92],
+        );
+        let levels = vec![
+            peak_level("coarse", 100.0e6, Some(7), Some([0.01, 0.002, -0.001])),
+            peak_level("medium", 130.0e6, Some(9), None),
+            peak_level("fine", 165.0e6, None, None),
+        ];
+        let rows = peak_stress_growth_rows(Some(&growth), &levels);
+        let peaks: Vec<&DisplayRow> = rows
+            .iter()
+            .filter(|r| r.label.starts_with("Peak · "))
+            .collect();
+        assert_eq!(peaks.len(), 3, "{rows:?}");
+        assert_eq!(peaks[0].label, "Peak · coarse");
+        assert_eq!(
+            peaks[0].value,
+            "100.000 MPa (1.000e8 Pa), on element 7, centroid \
+             [10.0000, 2.0000, -1.0000] mm ([0.010000, 0.002000, -0.001000] m)"
+        );
+        assert_eq!(peaks[0].tone, RowTone::Neutral);
+        // Recorded id without a centroid: id shown, centroid UNAVAILABLE.
+        assert!(peaks[1].value.contains("130.000 MPa"), "{peaks:?}");
+        assert!(peaks[1].value.contains("on element 9"), "{peaks:?}");
+        assert!(peaks[1].value.contains("centroid UNAVAILABLE"), "{peaks:?}");
+        assert_eq!(peaks[1].tone, RowTone::Warning);
+        // Legacy level with neither recorded: UNAVAILABLE, never guessed.
+        assert!(peaks[2].value.contains("165.000 MPa"), "{peaks:?}");
+        assert!(
+            peaks[2].value.contains("peak element/centroid UNAVAILABLE"),
+            "{peaks:?}"
+        );
+        assert!(peaks[2].value.contains("not guessed"), "{peaks:?}");
+        assert_eq!(peaks[2].tone, RowTone::Warning);
     }
 }
