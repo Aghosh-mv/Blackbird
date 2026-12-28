@@ -207,7 +207,11 @@ pub const MESH_QUALITY_TET_MEAN_RATIO_WARN: f64 = 0.1;
 ///   `<= MESH_QUALITY_DEGENERATE_MEASURE_EPS` (for signed volumes the
 ///   magnitude, so an inverted element is not double-counted) or that
 ///   have a zero-length measured edge. `inverted_count` counts Tet4/Hex8
-///   elements with signed volume `< -MESH_QUALITY_DEGENERATE_MEASURE_EPS`.
+///   elements with signed volume `< -MESH_QUALITY_DEGENERATE_MEASURE_EPS`,
+///   plus Hex8 elements that are only locally inverted or degenerate:
+///   minimum Jacobian determinant over the 8 corners and the 2x2x2 Gauss
+///   points `<= MESH_QUALITY_DEGENERATE_MEASURE_EPS` even when the
+///   approximate signed volume is still positive (counted once).
 ///   `nonfinite_count` counts elements referencing a non-finite node
 ///   coordinate or producing a non-finite measure/edge.
 ///   `malformed_count` counts elements with the wrong node count for
@@ -434,6 +438,22 @@ impl StructMesh {
                     "element {} ({:?}) is degenerate or inverted (measure={measure:.3e})",
                     el.id, el.kind
                 ));
+            } else if el.kind == ElementKind::Hex8 {
+                // The 5-tet approximate volume can stay positive for a
+                // locally inverted Hex8 (negative Jacobian determinant at
+                // a corner/Gauss point), so sample the determinant too —
+                // the same refusal assembly applies at its Gauss points.
+                // Only reached when the measure passed, so an element
+                // never earns both errors.
+                let pts: Vec<[f64; 3]> = el.nodes.iter().map(|&i| self.nodes[i]).collect();
+                let min_det = hex8_min_sampled_jacobian_det(&pts);
+                if !min_det.is_finite() || min_det <= MESH_QUALITY_DEGENERATE_MEASURE_EPS {
+                    errors.push(format!(
+                        "element {} is a locally inverted or degenerate Hex8 \
+                         (min sampled Jacobian determinant={min_det:.3e})",
+                        el.id
+                    ));
+                }
             }
             if measure < min_measure {
                 min_measure = measure;
@@ -502,7 +522,13 @@ impl StructMesh {
             }
 
             let is_volume = matches!(el.kind, ElementKind::Tet4 | ElementKind::Hex8);
-            let inverted = is_volume && measure < -MESH_QUALITY_DEGENERATE_MEASURE_EPS;
+            // A Hex8 can be locally inverted (non-positive sampled
+            // Jacobian determinant) while its approximate signed volume
+            // stays positive; that counts as inverted too, once.
+            let locally_inverted_hex8 = el.kind == ElementKind::Hex8
+                && hex8_min_sampled_jacobian_det(&pts) <= MESH_QUALITY_DEGENERATE_MEASURE_EPS;
+            let inverted = (is_volume && measure < -MESH_QUALITY_DEGENERATE_MEASURE_EPS)
+                || locally_inverted_hex8;
             if inverted {
                 report.inverted_count += 1;
             }
@@ -589,8 +615,11 @@ impl StructMesh {
 
         if report.inverted_count > 0 {
             report.warnings.push(format!(
-                "{} inverted volume element(s) (signed volume < -{:.0e})",
-                report.inverted_count, MESH_QUALITY_DEGENERATE_MEASURE_EPS
+                "{} inverted volume element(s) (signed volume < -{:.0e} or \
+                 locally inverted/degenerate Hex8 Jacobian determinant <= {:.0e})",
+                report.inverted_count,
+                MESH_QUALITY_DEGENERATE_MEASURE_EPS,
+                MESH_QUALITY_DEGENERATE_MEASURE_EPS
             ));
         }
         if report.degenerate_count > 0 {
@@ -762,6 +791,59 @@ fn hex8_approx_volume_points(pts: &[[f64; 3]]) -> f64 {
 fn hex8_approx_volume(nodes: &[[f64; 3]], idx: &[usize]) -> f64 {
     let pts: Vec<[f64; 3]> = idx.iter().map(|&i| nodes[i]).collect();
     hex8_approx_volume_points(&pts)
+}
+
+/// Hex8 node signs in natural coordinates, in element node order. This is
+/// the shared convention of `element.rs` (`HEX_SIGNS`, private there, so
+/// replicated here): node order `[(-,-,-), (+,-,-), (+,+,-), (-,+,-),
+/// (-,-,+), (+,-,+), (+,+,+), (-,+,+)]`.
+const HEX8_NODE_SIGNS: [[f64; 3]; 8] = [
+    [-1.0, -1.0, -1.0],
+    [1.0, -1.0, -1.0],
+    [1.0, 1.0, -1.0],
+    [-1.0, 1.0, -1.0],
+    [-1.0, -1.0, 1.0],
+    [1.0, -1.0, 1.0],
+    [1.0, 1.0, 1.0],
+    [-1.0, 1.0, 1.0],
+];
+
+/// Minimum Hex8 Jacobian determinant sampled at the 8 corners (natural
+/// coordinates `±1`) and the 2x2x2 Gauss points (`±1/sqrt(3)`, the points
+/// assembly integrates at). A non-positive minimum means the element is
+/// locally inverted or degenerate somewhere even if its approximate
+/// signed volume is positive. Same Jacobian construction as
+/// `element.rs::hex8_jacobian_det`: `J[row=nat][col=phys] =
+/// sum_a dN_a/dnat_row * pts[a][col]`, determinant of that matrix.
+/// `pts` must hold exactly 8 points in [`HEX8_NODE_SIGNS`] order.
+fn hex8_min_sampled_jacobian_det(pts: &[[f64; 3]]) -> f64 {
+    debug_assert_eq!(pts.len(), 8);
+    let gauss = 1.0 / 3.0_f64.sqrt();
+    let mut min_det = f64::INFINITY;
+    for scale in [1.0, gauss] {
+        for signs in HEX8_NODE_SIGNS {
+            let (xi, eta, zeta) = (scale * signs[0], scale * signs[1], scale * signs[2]);
+            let mut jac = [[0.0_f64; 3]; 3];
+            for (a, [sx, sy, sz]) in HEX8_NODE_SIGNS.iter().enumerate() {
+                let d_nat = [
+                    0.125 * sx * (1.0 + sy * eta) * (1.0 + sz * zeta),
+                    0.125 * sy * (1.0 + sx * xi) * (1.0 + sz * zeta),
+                    0.125 * sz * (1.0 + sx * xi) * (1.0 + sy * eta),
+                ];
+                for r in 0..3 {
+                    for c in 0..3 {
+                        jac[r][c] += d_nat[r] * pts[a][c];
+                    }
+                }
+            }
+            let cr = cross(jac[1], jac[2]);
+            let det = jac[0][0] * cr[0] + jac[0][1] * cr[1] + jac[0][2] * cr[2];
+            if det < min_det {
+                min_det = det;
+            }
+        }
+    }
+    min_det
 }
 
 /// Generates a structured 3D Hex8 box mesh `[0, lx] x [0, ly] x [0, lz]`.
@@ -1890,6 +1972,113 @@ $EndElements
         assert_eq!(rep.node_set_count, 2, "x_min and x_max");
         assert_eq!(rep.element_set_count, 0);
         assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    }
+
+    fn hex8_mesh(nodes: Vec<[f64; 3]>) -> StructMesh {
+        StructMesh {
+            nodes,
+            elements: vec![ElementRecord {
+                id: 42,
+                kind: ElementKind::Hex8,
+                nodes: (0..8).collect(),
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        }
+    }
+
+    fn unit_hex8_nodes() -> Vec<[f64; 3]> {
+        vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ]
+    }
+
+    #[test]
+    fn locally_inverted_hex8_is_caught_by_validate_and_quality() {
+        // Same fixture as numerical_benchmarks: node 6 pulled to
+        // (0, 0, 1). The 5-tet approximate volume is +1/3, so the old
+        // measure-only check passed it; the Jacobian determinant is
+        // -0.125 at the (+,+,+) corner (0 at the (+,-,+) and (-,+,+)
+        // corners) and about -3.05e-2 at the (+,+,+) Gauss point, so
+        // both sample sets catch it.
+        let mut nodes = unit_hex8_nodes();
+        nodes[6] = [0.0, 0.0, 1.0];
+        assert!(
+            hex8_approx_volume_points(&nodes) > 0.0,
+            "fixture must keep a positive approximate volume"
+        );
+        assert!((hex8_min_sampled_jacobian_det(&nodes) + 0.125).abs() < 1e-12);
+
+        let mesh = hex8_mesh(nodes);
+        let rep = mesh.validate();
+        assert!(!rep.valid, "locally inverted Hex8 must not validate");
+        assert_eq!(rep.errors.len(), 1, "{:?}", rep.errors);
+        assert!(
+            rep.errors[0].contains("element 42")
+                && rep.errors[0].contains("locally inverted or degenerate Hex8")
+                && rep.errors[0].contains("-1.250e-1"),
+            "{:?}",
+            rep.errors
+        );
+
+        let quality = mesh.quality_report();
+        assert_eq!(quality.inverted_count, 1);
+        assert_eq!(quality.degenerate_count, 0);
+        assert!(quality.warnings.iter().any(|w| w.contains("inverted")));
+    }
+
+    #[test]
+    fn distorted_valid_hex8_still_validates_clean() {
+        // Non-axis-aligned warped hex; every sampled Jacobian
+        // determinant is positive (hand-checked minimum about 0.099
+        // at the (+,+,-) corner).
+        let mesh = hex8_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.2, 0.1, 0.05],
+            [1.1, 1.0, 0.15],
+            [0.1, 0.9, -0.05],
+            [0.15, -0.05, 1.1],
+            [1.3, 0.0, 1.2],
+            [1.2, 1.1, 1.05],
+            [0.0, 1.0, 0.95],
+        ]);
+        let rep = mesh.validate();
+        assert!(rep.valid, "errors: {:?}", rep.errors);
+        assert_eq!(mesh.quality_report().inverted_count, 0);
+    }
+
+    #[test]
+    fn mirrored_hex8_is_invalid_and_counted_once() {
+        // x -> 1 - x flips orientation everywhere: approximate volume
+        // -1 and every sampled determinant -0.125. One validation
+        // error and one inverted count, not two.
+        let nodes: Vec<[f64; 3]> = unit_hex8_nodes()
+            .into_iter()
+            .map(|p| [1.0 - p[0], p[1], p[2]])
+            .collect();
+        let mesh = hex8_mesh(nodes);
+        let rep = mesh.validate();
+        assert!(!rep.valid);
+        assert_eq!(rep.errors.len(), 1, "{:?}", rep.errors);
+        assert_eq!(mesh.quality_report().inverted_count, 1);
+    }
+
+    #[test]
+    fn structured_hex8_box_has_no_locally_inverted_elements() {
+        // Guards the sampled-Jacobian sign convention against the
+        // generator's node ordering.
+        let mesh = generate_hex8_box(1.0, 0.2, 0.2, 4, 2, 2).unwrap();
+        let rep = mesh.validate();
+        assert!(rep.valid, "errors: {:?}", rep.errors);
+        assert_eq!(mesh.quality_report().inverted_count, 0);
     }
 
     #[test]
