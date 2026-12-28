@@ -2714,6 +2714,20 @@ impl CadPanelState {
                 for w in &rep.warnings {
                     ui.label(egui::RichText::new(format!("⚠ {w}")).small().color(t.warning));
                 }
+                // §10.4/§10.5 convergence verdicts stored in the report
+                // at run time: overall plus each quantity at its own
+                // tolerance, read as recorded, never recomputed here.
+                ui.separator();
+                egui::CollapsingHeader::new("Convergence verdict (§10.4)")
+                    .id_salt("mesh_study_convergence")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        draw_display_rows(
+                            ui,
+                            &crate::cad_rows::mesh_study_convergence_rows(Some(rep)),
+                            t,
+                        );
+                    });
                 // §10.5 peak-stress growth diagnostic stored in the
                 // report at run time, with each level's recorded peak
                 // element/centroid; read as recorded, never recomputed
