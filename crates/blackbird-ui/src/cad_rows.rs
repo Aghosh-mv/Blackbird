@@ -5,8 +5,9 @@
 
 //! Pure row models for CAD topology blockers and result
 //! equilibrium/provenance/mesh-provenance/mesh-quality/stress-singularity/
-//! peak-stress-growth/mesh-study-convergence/failure-summary display
-//! (PLAN_55 rank 3, PLAN_12H §10.1, §10.2, §10.5).
+//! peak-stress-growth/mesh-study-convergence/failure-summary/
+//! face-binding-audit display (PLAN_55 rank 3, PLAN_12H §10.1, §10.2,
+//! §10.5).
 //!
 //! Rendering lives in `cad_panel`; everything here is headless-testable
 //! string building. Nothing is invented: a missing equilibrium report or
@@ -15,8 +16,10 @@
 //! UNAVAILABLE, a missing mesh-quality report or metric renders as
 //! unavailable, a missing or refused stress-singularity summary never
 //! guesses a peak, a missing peak-stress growth assessment or
-//! per-level peak location renders as UNAVAILABLE, and a missing or
-//! empty failure report never invents a worst element or a verdict.
+//! per-level peak location renders as UNAVAILABLE, a missing or
+//! empty failure report never invents a worst element or a verdict,
+//! and a missing or empty face-binding list never assumes a
+//! CAD-face → mesh-surface association.
 
 use std::collections::BTreeSet;
 
@@ -1166,6 +1169,210 @@ pub fn failure_summary_rows(report: Option<&FailureReport>) -> Vec<DisplayRow> {
                  is rendered as a number"
             ),
             RowTone::Error,
+        ));
+    }
+    rows
+}
+
+/// Face-binding audit rows (PLAN_55 P1 / PLAN_12H §11) from the
+/// [`FaceMeshBinding`] records embedded in loaded workflow results,
+/// read as recorded — nothing is recomputed or re-associated here.
+/// `None` (nothing loaded) is a single UNAVAILABLE row and assumes
+/// no binding; an empty list says explicitly that no bindings were
+/// recorded, so the CAD-face → mesh-surface association behind
+/// supports/loads is unverified (that alone does not invalidate the
+/// solve). Otherwise a summary row (count, minimum finite
+/// confidence and its kernel face) precedes one row per binding,
+/// sorted by kernel face id then surface group. The 0.5 confidence
+/// warning threshold is display-only: it colours the summary and
+/// the binding row, it is not a solve verdict and gates nothing.
+/// A duplicate kernel face id or surface group is named in a
+/// warning row as an ambiguous association. Non-finite numeric
+/// fields render unavailable, never as NaN/inf; a missing score
+/// margin or tolerance says so, with the single-candidate reason
+/// claimed only when at most one candidate was considered.
+pub fn face_binding_rows(bindings: Option<&[FaceMeshBinding]>) -> Vec<DisplayRow> {
+    let Some(bindings) = bindings else {
+        return vec![row(
+            "Face bindings",
+            "UNAVAILABLE — no face bindings (nothing loaded); no \
+             CAD-face → mesh-surface association is assumed.",
+            RowTone::Warning,
+        )];
+    };
+    if bindings.is_empty() {
+        return vec![row(
+            "Face bindings",
+            "no face bindings recorded — the CAD-face → mesh-surface \
+             association behind supports/loads is unverified; this does \
+             not by itself invalidate the solve.",
+            RowTone::Warning,
+        )];
+    }
+    let mut sorted: Vec<&FaceMeshBinding> = bindings.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.kernel_face_id
+            .cmp(&b.kernel_face_id)
+            .then_with(|| a.surface_group.cmp(&b.surface_group))
+    });
+    // Minimum finite confidence; ties keep the first binding in
+    // sorted order (smallest kernel face id, then surface group).
+    let mut min_confidence: Option<&FaceMeshBinding> = None;
+    for binding in &sorted {
+        if binding.confidence.is_finite()
+            && min_confidence.is_none_or(|min| binding.confidence < min.confidence)
+        {
+            min_confidence = Some(binding);
+        }
+    }
+    let mut rows = vec![match min_confidence {
+        Some(min) => row(
+            "Face bindings",
+            format!(
+                "{} binding(s); minimum confidence {:.3} on kernel face {}{}",
+                sorted.len(),
+                min.confidence,
+                min.kernel_face_id,
+                if min.confidence < 0.5 {
+                    " — below the 0.500 display-only warning threshold"
+                } else {
+                    ""
+                }
+            ),
+            if min.confidence < 0.5 {
+                RowTone::Warning
+            } else {
+                RowTone::Neutral
+            },
+        ),
+        None => row(
+            "Face bindings",
+            format!(
+                "{} binding(s); minimum confidence unavailable \
+                 (non-finite value recorded on every binding)",
+                sorted.len()
+            ),
+            RowTone::Warning,
+        ),
+    }];
+    let mut seen_faces = BTreeSet::new();
+    let mut duplicate_faces = BTreeSet::new();
+    let mut seen_groups = BTreeSet::new();
+    let mut duplicate_groups = BTreeSet::new();
+    for binding in &sorted {
+        if !seen_faces.insert(binding.kernel_face_id) {
+            duplicate_faces.insert(binding.kernel_face_id);
+        }
+        if !seen_groups.insert(binding.surface_group.as_str()) {
+            duplicate_groups.insert(binding.surface_group.as_str());
+        }
+    }
+    if !duplicate_faces.is_empty() || !duplicate_groups.is_empty() {
+        let mut parts = Vec::new();
+        if !duplicate_faces.is_empty() {
+            parts.push(format!(
+                "duplicate kernel face id(s): {}",
+                duplicate_faces
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !duplicate_groups.is_empty() {
+            parts.push(format!(
+                "duplicate surface group(s): {}",
+                duplicate_groups
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        rows.push(row(
+            "Duplicate bindings",
+            format!("ambiguous association — {}", parts.join("; ")),
+            RowTone::Warning,
+        ));
+    }
+    let unavailable = "unavailable (non-finite value recorded)";
+    let percent = |value: f64| {
+        if value.is_finite() && (value * 100.0).is_finite() {
+            format!("{:.2}%", value * 100.0)
+        } else if value.is_finite() {
+            format!("{value:.3e} (relative)")
+        } else {
+            unavailable.to_string()
+        }
+    };
+    let length = |value_m: f64| {
+        if value_m.is_finite() && (value_m * 1e3).is_finite() {
+            format!("{:.4} mm ({value_m:.3e} m)", value_m * 1e3)
+        } else if value_m.is_finite() {
+            format!("{value_m:.3e} m")
+        } else {
+            unavailable.to_string()
+        }
+    };
+    let decimal = |value: f64| {
+        if value.is_finite() {
+            format!("{value:.3}")
+        } else {
+            unavailable.to_string()
+        }
+    };
+    for binding in &sorted {
+        let score_margin = match binding.score_margin {
+            Some(margin) => decimal(margin),
+            None if binding.candidates_considered <= 1 => {
+                "unavailable (single candidate within tolerance)".to_string()
+            }
+            None => "unavailable (none recorded)".to_string(),
+        };
+        let tolerance = match &binding.tolerance {
+            Some(tol) => format!(
+                "tolerance area rel tol {}, centroid tol {}, ambiguity score gap {}",
+                percent(tol.area_rel_tol),
+                length(tol.centroid_tol_m),
+                decimal(tol.ambiguity_score_gap)
+            ),
+            None => "tolerance unavailable (legacy record)".to_string(),
+        };
+        let non_finite = !binding.area_rel_error.is_finite()
+            || !binding.centroid_error_m.is_finite()
+            || !binding.confidence.is_finite()
+            || binding
+                .score_margin
+                .is_some_and(|margin| !margin.is_finite())
+            || binding.tolerance.is_some_and(|tol| {
+                !tol.area_rel_tol.is_finite()
+                    || !tol.centroid_tol_m.is_finite()
+                    || !tol.ambiguity_score_gap.is_finite()
+            });
+        let tone = if non_finite
+            || binding.confidence < 0.5
+            || duplicate_faces.contains(&binding.kernel_face_id)
+            || duplicate_groups.contains(binding.surface_group.as_str())
+        {
+            RowTone::Warning
+        } else {
+            RowTone::Neutral
+        };
+        rows.push(row(
+            format!(
+                "Face F{} → {}",
+                binding.kernel_face_id, binding.surface_group
+            ),
+            format!(
+                "{} nodes, area rel error {}, centroid error {}, confidence {}, \
+                 {} candidate(s) considered, score margin {score_margin}, {tolerance}",
+                binding.node_count,
+                percent(binding.area_rel_error),
+                length(binding.centroid_error_m),
+                decimal(binding.confidence),
+                binding.candidates_considered,
+            ),
+            tone,
         ));
     }
     rows
@@ -2906,5 +3113,215 @@ mod tests {
         let verdict = failure_row(&rows, "Acceptance verdict");
         assert!(verdict.value.contains("no verdict recorded"), "{rows:?}");
         assert_eq!(verdict.tone, RowTone::Neutral);
+    }
+
+    fn face_binding(
+        kernel_face_id: usize,
+        surface_group: &str,
+        confidence: f64,
+    ) -> FaceMeshBinding {
+        FaceMeshBinding {
+            kernel_face_id,
+            surface_group: surface_group.to_string(),
+            node_count: 42,
+            area_rel_error: 0.0125,
+            centroid_error_m: 0.000_25,
+            confidence,
+            score_margin: Some(0.125),
+            candidates_considered: 3,
+            tolerance: Some(blackbird_structures::FaceAssociationTolerance {
+                area_rel_tol: 0.05,
+                centroid_tol_m: 0.001,
+                ambiguity_score_gap: 0.05,
+            }),
+        }
+    }
+
+    #[test]
+    fn face_binding_none_is_single_unavailable_row() {
+        let rows = face_binding_rows(None);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].label, "Face bindings");
+        assert!(rows[0].value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[0].value.contains("nothing loaded"), "{rows:?}");
+        assert!(
+            rows[0].value.contains("no CAD-face"),
+            "no binding may be assumed: {rows:?}"
+        );
+        assert_eq!(rows[0].tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn face_binding_empty_is_explicit_unverified_row() {
+        let rows = face_binding_rows(Some(&[]));
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].label, "Face bindings");
+        assert!(
+            rows[0].value.contains("no face bindings recorded"),
+            "{rows:?}"
+        );
+        assert!(rows[0].value.contains("unverified"), "{rows:?}");
+        assert!(
+            rows[0]
+                .value
+                .contains("does not by itself invalidate the solve"),
+            "empty bindings must not be phrased as invalidating the solve: {rows:?}"
+        );
+        assert_eq!(rows[0].tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn face_binding_sorted_rows_and_min_confidence_summary() {
+        // Hand-computed: area error 0.0125 = 1.25%, centroid error
+        // 0.00025 m = 0.2500 mm, tolerance 0.05 = 5.00% / 0.001 m =
+        // 1.0000 mm. Input is out of order; rows sort by kernel face
+        // id, and the minimum confidence is face 7's 0.420, below
+        // the 0.500 display-only warning threshold.
+        let bindings = vec![
+            face_binding(7, "face_7", 0.42),
+            face_binding(3, "face_3", 0.9),
+            face_binding(5, "face_5", 0.75),
+        ];
+        let rows = face_binding_rows(Some(&bindings));
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(rows[0].label, "Face bindings");
+        assert_eq!(
+            rows[0].value,
+            "3 binding(s); minimum confidence 0.420 on kernel face 7 — \
+             below the 0.500 display-only warning threshold"
+        );
+        assert_eq!(rows[0].tone, RowTone::Warning);
+        let labels: Vec<&str> = rows[1..].iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Face F3 → face_3", "Face F5 → face_5", "Face F7 → face_7"]
+        );
+        assert_eq!(
+            rows[1].value,
+            "42 nodes, area rel error 1.25%, centroid error 0.2500 mm \
+             (2.500e-4 m), confidence 0.900, 3 candidate(s) considered, \
+             score margin 0.125, tolerance area rel tol 5.00%, centroid \
+             tol 1.0000 mm (1.000e-3 m), ambiguity score gap 0.050"
+        );
+        assert_eq!(rows[1].tone, RowTone::Neutral);
+        assert_eq!(rows[3].tone, RowTone::Warning);
+
+        // Minimum confidence at/above the display-only threshold:
+        // neutral summary, no threshold suffix.
+        let rows = face_binding_rows(Some(&bindings[1..2]));
+        assert_eq!(
+            rows[0].value,
+            "1 binding(s); minimum confidence 0.900 on kernel face 3"
+        );
+        assert_eq!(rows[0].tone, RowTone::Neutral);
+    }
+
+    #[test]
+    fn face_binding_nonfinite_fields_render_unavailable_never_nan_inf() {
+        let mut binding = face_binding(3, "face_3", f64::NAN);
+        binding.area_rel_error = f64::NAN;
+        binding.centroid_error_m = f64::INFINITY;
+        binding.score_margin = Some(f64::NEG_INFINITY);
+        binding.tolerance = Some(blackbird_structures::FaceAssociationTolerance {
+            area_rel_tol: f64::NAN,
+            centroid_tol_m: f64::INFINITY,
+            ambiguity_score_gap: f64::NAN,
+        });
+        let rows = face_binding_rows(Some(&[binding]));
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        // No finite confidence exists, so no minimum is invented.
+        assert_eq!(
+            rows[0].value,
+            "1 binding(s); minimum confidence unavailable (non-finite \
+             value recorded on every binding)"
+        );
+        assert_eq!(rows[0].tone, RowTone::Warning);
+        assert_eq!(
+            rows[1].value,
+            "42 nodes, area rel error unavailable (non-finite value \
+             recorded), centroid error unavailable (non-finite value \
+             recorded), confidence unavailable (non-finite value \
+             recorded), 3 candidate(s) considered, score margin \
+             unavailable (non-finite value recorded), tolerance area \
+             rel tol unavailable (non-finite value recorded), centroid \
+             tol unavailable (non-finite value recorded), ambiguity \
+             score gap unavailable (non-finite value recorded)"
+        );
+        assert_eq!(rows[1].tone, RowTone::Warning);
+        let joined = rows
+            .iter()
+            .map(|r| r.value.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined.contains("NaN"), "{joined}");
+        assert!(!joined.contains("inf"), "{joined}");
+    }
+
+    #[test]
+    fn face_binding_duplicates_named_as_ambiguous_association() {
+        // Kernel face 3 is bound twice and surface group face_a is
+        // claimed by two faces; both duplicates are named.
+        let bindings = vec![
+            face_binding(5, "face_a", 0.85),
+            face_binding(3, "face_b", 0.8),
+            face_binding(3, "face_a", 0.9),
+        ];
+        let rows = face_binding_rows(Some(&bindings));
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert_eq!(rows[1].label, "Duplicate bindings");
+        assert_eq!(
+            rows[1].value,
+            "ambiguous association — duplicate kernel face id(s): 3; \
+             duplicate surface group(s): face_a"
+        );
+        assert_eq!(rows[1].tone, RowTone::Warning);
+        let labels: Vec<&str> = rows[2..].iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Face F3 → face_a", "Face F3 → face_b", "Face F5 → face_a"]
+        );
+        assert!(
+            rows[2..].iter().all(|r| r.tone == RowTone::Warning),
+            "every duplicate-involved binding row warns: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn face_binding_legacy_none_margin_and_tolerance() {
+        // Face 3 considered a single candidate, so its missing
+        // margin may say so; face 5 considered four, so its missing
+        // margin is only "none recorded". Neither carries a
+        // tolerance record (legacy).
+        let mut single = face_binding(3, "face_3", 0.9);
+        single.score_margin = None;
+        single.candidates_considered = 1;
+        single.tolerance = None;
+        let mut legacy = face_binding(5, "face_5", 0.8);
+        legacy.score_margin = None;
+        legacy.candidates_considered = 4;
+        legacy.tolerance = None;
+        let rows = face_binding_rows(Some(&[legacy, single]));
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[1].label, "Face F3 → face_3");
+        assert!(
+            rows[1].value.contains(
+                "1 candidate(s) considered, score margin unavailable \
+                 (single candidate within tolerance), tolerance \
+                 unavailable (legacy record)"
+            ),
+            "{rows:?}"
+        );
+        assert_eq!(rows[2].label, "Face F5 → face_5");
+        assert!(
+            rows[2].value.contains(
+                "4 candidate(s) considered, score margin unavailable \
+                 (none recorded), tolerance unavailable (legacy record)"
+            ),
+            "{rows:?}"
+        );
+        assert!(
+            !rows[2].value.contains("single candidate"),
+            "single-candidate reason must not be claimed for 4 candidates: {rows:?}"
+        );
     }
 }
