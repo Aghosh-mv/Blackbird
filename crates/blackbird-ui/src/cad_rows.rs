@@ -602,6 +602,73 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
             RowTone::Neutral,
         ),
     });
+    rows.push(match q.tri_quality_min {
+        // A non-finite or unmeasured minimum is never rendered as a
+        // number: it is UNAVAILABLE, exactly like a legacy report
+        // written before the metric existed.
+        Some(min_q) if min_q.is_finite() && q.tri_quality_measured_count > 0 => row(
+            "Tri3 mean-ratio q",
+            format!(
+                "min {min_q:.4}{}, mean {} ({} Tri3 elements measured, \
+                 {} below the warn threshold; q = 1 is equilateral)",
+                q.worst_tri_id
+                    .map(|id| format!(" on element {id}"))
+                    .unwrap_or_else(|| ", element id unavailable".to_string()),
+                q.tri_quality_mean
+                    .filter(|mean| mean.is_finite())
+                    .map(|mean| format!("{mean:.4}"))
+                    .unwrap_or_else(|| "unavailable".to_string()),
+                q.tri_quality_measured_count,
+                q.poor_tri_quality_count
+            ),
+            if q.poor_tri_quality_count > 0 {
+                RowTone::Warning
+            } else {
+                RowTone::Neutral
+            },
+        ),
+        _ => row(
+            "Tri3 mean-ratio q",
+            "UNAVAILABLE — no Tri3 elements measured for mean-ratio q \
+             (none present, all excluded as degenerate/non-finite, or a \
+             legacy report written before it was recorded); not assumed good.",
+            RowTone::Neutral,
+        ),
+    });
+    rows.push(match q.quad4_scaled_jacobian_min {
+        // A non-finite or unmeasured minimum is never rendered as a
+        // number: it is UNAVAILABLE, exactly like a legacy report
+        // written before the metric existed.
+        Some(min_sj) if min_sj.is_finite() && q.quad4_scaled_jacobian_measured_count > 0 => row(
+            "Quad4 scaled Jacobian",
+            format!(
+                "min {min_sj:.4}{}, mean {} ({} Quad4 elements measured, \
+                 {} below the warn threshold; 1 is a perfect square, \
+                 negative is concave)",
+                q.worst_quad4_scaled_jacobian_element_id
+                    .map(|id| format!(" on element {id}"))
+                    .unwrap_or_else(|| ", element id unavailable".to_string()),
+                q.quad4_scaled_jacobian_mean
+                    .filter(|mean| mean.is_finite())
+                    .map(|mean| format!("{mean:.4}"))
+                    .unwrap_or_else(|| "unavailable".to_string()),
+                q.quad4_scaled_jacobian_measured_count,
+                q.poor_quad4_scaled_jacobian_count
+            ),
+            if q.poor_quad4_scaled_jacobian_count > 0 {
+                RowTone::Warning
+            } else {
+                RowTone::Neutral
+            },
+        ),
+        _ => row(
+            "Quad4 scaled Jacobian",
+            "UNAVAILABLE — no Quad4 elements measured for scaled Jacobian \
+             (none present, all excluded as degenerate/non-finite, or a \
+             legacy report written before it was recorded); not assumed good.",
+            RowTone::Neutral,
+        ),
+    });
     let health_tone = if q.inverted_count > 0 || q.nonfinite_count > 0 || q.malformed_count > 0 {
         RowTone::Error
     } else if q.degenerate_count > 0 {
@@ -2522,6 +2589,16 @@ mod tests {
             hex8_scaled_jacobian_mean: Some(0.8765),
             worst_hex8_scaled_jacobian_element_id: Some(11),
             poor_hex8_scaled_jacobian_count: 0,
+            tri_quality_measured_count: 67,
+            tri_quality_min: Some(0.3456),
+            tri_quality_mean: Some(0.7654),
+            worst_tri_id: Some(13),
+            poor_tri_quality_count: 2,
+            quad4_scaled_jacobian_measured_count: 30,
+            quad4_scaled_jacobian_min: Some(0.5678),
+            quad4_scaled_jacobian_mean: Some(0.9012),
+            worst_quad4_scaled_jacobian_element_id: Some(17),
+            poor_quad4_scaled_jacobian_count: 0,
             degenerate_count: 2,
             inverted_count: 1,
             nonfinite_count: 0,
@@ -2576,24 +2653,38 @@ mod tests {
         assert_eq!(rows[4].tone, RowTone::Neutral);
         assert_eq!(
             text[5],
-            "Element health=2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
+            "Tri3 mean-ratio q=min 0.3456 on element 13, mean 0.7654 \
+             (67 Tri3 elements measured, 2 below the warn threshold; \
+             q = 1 is equilateral)"
         );
-        assert_eq!(rows[5].tone, RowTone::Error);
+        assert_eq!(rows[5].tone, RowTone::Warning);
         assert_eq!(
             text[6],
-            "Physical groups=67 of 567 elements tagged, 500 untagged; 2 node sets, 3 element sets"
+            "Quad4 scaled Jacobian=min 0.5678 on element 17, mean 0.9012 \
+             (30 Quad4 elements measured, 0 below the warn threshold; \
+             1 is a perfect square, negative is concave)"
         );
         assert_eq!(rows[6].tone, RowTone::Neutral);
+        assert_eq!(
+            text[7],
+            "Element health=2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
+        );
+        assert_eq!(rows[7].tone, RowTone::Error);
+        assert_eq!(
+            text[8],
+            "Physical groups=67 of 567 elements tagged, 500 untagged; 2 node sets, 3 element sets"
+        );
+        assert_eq!(rows[8].tone, RowTone::Neutral);
     }
 
     #[test]
     fn mesh_quality_warnings_pass_through_verbatim() {
         let rows = mesh_quality_rows(Some(&full_quality_report()));
-        assert_eq!(rows.len(), 9, "{rows:?}");
-        assert_eq!(rows[7].label, "Mesh warning");
-        assert_eq!(rows[7].value, "3 elements with aspect ratio above 10");
-        assert_eq!(rows[7].tone, RowTone::Warning);
-        assert_eq!(rows[8].value, "1 inverted element");
+        assert_eq!(rows.len(), 11, "{rows:?}");
+        assert_eq!(rows[9].label, "Mesh warning");
+        assert_eq!(rows[9].value, "3 elements with aspect ratio above 10");
+        assert_eq!(rows[9].tone, RowTone::Warning);
+        assert_eq!(rows[10].value, "1 inverted element");
 
         let mut clean = full_quality_report();
         clean.warnings.clear();
@@ -2601,10 +2692,10 @@ mod tests {
         clean.inverted_count = 0;
         clean.malformed_count = 0;
         let rows = mesh_quality_rows(Some(&clean));
-        assert_eq!(rows[5].tone, RowTone::Ok);
-        assert_eq!(rows[7].label, "Mesh warnings");
-        assert_eq!(rows[7].value, "none reported by the quality report");
         assert_eq!(rows[7].tone, RowTone::Ok);
+        assert_eq!(rows[9].label, "Mesh warnings");
+        assert_eq!(rows[9].value, "none reported by the quality report");
+        assert_eq!(rows[9].tone, RowTone::Ok);
     }
 
     #[test]
@@ -2622,6 +2713,8 @@ mod tests {
             "Worst aspect ratio=unavailable — no elements contributed an aspect ratio.",
             "Tet4 mean-ratio q=unavailable — no positive-volume Tet4 elements measured.",
             "Hex8 scaled Jacobian=UNAVAILABLE — no Hex8 elements measured for scaled Jacobian (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
+            "Tri3 mean-ratio q=UNAVAILABLE — no Tri3 elements measured for mean-ratio q (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
+            "Quad4 scaled Jacobian=UNAVAILABLE — no Quad4 elements measured for scaled Jacobian (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Element health=0 degenerate, 0 inverted, 0 nonfinite, 0 malformed",
             "Physical groups=0 of 0 elements tagged, 0 untagged; 0 node sets, 0 element sets",
         ] {
@@ -2636,6 +2729,10 @@ mod tests {
         no_id.tet_quality_mean = None;
         no_id.worst_hex8_scaled_jacobian_element_id = None;
         no_id.hex8_scaled_jacobian_mean = None;
+        no_id.worst_tri_id = None;
+        no_id.tri_quality_mean = None;
+        no_id.worst_quad4_scaled_jacobian_element_id = None;
+        no_id.quad4_scaled_jacobian_mean = None;
         let rows = mesh_quality_rows(Some(&no_id));
         assert!(rows[2].value.contains("12.34, element id unavailable"), "{rows:?}");
         assert!(
@@ -2648,6 +2745,18 @@ mod tests {
             rows[4]
                 .value
                 .contains("min 0.4321, element id unavailable, mean unavailable"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[5]
+                .value
+                .contains("min 0.3456, element id unavailable, mean unavailable"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[6]
+                .value
+                .contains("min 0.5678, element id unavailable, mean unavailable"),
             "{rows:?}"
         );
     }
@@ -2697,6 +2806,73 @@ mod tests {
             "{rows:?}"
         );
         assert!(!rows[4].value.contains("NaN"), "{rows:?}");
+    }
+
+    #[test]
+    fn mesh_quality_shell_shape_quality_poor_warns_and_nonfinite_unavailable() {
+        // Poor elements below the warn threshold: Warning tone, count
+        // and worst element shown, for both shell metrics.
+        let mut poor = full_quality_report();
+        poor.tri_quality_min = Some(0.1234);
+        poor.poor_tri_quality_count = 4;
+        poor.quad4_scaled_jacobian_min = Some(0.1234);
+        poor.poor_quad4_scaled_jacobian_count = 3;
+        let rows = mesh_quality_rows(Some(&poor));
+        assert_eq!(rows[5].label, "Tri3 mean-ratio q");
+        assert!(
+            rows[5].value.contains("min 0.1234 on element 13")
+                && rows[5].value.contains("4 below the warn threshold"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[5].tone, RowTone::Warning);
+        assert_eq!(rows[6].label, "Quad4 scaled Jacobian");
+        assert!(
+            rows[6].value.contains("min 0.1234 on element 17")
+                && rows[6].value.contains("3 below the warn threshold"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[6].tone, RowTone::Warning);
+
+        // A non-finite minimum is never rendered: UNAVAILABLE instead,
+        // and no NaN/inf text anywhere in the rows.
+        let mut nonfinite = full_quality_report();
+        nonfinite.tri_quality_min = Some(f64::NAN);
+        nonfinite.tri_quality_mean = Some(f64::INFINITY);
+        nonfinite.quad4_scaled_jacobian_min = Some(f64::NAN);
+        nonfinite.quad4_scaled_jacobian_mean = Some(f64::INFINITY);
+        let rows = mesh_quality_rows(Some(&nonfinite));
+        assert!(rows[5].value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[6].value.contains("UNAVAILABLE"), "{rows:?}");
+        let joined = rows
+            .iter()
+            .map(|r| format!("{}={}", r.label, r.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !joined.contains("NaN") && !joined.contains("inf"),
+            "{joined}"
+        );
+
+        // Finite minimum but non-finite mean: mean unavailable, the
+        // measured minimum still shown.
+        let mut bad_mean = full_quality_report();
+        bad_mean.tri_quality_mean = Some(f64::NAN);
+        bad_mean.quad4_scaled_jacobian_mean = Some(f64::NAN);
+        let rows = mesh_quality_rows(Some(&bad_mean));
+        assert!(
+            rows[5]
+                .value
+                .contains("min 0.3456 on element 13, mean unavailable"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[6]
+                .value
+                .contains("min 0.5678 on element 17, mean unavailable"),
+            "{rows:?}"
+        );
+        assert!(!rows[5].value.contains("NaN"), "{rows:?}");
+        assert!(!rows[6].value.contains("NaN"), "{rows:?}");
     }
 
     #[test]
