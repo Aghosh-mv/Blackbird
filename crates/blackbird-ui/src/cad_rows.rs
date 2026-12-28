@@ -4,13 +4,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure row models for CAD topology blockers and result
-//! equilibrium/provenance display (PLAN_55 rank 3).
+//! equilibrium/provenance/mesh-quality display (PLAN_55 rank 3,
+//! PLAN_12H §10.2).
 //!
 //! Rendering lives in `cad_panel`; everything here is headless-testable
 //! string building. Nothing is invented: a missing equilibrium report or
-//! provenance block renders as UNKNOWN/UNVERIFIED, never as passing.
+//! provenance block renders as UNKNOWN/UNVERIFIED, never as passing, and
+//! a missing mesh-quality report or metric renders as unavailable.
 
 use blackbird_structures::workflow::{AnalysisProvenance, EquilibriumReport};
+use blackbird_structures::MeshQualityReport;
 
 use crate::cad_workspace::{PersistentSelection, SelectionResolveStatus};
 
@@ -253,6 +256,153 @@ pub fn provenance_rows(provenance: Option<&AnalysisProvenance>) -> Vec<DisplayRo
     rows
 }
 
+/// Mesh-quality rows (PLAN_12H §10.2) from a structures
+/// [`MeshQualityReport`] — embedded in a mesh-study level, or computed
+/// once from the solved mesh embedded in loaded workflow results.
+/// `None` (no report: nothing loaded, or a legacy mesh-study report
+/// written before quality was recorded) is UNAVAILABLE, never assumed
+/// good. Optional metrics that are `None` in the report are marked
+/// unavailable with the reason the report's definitions imply; no
+/// number is fabricated. Report warnings pass through verbatim.
+pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> {
+    let Some(q) = report else {
+        return vec![row(
+            "Mesh quality",
+            "UNAVAILABLE — no mesh-quality report for this mesh (nothing loaded, \
+             or a legacy report written before quality was recorded); not assumed good.",
+            RowTone::Warning,
+        )];
+    };
+    let kinds = if q.element_counts_by_kind.is_empty() {
+        "no elements by kind reported".to_string()
+    } else {
+        q.element_counts_by_kind
+            .iter()
+            .map(|(kind, count)| format!("{kind}: {count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut rows = vec![row(
+        "Mesh",
+        format!(
+            "{} nodes, {} elements ({kinds})",
+            q.node_count, q.element_count
+        ),
+        RowTone::Neutral,
+    )];
+    rows.push(match q.characteristic_size_m {
+        Some(h) => row(
+            "Characteristic size h",
+            format!(
+                "{:.4} mm ({h:.3e} m) — global isotropic approximation: positive \
+                 volume spread evenly over the {} volume elements; says nothing \
+                 about local grading, anisotropy, or boundary-layer spacing.",
+                h * 1e3,
+                q.volume_element_count
+            ),
+            RowTone::Neutral,
+        ),
+        None => row(
+            "Characteristic size h",
+            "unavailable — no positive-volume elements measured.",
+            RowTone::Neutral,
+        ),
+    });
+    rows.push(match q.aspect_ratio_max {
+        Some(worst) => row(
+            "Worst aspect ratio",
+            format!(
+                "{worst:.2}{} ({} measured, {} above the warn threshold)",
+                q.worst_aspect_element_id
+                    .map(|id| format!(" on element {id}"))
+                    .unwrap_or_else(|| ", element id unavailable".to_string()),
+                q.aspect_measured_count,
+                q.poor_aspect_count
+            ),
+            if q.poor_aspect_count > 0 {
+                RowTone::Warning
+            } else {
+                RowTone::Neutral
+            },
+        ),
+        None => row(
+            "Worst aspect ratio",
+            "unavailable — no elements contributed an aspect ratio.",
+            RowTone::Neutral,
+        ),
+    });
+    rows.push(match q.tet_quality_min {
+        Some(min_q) => row(
+            "Tet4 mean-ratio q",
+            format!(
+                "min {min_q:.4}{}, mean {} ({} positive-volume tets measured, \
+                 {} below the warn threshold; q = 1 is equilateral)",
+                q.worst_tet_id
+                    .map(|id| format!(" on element {id}"))
+                    .unwrap_or_else(|| ", element id unavailable".to_string()),
+                q.tet_quality_mean
+                    .map(|mean| format!("{mean:.4}"))
+                    .unwrap_or_else(|| "unavailable".to_string()),
+                q.tet_quality_measured_count,
+                q.poor_tet_quality_count
+            ),
+            if q.poor_tet_quality_count > 0 {
+                RowTone::Warning
+            } else {
+                RowTone::Neutral
+            },
+        ),
+        None => row(
+            "Tet4 mean-ratio q",
+            "unavailable — no positive-volume Tet4 elements measured.",
+            RowTone::Neutral,
+        ),
+    });
+    let health_tone = if q.inverted_count > 0 || q.nonfinite_count > 0 || q.malformed_count > 0 {
+        RowTone::Error
+    } else if q.degenerate_count > 0 {
+        RowTone::Warning
+    } else {
+        RowTone::Ok
+    };
+    rows.push(row(
+        "Element health",
+        format!(
+            "{} degenerate, {} inverted, {} nonfinite, {} malformed",
+            q.degenerate_count, q.inverted_count, q.nonfinite_count, q.malformed_count
+        ),
+        health_tone,
+    ));
+    rows.push(row(
+        "Physical groups",
+        format!(
+            "{} of {} elements tagged, {} untagged; {} node sets, {} element sets",
+            q.physical_tagged_element_count,
+            q.element_count,
+            q.untagged_element_count,
+            q.node_set_count,
+            q.element_set_count
+        ),
+        if q.element_count > 0 && q.physical_tagged_element_count == 0 {
+            RowTone::Warning
+        } else {
+            RowTone::Neutral
+        },
+    ));
+    if q.warnings.is_empty() {
+        rows.push(row(
+            "Mesh warnings",
+            "none reported by the quality report",
+            RowTone::Ok,
+        ));
+    } else {
+        for warning in &q.warnings {
+            rows.push(row("Mesh warning", warning.clone(), RowTone::Warning));
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,5 +521,145 @@ mod tests {
         ] {
             assert!(joined.contains(needle), "missing {needle} in:\n{joined}");
         }
+    }
+
+    fn full_quality_report() -> MeshQualityReport {
+        MeshQualityReport {
+            node_count: 1234,
+            element_count: 567,
+            element_counts_by_kind: [("tet4".to_string(), 500), ("tri3".to_string(), 67)]
+                .into_iter()
+                .collect(),
+            volume_element_count: 500,
+            aspect_measured_count: 500,
+            aspect_ratio_max: Some(12.34),
+            worst_aspect_element_id: Some(42),
+            poor_aspect_count: 3,
+            tet_quality_measured_count: 480,
+            tet_quality_min: Some(0.0876),
+            tet_quality_mean: Some(0.6543),
+            worst_tet_id: Some(7),
+            poor_tet_quality_count: 5,
+            degenerate_count: 2,
+            inverted_count: 1,
+            nonfinite_count: 0,
+            malformed_count: 1,
+            characteristic_size_m: Some(0.0025),
+            node_set_count: 2,
+            element_set_count: 3,
+            physical_tagged_element_count: 67,
+            untagged_element_count: 500,
+            warnings: vec![
+                "3 elements with aspect ratio above 10".to_string(),
+                "1 inverted element".to_string(),
+            ],
+            ..MeshQualityReport::default()
+        }
+    }
+
+    #[test]
+    fn mesh_quality_full_report_rows_are_exact() {
+        let rows = mesh_quality_rows(Some(&full_quality_report()));
+        let text: Vec<String> = rows
+            .iter()
+            .map(|r| format!("{}={}", r.label, r.value))
+            .collect();
+        // BTreeMap kind order is alphabetical: tet4 before tri3.
+        assert_eq!(text[0], "Mesh=1234 nodes, 567 elements (tet4: 500, tri3: 67)");
+        assert_eq!(
+            text[1],
+            "Characteristic size h=2.5000 mm (2.500e-3 m) — global isotropic \
+             approximation: positive volume spread evenly over the 500 volume \
+             elements; says nothing about local grading, anisotropy, or \
+             boundary-layer spacing."
+        );
+        assert_eq!(
+            text[2],
+            "Worst aspect ratio=12.34 on element 42 (500 measured, 3 above the warn threshold)"
+        );
+        assert_eq!(rows[2].tone, RowTone::Warning);
+        assert_eq!(
+            text[3],
+            "Tet4 mean-ratio q=min 0.0876 on element 7, mean 0.6543 \
+             (480 positive-volume tets measured, 5 below the warn threshold; \
+             q = 1 is equilateral)"
+        );
+        assert_eq!(rows[3].tone, RowTone::Warning);
+        assert_eq!(
+            text[4],
+            "Element health=2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
+        );
+        assert_eq!(rows[4].tone, RowTone::Error);
+        assert_eq!(
+            text[5],
+            "Physical groups=67 of 567 elements tagged, 500 untagged; 2 node sets, 3 element sets"
+        );
+        assert_eq!(rows[5].tone, RowTone::Neutral);
+    }
+
+    #[test]
+    fn mesh_quality_warnings_pass_through_verbatim() {
+        let rows = mesh_quality_rows(Some(&full_quality_report()));
+        assert_eq!(rows.len(), 8, "{rows:?}");
+        assert_eq!(rows[6].label, "Mesh warning");
+        assert_eq!(rows[6].value, "3 elements with aspect ratio above 10");
+        assert_eq!(rows[6].tone, RowTone::Warning);
+        assert_eq!(rows[7].value, "1 inverted element");
+
+        let mut clean = full_quality_report();
+        clean.warnings.clear();
+        clean.degenerate_count = 0;
+        clean.inverted_count = 0;
+        clean.malformed_count = 0;
+        let rows = mesh_quality_rows(Some(&clean));
+        assert_eq!(rows[4].tone, RowTone::Ok);
+        assert_eq!(rows[6].label, "Mesh warnings");
+        assert_eq!(rows[6].value, "none reported by the quality report");
+        assert_eq!(rows[6].tone, RowTone::Ok);
+    }
+
+    #[test]
+    fn mesh_quality_missing_metrics_are_unavailable_not_fabricated() {
+        // Default report: empty mesh, every optional metric None.
+        let rows = mesh_quality_rows(Some(&MeshQualityReport::default()));
+        let joined = rows
+            .iter()
+            .map(|r| format!("{}={}", r.label, r.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in [
+            "Mesh=0 nodes, 0 elements (no elements by kind reported)",
+            "Characteristic size h=unavailable — no positive-volume elements measured.",
+            "Worst aspect ratio=unavailable — no elements contributed an aspect ratio.",
+            "Tet4 mean-ratio q=unavailable — no positive-volume Tet4 elements measured.",
+            "Element health=0 degenerate, 0 inverted, 0 nonfinite, 0 malformed",
+            "Physical groups=0 of 0 elements tagged, 0 untagged; 0 node sets, 0 element sets",
+        ] {
+            assert!(joined.contains(needle), "missing {needle} in:\n{joined}");
+        }
+
+        // Present metric without its element id: value shown, id marked
+        // unavailable rather than guessed.
+        let mut no_id = full_quality_report();
+        no_id.worst_aspect_element_id = None;
+        no_id.worst_tet_id = None;
+        no_id.tet_quality_mean = None;
+        let rows = mesh_quality_rows(Some(&no_id));
+        assert!(rows[2].value.contains("12.34, element id unavailable"), "{rows:?}");
+        assert!(
+            rows[3]
+                .value
+                .contains("min 0.0876, element id unavailable, mean unavailable"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn mesh_quality_missing_report_is_unavailable_not_good() {
+        let rows = mesh_quality_rows(None);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[0].value.contains("not assumed good"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Warning);
     }
 }
