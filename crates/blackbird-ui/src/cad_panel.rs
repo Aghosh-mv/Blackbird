@@ -2714,6 +2714,25 @@ impl CadPanelState {
                 for w in &rep.warnings {
                     ui.label(egui::RichText::new(format!("⚠ {w}")).small().color(t.warning));
                 }
+                // §10.5 peak-stress growth diagnostic stored in the
+                // report at run time, with each level's recorded peak
+                // element/centroid; read as recorded, never recomputed
+                // here. A legacy report without the assessment renders
+                // UNAVAILABLE, never assumed settling or converged.
+                ui.separator();
+                egui::CollapsingHeader::new("Peak-stress growth (§10.5)")
+                    .id_salt("peak_stress_growth_mesh_study")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        draw_display_rows(
+                            ui,
+                            &crate::cad_rows::peak_stress_growth_rows(
+                                rep.peak_stress_growth.as_ref(),
+                                &rep.levels,
+                            ),
+                            t,
+                        );
+                    });
                 // §10.2 quality and §10.1 mesh provenance embedded per
                 // level at run time; a legacy report without either
                 // renders UNAVAILABLE, never assumed good or traced.
