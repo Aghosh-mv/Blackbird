@@ -467,6 +467,190 @@ pub fn mesh_provenance_rows(
     rows
 }
 
+/// Element-volume row: signed Tet4/Hex8 volume statistics and totals.
+/// Nothing measured (zero count, no statistics, zero totals) is
+/// UNAVAILABLE with a neutral tone; statistics or totals that cannot
+/// describe the recorded count (missing/non-finite values, `min > max`,
+/// a mean outside `[min, max]`, a negative positive-total, or a signed
+/// total above the positive total — impossible, since the positive
+/// total sums only the positive signed volumes) are UNAVAILABLE with a
+/// warning tone, and no number is rendered. A rendered row warns when
+/// the minimum signed volume is at or below the structures degenerate
+/// measure eps (inverted/degenerate) or when the signed total is below
+/// the positive total, which happens exactly when negative-volume
+/// elements contribute; no other positive threshold is invented, since
+/// volume magnitude scales with element size.
+fn element_volume_row(q: &MeshQualityReport) -> DisplayRow {
+    if q.volume_element_count == 0 {
+        return if q.min_element_volume_m3.is_none()
+            && q.max_element_volume_m3.is_none()
+            && q.mean_element_volume_m3.is_none()
+            && q.total_signed_volume_m3 == 0.0
+            && q.total_positive_volume_m3 == 0.0
+        {
+            row(
+                "Element volume",
+                "UNAVAILABLE — no Tet4/Hex8 volume elements measured \
+                 (none present, or all excluded as malformed/non-finite); \
+                 not assumed good.",
+                RowTone::Neutral,
+            )
+        } else {
+            row(
+                "Element volume",
+                "UNAVAILABLE — volume statistics or totals are recorded \
+                 but the measured volume-element count is 0; inconsistent \
+                 report, not assumed good.",
+                RowTone::Warning,
+            )
+        };
+    }
+    let (Some(min), Some(max), Some(mean)) = (
+        q.min_element_volume_m3,
+        q.max_element_volume_m3,
+        q.mean_element_volume_m3,
+    ) else {
+        return row(
+            "Element volume",
+            "UNAVAILABLE — volume elements were measured but the \
+             min/max/mean signed-volume statistics are incomplete; \
+             inconsistent report, not assumed good.",
+            RowTone::Warning,
+        );
+    };
+    if !min.is_finite()
+        || !max.is_finite()
+        || !mean.is_finite()
+        || !q.total_signed_volume_m3.is_finite()
+        || !q.total_positive_volume_m3.is_finite()
+        || min > max
+        || mean < min
+        || mean > max
+        || q.total_positive_volume_m3 < 0.0
+        || q.total_signed_volume_m3 > q.total_positive_volume_m3
+    {
+        return row(
+            "Element volume",
+            "UNAVAILABLE — recorded signed-volume statistics or totals \
+             are non-finite or inconsistent (min above max, mean outside \
+             [min, max], or totals that cannot come from signed element \
+             volumes); not assumed good.",
+            RowTone::Warning,
+        );
+    }
+    let mut warnings = String::new();
+    if min <= MESH_QUALITY_DEGENERATE_MEASURE_EPS {
+        warnings.push_str(
+            "; WARNING: minimum signed volume <= 1e-15 m^3 indicates an \
+             inverted/degenerate volume element",
+        );
+    }
+    if q.total_signed_volume_m3 < q.total_positive_volume_m3 {
+        warnings.push_str(
+            "; WARNING: total signed volume is below total positive \
+             volume, so negative-volume (inverted) elements contribute",
+        );
+    }
+    row(
+        "Element volume",
+        format!(
+            "min {min:.4e} m^3, max {max:.4e} m^3, mean {mean:.4e} m^3 \
+             ({} Tet4/Hex8 volume elements measured; signed volumes — \
+             Tet4 signed volume, Hex8 5-tet approximate signed volume, \
+             negative is inverted; total signed {:.4e} m^3, total \
+             positive {:.4e} m^3){warnings}",
+            q.volume_element_count, q.total_signed_volume_m3, q.total_positive_volume_m3
+        ),
+        if warnings.is_empty() {
+            RowTone::Neutral
+        } else {
+            RowTone::Warning
+        },
+    )
+}
+
+/// Surface-area row: Tri3/Quad4 area statistics. Areas are magnitudes
+/// (Tri3 area, Quad4 diagonal-cross area), so a negative statistic is
+/// inconsistent. Nothing measured is UNAVAILABLE with a neutral tone;
+/// missing/non-finite/negative statistics, `min > max`, or a mean
+/// outside `[min, max]` are UNAVAILABLE with a warning tone, and no
+/// number is rendered. A rendered row warns when the minimum area is
+/// at or below the structures degenerate measure eps.
+fn surface_area_row(q: &MeshQualityReport) -> DisplayRow {
+    if q.surface_element_count == 0 {
+        return if q.min_surface_area_m2.is_none()
+            && q.max_surface_area_m2.is_none()
+            && q.mean_surface_area_m2.is_none()
+        {
+            row(
+                "Surface area",
+                "UNAVAILABLE — no Tri3/Quad4 surface elements measured \
+                 (none present, or all excluded as malformed/non-finite); \
+                 not assumed good.",
+                RowTone::Neutral,
+            )
+        } else {
+            row(
+                "Surface area",
+                "UNAVAILABLE — surface-area statistics are recorded but \
+                 the measured surface-element count is 0; inconsistent \
+                 report, not assumed good.",
+                RowTone::Warning,
+            )
+        };
+    }
+    let (Some(min), Some(max), Some(mean)) = (
+        q.min_surface_area_m2,
+        q.max_surface_area_m2,
+        q.mean_surface_area_m2,
+    ) else {
+        return row(
+            "Surface area",
+            "UNAVAILABLE — surface elements were measured but the \
+             min/max/mean area statistics are incomplete; inconsistent \
+             report, not assumed good.",
+            RowTone::Warning,
+        );
+    };
+    if !min.is_finite()
+        || !max.is_finite()
+        || !mean.is_finite()
+        || min < 0.0
+        || min > max
+        || mean < min
+        || mean > max
+    {
+        return row(
+            "Surface area",
+            "UNAVAILABLE — recorded surface-area statistics are \
+             non-finite or inconsistent (negative area, min above max, \
+             or mean outside [min, max]); not assumed good.",
+            RowTone::Warning,
+        );
+    }
+    let degenerate = min <= MESH_QUALITY_DEGENERATE_MEASURE_EPS;
+    row(
+        "Surface area",
+        format!(
+            "min {min:.4e} m^2, max {max:.4e} m^2, mean {mean:.4e} m^2 \
+             ({} Tri3/Quad4 surface elements measured; area magnitudes \
+             — Tri3 area, Quad4 diagonal-cross area){}",
+            q.surface_element_count,
+            if degenerate {
+                "; WARNING: minimum area <= 1e-15 m^2 indicates a \
+                 degenerate surface element"
+            } else {
+                ""
+            }
+        ),
+        if degenerate {
+            RowTone::Warning
+        } else {
+            RowTone::Neutral
+        },
+    )
+}
+
 /// Mesh-quality rows (PLAN_12H §10.2) from a structures
 /// [`MeshQualityReport`] — embedded in a mesh-study level, or computed
 /// once from the solved mesh embedded in loaded workflow results.
@@ -474,7 +658,9 @@ pub fn mesh_provenance_rows(
 /// written before quality was recorded) is UNAVAILABLE, never assumed
 /// good. Optional metrics that are `None` in the report are marked
 /// unavailable with the reason the report's definitions imply; no
-/// number is fabricated. Report warnings pass through verbatim.
+/// number is fabricated. Element-volume and surface-area statistics
+/// follow the characteristic size they relate to. Report warnings
+/// pass through verbatim.
 pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> {
     let Some(q) = report else {
         return vec![row(
@@ -519,6 +705,8 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
             RowTone::Neutral,
         ),
     });
+    rows.push(element_volume_row(q));
+    rows.push(surface_area_row(q));
     rows.push(match q.aspect_ratio_max {
         Some(worst) => row(
             "Worst aspect ratio",
@@ -2928,6 +3116,15 @@ mod tests {
                 .into_iter()
                 .collect(),
             volume_element_count: 500,
+            total_signed_volume_m3: 7.8125e-6,
+            total_positive_volume_m3: 7.8125e-6,
+            min_element_volume_m3: Some(5.0e-9),
+            max_element_volume_m3: Some(4.0e-8),
+            mean_element_volume_m3: Some(1.5625e-8),
+            surface_element_count: 67,
+            min_surface_area_m2: Some(1.0e-6),
+            max_surface_area_m2: Some(9.0e-6),
+            mean_surface_area_m2: Some(4.0e-6),
             aspect_measured_count: 500,
             aspect_ratio_max: Some(12.34),
             worst_aspect_element_id: Some(42),
@@ -3018,77 +3215,94 @@ mod tests {
         );
         assert_eq!(
             text[2],
-            "Worst aspect ratio=12.34 on element 42 (500 measured, 3 above the warn threshold)"
+            "Element volume=min 5.0000e-9 m^3, max 4.0000e-8 m^3, \
+             mean 1.5625e-8 m^3 (500 Tet4/Hex8 volume elements measured; \
+             signed volumes — Tet4 signed volume, Hex8 5-tet approximate \
+             signed volume, negative is inverted; total signed \
+             7.8125e-6 m^3, total positive 7.8125e-6 m^3)"
         );
-        assert_eq!(rows[2].tone, RowTone::Warning);
+        assert_eq!(rows[2].tone, RowTone::Neutral);
         assert_eq!(
             text[3],
-            "Tet4 mean-ratio q=min 0.0876 on element 7, mean 0.6543 \
-             (480 positive-volume tets measured, 5 below the warn threshold; \
-             q = 1 is equilateral)"
+            "Surface area=min 1.0000e-6 m^2, max 9.0000e-6 m^2, \
+             mean 4.0000e-6 m^2 (67 Tri3/Quad4 surface elements \
+             measured; area magnitudes — Tri3 area, Quad4 \
+             diagonal-cross area)"
         );
-        assert_eq!(rows[3].tone, RowTone::Warning);
+        assert_eq!(rows[3].tone, RowTone::Neutral);
         assert_eq!(
             text[4],
-            "Hex8 scaled Jacobian=min 0.4321 on element 11, mean 0.8765 \
-             (120 Hex8 elements measured, 0 below the warn threshold; \
-             1 is a perfect cube, negative is inverted)"
+            "Worst aspect ratio=12.34 on element 42 (500 measured, 3 above the warn threshold)"
         );
-        assert_eq!(rows[4].tone, RowTone::Neutral);
+        assert_eq!(rows[4].tone, RowTone::Warning);
         assert_eq!(
             text[5],
-            "Tri3 mean-ratio q=min 0.3456 on element 13, mean 0.7654 \
-             (67 Tri3 elements measured, 2 below the warn threshold; \
+            "Tet4 mean-ratio q=min 0.0876 on element 7, mean 0.6543 \
+             (480 positive-volume tets measured, 5 below the warn threshold; \
              q = 1 is equilateral)"
         );
         assert_eq!(rows[5].tone, RowTone::Warning);
         assert_eq!(
             text[6],
-            "Quad4 scaled Jacobian=min 0.5678 on element 17, mean 0.9012 \
-             (30 Quad4 elements measured, 0 below the warn threshold; \
-             1 is a perfect square, negative is concave)"
+            "Hex8 scaled Jacobian=min 0.4321 on element 11, mean 0.8765 \
+             (120 Hex8 elements measured, 0 below the warn threshold; \
+             1 is a perfect cube, negative is inverted)"
         );
         assert_eq!(rows[6].tone, RowTone::Neutral);
         assert_eq!(
             text[7],
-            "Tri3 skewness=max 0.9123 on element 21, mean 0.2345 \
-             (67 Tri3 elements measured, 1 above the warn threshold; \
-             0 is equilateral, 1 is degenerate)"
+            "Tri3 mean-ratio q=min 0.3456 on element 13, mean 0.7654 \
+             (67 Tri3 elements measured, 2 below the warn threshold; \
+             q = 1 is equilateral)"
         );
         assert_eq!(rows[7].tone, RowTone::Warning);
         assert_eq!(
             text[8],
+            "Quad4 scaled Jacobian=min 0.5678 on element 17, mean 0.9012 \
+             (30 Quad4 elements measured, 0 below the warn threshold; \
+             1 is a perfect square, negative is concave)"
+        );
+        assert_eq!(rows[8].tone, RowTone::Neutral);
+        assert_eq!(
+            text[9],
+            "Tri3 skewness=max 0.9123 on element 21, mean 0.2345 \
+             (67 Tri3 elements measured, 1 above the warn threshold; \
+             0 is equilateral, 1 is degenerate)"
+        );
+        assert_eq!(rows[9].tone, RowTone::Warning);
+        assert_eq!(
+            text[10],
             "Quad4 skewness=max 0.3456 on element 25, mean 0.1234 \
              (30 Quad4 elements measured, 0 above the warn threshold; \
              0 is a square, 1 is degenerate; concave corners read low \
              — see Quad4 scaled Jacobian)"
         );
-        assert_eq!(rows[8].tone, RowTone::Neutral);
+        assert_eq!(rows[10].tone, RowTone::Neutral);
         assert_eq!(
-            text[9],
+            text[11],
             "Line elements (Bar2/Beam2)=min 5.0000e-1 m on element 19, \
              max 5.0000e0 m on element 23, mean 2.7500e0 m \
              (24 Bar2/Beam2 elements measured; length alone says nothing \
              about slenderness or buckling without cross-section)"
         );
-        assert_eq!(rows[9].tone, RowTone::Neutral);
+        assert_eq!(rows[11].tone, RowTone::Neutral);
         assert_eq!(
-            text[10],
+            text[12],
             "Boundary-face coverage=67/67 boundary faces covered by surface \
              elements, 0 uncovered, 0 non-manifold (exact node-set match \
              only; no geometric tolerance)"
         );
-        assert_eq!(rows[10].tone, RowTone::Neutral);
+        assert_eq!(rows[12].tone, RowTone::Neutral);
         assert_eq!(
-            text[11],
+            text[13],
             "Tet4 Jacobian determinant=min 1.2345e-6 m^3 on element 7 \
              (500 Tet4 elements measured; det(J) = 6 * signed volume, \
              constant per element, negative is inverted; magnitude \
              scales with element size, so no absolute positive threshold)"
         );
-        assert_eq!(rows[11].tone, RowTone::Neutral);
+        assert_eq!(rows[13].tone, RowTone::Neutral);
         assert_eq!(
-            text[12],
+            text[14],
             "Hex8 Jacobian determinant (sampled)=min 1.2345e-2 on \
              element 11 (120 Hex8 elements measured; minimum sampled \
              det(J) over 8 corners + 2x2x2 Gauss points, m^3 per unit \
@@ -3096,34 +3310,34 @@ mod tests {
              points does not prove positivity everywhere; magnitude \
              scales with element size, so no absolute positive threshold)"
         );
-        assert_eq!(rows[12].tone, RowTone::Neutral);
-        assert_eq!(
-            text[13],
-            "Element health=2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
-        );
-        assert_eq!(rows[13].tone, RowTone::Error);
-        assert_eq!(
-            text[14],
-            "Physical groups=67 of 567 elements tagged, 500 untagged; 2 node sets, \
-             3 element sets; per-group counts: fixed: 20, load: 47"
-        );
         assert_eq!(rows[14].tone, RowTone::Neutral);
         assert_eq!(
             text[15],
+            "Element health=2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
+        );
+        assert_eq!(rows[15].tone, RowTone::Error);
+        assert_eq!(
+            text[16],
+            "Physical groups=67 of 567 elements tagged, 500 untagged; 2 node sets, \
+             3 element sets; per-group counts: fixed: 20, load: 47"
+        );
+        assert_eq!(rows[16].tone, RowTone::Neutral);
+        assert_eq!(
+            text[17],
             "Unreferenced nodes=0 of 1234 nodes unreferenced (recorded value; \
              node-set membership alone does not count as an element reference)"
         );
-        assert_eq!(rows[15].tone, RowTone::Neutral);
+        assert_eq!(rows[17].tone, RowTone::Neutral);
     }
 
     #[test]
     fn mesh_quality_warnings_pass_through_verbatim() {
         let rows = mesh_quality_rows(Some(&full_quality_report()));
-        assert_eq!(rows.len(), 18, "{rows:?}");
-        assert_eq!(rows[16].label, "Mesh warning");
-        assert_eq!(rows[16].value, "3 elements with aspect ratio above 10");
-        assert_eq!(rows[16].tone, RowTone::Warning);
-        assert_eq!(rows[17].value, "1 inverted element");
+        assert_eq!(rows.len(), 20, "{rows:?}");
+        assert_eq!(rows[18].label, "Mesh warning");
+        assert_eq!(rows[18].value, "3 elements with aspect ratio above 10");
+        assert_eq!(rows[18].tone, RowTone::Warning);
+        assert_eq!(rows[19].value, "1 inverted element");
 
         let mut clean = full_quality_report();
         clean.warnings.clear();
@@ -3131,10 +3345,10 @@ mod tests {
         clean.inverted_count = 0;
         clean.malformed_count = 0;
         let rows = mesh_quality_rows(Some(&clean));
-        assert_eq!(rows[13].tone, RowTone::Ok);
-        assert_eq!(rows[16].label, "Mesh warnings");
-        assert_eq!(rows[16].value, "none reported by the quality report");
-        assert_eq!(rows[16].tone, RowTone::Ok);
+        assert_eq!(rows[15].tone, RowTone::Ok);
+        assert_eq!(rows[18].label, "Mesh warnings");
+        assert_eq!(rows[18].value, "none reported by the quality report");
+        assert_eq!(rows[18].tone, RowTone::Ok);
     }
 
     #[test]
@@ -3149,6 +3363,8 @@ mod tests {
         for needle in [
             "Mesh=0 nodes, 0 elements (no elements by kind reported)",
             "Characteristic size h=unavailable — no positive-volume elements measured.",
+            "Element volume=UNAVAILABLE — no Tet4/Hex8 volume elements measured (none present, or all excluded as malformed/non-finite); not assumed good.",
+            "Surface area=UNAVAILABLE — no Tri3/Quad4 surface elements measured (none present, or all excluded as malformed/non-finite); not assumed good.",
             "Worst aspect ratio=unavailable — no elements contributed an aspect ratio.",
             "Tet4 mean-ratio q=unavailable — no positive-volume Tet4 elements measured.",
             "Hex8 scaled Jacobian=UNAVAILABLE — no Hex8 elements measured for scaled Jacobian (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
@@ -3185,46 +3401,46 @@ mod tests {
         no_id.shortest_line_element_id = None;
         no_id.mean_line_length_m = None;
         let rows = mesh_quality_rows(Some(&no_id));
-        assert!(rows[2].value.contains("12.34, element id unavailable"), "{rows:?}");
+        assert!(rows[4].value.contains("12.34, element id unavailable"), "{rows:?}");
         assert!(
-            rows[3]
+            rows[5]
                 .value
                 .contains("min 0.0876, element id unavailable, mean unavailable"),
             "{rows:?}"
         );
         assert!(
-            rows[4]
+            rows[6]
                 .value
                 .contains("min 0.4321, element id unavailable, mean unavailable"),
             "{rows:?}"
         );
         assert!(
-            rows[5]
+            rows[7]
                 .value
                 .contains("min 0.3456, element id unavailable, mean unavailable"),
             "{rows:?}"
         );
         assert!(
-            rows[6]
+            rows[8]
                 .value
                 .contains("min 0.5678, element id unavailable, mean unavailable"),
             "{rows:?}"
         );
         assert!(
-            rows[9].value.contains(
+            rows[11].value.contains(
                 "min 5.0000e-1 m, element id unavailable, \
                  max 5.0000e0 m, element id unavailable, mean unavailable"
             ),
             "{rows:?}"
         );
         assert!(
-            rows[11]
+            rows[13]
                 .value
                 .contains("min 1.2345e-6 m^3, element id unavailable"),
             "{rows:?}"
         );
         assert!(
-            rows[12]
+            rows[14]
                 .value
                 .contains("min 1.2345e-2, element id unavailable"),
             "{rows:?}"
@@ -3239,13 +3455,13 @@ mod tests {
         poor.hex8_scaled_jacobian_min = Some(0.1234);
         poor.poor_hex8_scaled_jacobian_count = 4;
         let rows = mesh_quality_rows(Some(&poor));
-        assert_eq!(rows[4].label, "Hex8 scaled Jacobian");
+        assert_eq!(rows[6].label, "Hex8 scaled Jacobian");
         assert!(
-            rows[4].value.contains("min 0.1234 on element 11")
-                && rows[4].value.contains("4 below the warn threshold"),
+            rows[6].value.contains("min 0.1234 on element 11")
+                && rows[6].value.contains("4 below the warn threshold"),
             "{rows:?}"
         );
-        assert_eq!(rows[4].tone, RowTone::Warning);
+        assert_eq!(rows[6].tone, RowTone::Warning);
 
         // A non-finite minimum is never rendered: UNAVAILABLE instead,
         // and no NaN/inf text anywhere in the rows.
@@ -3253,7 +3469,7 @@ mod tests {
         nonfinite.hex8_scaled_jacobian_min = Some(f64::NAN);
         nonfinite.hex8_scaled_jacobian_mean = Some(f64::INFINITY);
         let rows = mesh_quality_rows(Some(&nonfinite));
-        assert!(rows[4].value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[6].value.contains("UNAVAILABLE"), "{rows:?}");
         let joined = rows
             .iter()
             .map(|r| format!("{}={}", r.label, r.value))
@@ -3270,12 +3486,12 @@ mod tests {
         bad_mean.hex8_scaled_jacobian_mean = Some(f64::NAN);
         let rows = mesh_quality_rows(Some(&bad_mean));
         assert!(
-            rows[4]
+            rows[6]
                 .value
                 .contains("min 0.4321 on element 11, mean unavailable"),
             "{rows:?}"
         );
-        assert!(!rows[4].value.contains("NaN"), "{rows:?}");
+        assert!(!rows[6].value.contains("NaN"), "{rows:?}");
     }
 
     #[test]
@@ -3288,20 +3504,20 @@ mod tests {
         poor.quad4_scaled_jacobian_min = Some(0.1234);
         poor.poor_quad4_scaled_jacobian_count = 3;
         let rows = mesh_quality_rows(Some(&poor));
-        assert_eq!(rows[5].label, "Tri3 mean-ratio q");
+        assert_eq!(rows[7].label, "Tri3 mean-ratio q");
         assert!(
-            rows[5].value.contains("min 0.1234 on element 13")
-                && rows[5].value.contains("4 below the warn threshold"),
+            rows[7].value.contains("min 0.1234 on element 13")
+                && rows[7].value.contains("4 below the warn threshold"),
             "{rows:?}"
         );
-        assert_eq!(rows[5].tone, RowTone::Warning);
-        assert_eq!(rows[6].label, "Quad4 scaled Jacobian");
+        assert_eq!(rows[7].tone, RowTone::Warning);
+        assert_eq!(rows[8].label, "Quad4 scaled Jacobian");
         assert!(
-            rows[6].value.contains("min 0.1234 on element 17")
-                && rows[6].value.contains("3 below the warn threshold"),
+            rows[8].value.contains("min 0.1234 on element 17")
+                && rows[8].value.contains("3 below the warn threshold"),
             "{rows:?}"
         );
-        assert_eq!(rows[6].tone, RowTone::Warning);
+        assert_eq!(rows[8].tone, RowTone::Warning);
 
         // A non-finite minimum is never rendered: UNAVAILABLE instead,
         // and no NaN/inf text anywhere in the rows.
@@ -3311,8 +3527,8 @@ mod tests {
         nonfinite.quad4_scaled_jacobian_min = Some(f64::NAN);
         nonfinite.quad4_scaled_jacobian_mean = Some(f64::INFINITY);
         let rows = mesh_quality_rows(Some(&nonfinite));
-        assert!(rows[5].value.contains("UNAVAILABLE"), "{rows:?}");
-        assert!(rows[6].value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[7].value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[8].value.contains("UNAVAILABLE"), "{rows:?}");
         let joined = rows
             .iter()
             .map(|r| format!("{}={}", r.label, r.value))
@@ -3330,19 +3546,19 @@ mod tests {
         bad_mean.quad4_scaled_jacobian_mean = Some(f64::NAN);
         let rows = mesh_quality_rows(Some(&bad_mean));
         assert!(
-            rows[5]
+            rows[7]
                 .value
                 .contains("min 0.3456 on element 13, mean unavailable"),
             "{rows:?}"
         );
         assert!(
-            rows[6]
+            rows[8]
                 .value
                 .contains("min 0.5678 on element 17, mean unavailable"),
             "{rows:?}"
         );
-        assert!(!rows[5].value.contains("NaN"), "{rows:?}");
-        assert!(!rows[6].value.contains("NaN"), "{rows:?}");
+        assert!(!rows[7].value.contains("NaN"), "{rows:?}");
+        assert!(!rows[8].value.contains("NaN"), "{rows:?}");
     }
 
     #[test]
@@ -3352,15 +3568,15 @@ mod tests {
         let mut zero = full_quality_report();
         zero.min_line_length_m = Some(0.0);
         let rows = mesh_quality_rows(Some(&zero));
-        assert_eq!(rows[9].label, "Line elements (Bar2/Beam2)");
+        assert_eq!(rows[11].label, "Line elements (Bar2/Beam2)");
         assert!(
-            rows[9].value.contains("min 0.0000e0 m on element 19")
-                && rows[9]
+            rows[11].value.contains("min 0.0000e0 m on element 19")
+                && rows[11]
                     .value
                     .contains("WARNING: degenerate zero-length line element present"),
             "{rows:?}"
         );
-        assert_eq!(rows[9].tone, RowTone::Warning);
+        assert_eq!(rows[11].tone, RowTone::Warning);
 
         // Non-finite min/max are never rendered: UNAVAILABLE instead,
         // and no NaN/inf text anywhere in the rows. A zero measured
@@ -3375,8 +3591,8 @@ mod tests {
             let mut bad = full_quality_report();
             mutate(&mut bad);
             let rows = mesh_quality_rows(Some(&bad));
-            assert!(rows[9].value.contains("UNAVAILABLE"), "{rows:?}");
-            assert_eq!(rows[9].tone, RowTone::Neutral);
+            assert!(rows[11].value.contains("UNAVAILABLE"), "{rows:?}");
+            assert_eq!(rows[11].tone, RowTone::Neutral);
             let joined = rows
                 .iter()
                 .map(|r| format!("{}={}", r.label, r.value))
@@ -3394,14 +3610,14 @@ mod tests {
         bad_mean.mean_line_length_m = Some(f64::NAN);
         let rows = mesh_quality_rows(Some(&bad_mean));
         assert!(
-            rows[9].value.contains(
+            rows[11].value.contains(
                 "min 5.0000e-1 m on element 19, max 5.0000e0 m on element 23, \
                  mean unavailable"
             ),
             "{rows:?}"
         );
-        assert_eq!(rows[9].tone, RowTone::Neutral);
-        assert!(!rows[9].value.contains("NaN"), "{rows:?}");
+        assert_eq!(rows[11].tone, RowTone::Neutral);
+        assert!(!rows[11].value.contains("NaN"), "{rows:?}");
     }
 
     #[test]
@@ -3412,24 +3628,24 @@ mod tests {
         poor.tet4_jacobian_det_min = Some(-1.0);
         poor.hex8_jacobian_det_min = Some(-0.125);
         let rows = mesh_quality_rows(Some(&poor));
-        assert_eq!(rows[11].label, "Tet4 Jacobian determinant");
+        assert_eq!(rows[13].label, "Tet4 Jacobian determinant");
         assert!(
-            rows[11].value.contains("min -1.0000e0 m^3 on element 7")
-                && rows[11].value.contains("500 Tet4 elements measured")
-                && rows[11].value.contains("WARNING: determinant <= 1e-15"),
+            rows[13].value.contains("min -1.0000e0 m^3 on element 7")
+                && rows[13].value.contains("500 Tet4 elements measured")
+                && rows[13].value.contains("WARNING: determinant <= 1e-15"),
             "{rows:?}"
         );
-        assert_eq!(rows[11].tone, RowTone::Warning);
-        assert_eq!(rows[12].label, "Hex8 Jacobian determinant (sampled)");
+        assert_eq!(rows[13].tone, RowTone::Warning);
+        assert_eq!(rows[14].label, "Hex8 Jacobian determinant (sampled)");
         assert!(
-            rows[12].value.contains("min -1.2500e-1 on element 11")
-                && rows[12].value.contains("120 Hex8 elements measured")
-                && rows[12]
+            rows[14].value.contains("min -1.2500e-1 on element 11")
+                && rows[14].value.contains("120 Hex8 elements measured")
+                && rows[14]
                     .value
                     .contains("inverted/degenerate at the sample points"),
             "{rows:?}"
         );
-        assert_eq!(rows[12].tone, RowTone::Warning);
+        assert_eq!(rows[14].tone, RowTone::Warning);
 
         // The warn boundary is the structures degenerate eps: at
         // eps it warns, just above it does not (no absolute positive
@@ -3438,9 +3654,9 @@ mod tests {
         at_eps.tet4_jacobian_det_min = Some(MESH_QUALITY_DEGENERATE_MEASURE_EPS);
         at_eps.hex8_jacobian_det_min = Some(2.0 * MESH_QUALITY_DEGENERATE_MEASURE_EPS);
         let rows = mesh_quality_rows(Some(&at_eps));
-        assert_eq!(rows[11].tone, RowTone::Warning);
-        assert_eq!(rows[12].tone, RowTone::Neutral);
-        assert!(!rows[12].value.contains("WARNING"), "{rows:?}");
+        assert_eq!(rows[13].tone, RowTone::Warning);
+        assert_eq!(rows[14].tone, RowTone::Neutral);
+        assert!(!rows[14].value.contains("WARNING"), "{rows:?}");
 
         // Non-finite, missing, or unmeasured (zero count with stale
         // fields) minima are never rendered: UNAVAILABLE instead,
@@ -3458,7 +3674,7 @@ mod tests {
             mutate(&mut bad);
             let rows = mesh_quality_rows(Some(&bad));
             assert!(
-                rows[11].value.contains("UNAVAILABLE") || rows[12].value.contains("UNAVAILABLE"),
+                rows[13].value.contains("UNAVAILABLE") || rows[14].value.contains("UNAVAILABLE"),
                 "{rows:?}"
             );
             let joined = rows
@@ -3632,6 +3848,164 @@ mod tests {
             "{row:?}"
         );
         assert_eq!(row.tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn mesh_quality_element_volume_and_surface_area_states() {
+        fn find_row(report: &MeshQualityReport, label: &str) -> DisplayRow {
+            mesh_quality_rows(Some(report))
+                .into_iter()
+                .find(|r| r.label == label)
+                .unwrap_or_else(|| panic!("{label} row present"))
+        }
+
+        // Normal values render in scientific notation with counts,
+        // totals, and the signed-volume / area-magnitude semantics.
+        let row = find_row(&full_quality_report(), "Element volume");
+        assert!(
+            row.value.contains("min 5.0000e-9 m^3, max 4.0000e-8 m^3")
+                && row.value.contains("mean 1.5625e-8 m^3")
+                && row.value.contains("500 Tet4/Hex8 volume elements measured")
+                && row.value.contains("total signed 7.8125e-6 m^3")
+                && row.value.contains("total positive 7.8125e-6 m^3")
+                && !row.value.contains("WARNING"),
+            "{row:?}"
+        );
+        assert_eq!(row.tone, RowTone::Neutral);
+        let row = find_row(&full_quality_report(), "Surface area");
+        assert!(
+            row.value.contains("min 1.0000e-6 m^2, max 9.0000e-6 m^2")
+                && row.value.contains("mean 4.0000e-6 m^2")
+                && row
+                    .value
+                    .contains("67 Tri3/Quad4 surface elements measured")
+                && !row.value.contains("WARNING"),
+            "{row:?}"
+        );
+        assert_eq!(row.tone, RowTone::Neutral);
+
+        // A negative minimum warns as inverted/degenerate, and a
+        // signed total below the positive total warns that
+        // negative-volume elements contribute.
+        let mut inverted = full_quality_report();
+        inverted.min_element_volume_m3 = Some(-2.0e-8);
+        inverted.total_signed_volume_m3 = 5.0e-6;
+        let row = find_row(&inverted, "Element volume");
+        assert!(
+            row.value.contains("min -2.0000e-8 m^3")
+                && row.value.contains(
+                    "WARNING: minimum signed volume <= 1e-15 m^3 indicates \
+                     an inverted/degenerate volume element"
+                )
+                && row.value.contains(
+                    "WARNING: total signed volume is below total positive \
+                     volume, so negative-volume (inverted) elements contribute"
+                ),
+            "{row:?}"
+        );
+        assert_eq!(row.tone, RowTone::Warning);
+
+        // The degenerate boundary is the structures eps: at eps the
+        // volume and area rows warn, just above it they do not (no
+        // absolute positive threshold is invented beyond eps). Equal
+        // signed/positive totals earn no totals warning.
+        let mut at_eps = full_quality_report();
+        at_eps.min_element_volume_m3 = Some(MESH_QUALITY_DEGENERATE_MEASURE_EPS);
+        at_eps.min_surface_area_m2 = Some(MESH_QUALITY_DEGENERATE_MEASURE_EPS);
+        let row = find_row(&at_eps, "Element volume");
+        assert_eq!(row.tone, RowTone::Warning);
+        assert!(
+            !row.value.contains("total signed volume is below"),
+            "{row:?}"
+        );
+        let row = find_row(&at_eps, "Surface area");
+        assert_eq!(row.tone, RowTone::Warning);
+        assert!(
+            row.value.contains(
+                "WARNING: minimum area <= 1e-15 m^2 indicates a \
+                 degenerate surface element"
+            ),
+            "{row:?}"
+        );
+        let mut above_eps = full_quality_report();
+        above_eps.min_element_volume_m3 = Some(2.0 * MESH_QUALITY_DEGENERATE_MEASURE_EPS);
+        above_eps.min_surface_area_m2 = Some(2.0 * MESH_QUALITY_DEGENERATE_MEASURE_EPS);
+        assert_eq!(
+            find_row(&above_eps, "Element volume").tone,
+            RowTone::Neutral
+        );
+        assert_eq!(find_row(&above_eps, "Surface area").tone, RowTone::Neutral);
+
+        // Nothing measured (legacy/default report): UNAVAILABLE with
+        // a neutral tone, never assumed good.
+        let row = find_row(&MeshQualityReport::default(), "Element volume");
+        assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+        assert_eq!(row.tone, RowTone::Neutral);
+        let row = find_row(&MeshQualityReport::default(), "Surface area");
+        assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+        assert_eq!(row.tone, RowTone::Neutral);
+
+        // Non-finite or inconsistent statistics/totals are never
+        // rendered: UNAVAILABLE with a warning tone, and no NaN/inf
+        // text anywhere in the rows.
+        for mutate in [
+            (|q: &mut MeshQualityReport| q.min_element_volume_m3 = Some(f64::NAN))
+                as fn(&mut MeshQualityReport),
+            |q: &mut MeshQualityReport| q.max_element_volume_m3 = Some(f64::INFINITY),
+            |q: &mut MeshQualityReport| q.mean_element_volume_m3 = None,
+            |q: &mut MeshQualityReport| q.total_signed_volume_m3 = f64::NAN,
+            |q: &mut MeshQualityReport| q.total_positive_volume_m3 = f64::INFINITY,
+            // min above max, and mean outside [min, max].
+            |q: &mut MeshQualityReport| q.min_element_volume_m3 = Some(5.0e-8),
+            |q: &mut MeshQualityReport| q.mean_element_volume_m3 = Some(5.0e-8),
+            // Signed total above the positive total is impossible.
+            |q: &mut MeshQualityReport| q.total_signed_volume_m3 = 9.0e-6,
+            // Statistics recorded but a zero measured count.
+            |q: &mut MeshQualityReport| q.volume_element_count = 0,
+        ] {
+            let mut bad = full_quality_report();
+            mutate(&mut bad);
+            let row = find_row(&bad, "Element volume");
+            assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+            assert_eq!(row.tone, RowTone::Warning, "{row:?}");
+            let joined = mesh_quality_rows(Some(&bad))
+                .iter()
+                .map(|r| format!("{}={}", r.label, r.value))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !joined.contains("NaN") && !joined.contains("inf"),
+                "{joined}"
+            );
+        }
+        for mutate in [
+            (|q: &mut MeshQualityReport| q.min_surface_area_m2 = Some(f64::NAN))
+                as fn(&mut MeshQualityReport),
+            |q: &mut MeshQualityReport| q.max_surface_area_m2 = Some(f64::INFINITY),
+            |q: &mut MeshQualityReport| q.mean_surface_area_m2 = None,
+            // Areas are magnitudes: a negative minimum is impossible.
+            |q: &mut MeshQualityReport| q.min_surface_area_m2 = Some(-1.0e-6),
+            // min above max, and mean outside [min, max].
+            |q: &mut MeshQualityReport| q.min_surface_area_m2 = Some(1.0e-5),
+            |q: &mut MeshQualityReport| q.mean_surface_area_m2 = Some(1.0e-5),
+            // Statistics recorded but a zero measured count.
+            |q: &mut MeshQualityReport| q.surface_element_count = 0,
+        ] {
+            let mut bad = full_quality_report();
+            mutate(&mut bad);
+            let row = find_row(&bad, "Surface area");
+            assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+            assert_eq!(row.tone, RowTone::Warning, "{row:?}");
+            let joined = mesh_quality_rows(Some(&bad))
+                .iter()
+                .map(|r| format!("{}={}", r.label, r.value))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !joined.contains("NaN") && !joined.contains("inf"),
+                "{joined}"
+            );
+        }
     }
 
     #[test]
