@@ -193,6 +193,11 @@ pub const MESH_QUALITY_TRI_MEAN_RATIO_WARN: f64 = 0.2;
 /// for the scaled Jacobian): it is not a validation gate and never
 /// changes [`StructMesh::validate`] behaviour.
 pub const MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN: f64 = 0.2;
+/// Tri3/Quad4 skewness above this is warned about. This is a
+/// display/warning threshold only, matching the CAD mesh pipeline's
+/// default `max_skewness` (0.85): it is not a validation gate and
+/// never changes [`StructMesh::validate`] behaviour.
+pub const MESH_QUALITY_SKEWNESS_WARN: f64 = 0.85;
 
 /// Pure mesh-quality summary (plan 12H §10.2) plus the global
 /// characteristic size (§10.4). Produced by [`StructMesh::quality_report`];
@@ -277,6 +282,25 @@ pub const MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN: f64 = 0.2;
 ///   statistics (counted via `degenerate_count` / `nonfinite_count`
 ///   instead), so the report never carries a NaN here. Values below
 ///   [`MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN`] only warn.
+/// - Tri3/Quad4 skewness is the angle-based shape quality in
+///   `[0, 1]`, 0 = ideal, using the same definitions as the CAD mesh
+///   pipeline (`blackbird-cad` `tri3_quality` / `quad4_quality`) so
+///   the two reports never disagree on a surface element: Tri3
+///   skewness is `max((max_angle - 60) / 120, (60 - min_angle) / 60)`
+///   over its 3 corner angles in degrees (equilateral = 0), measured
+///   only when the area is above
+///   `MESH_QUALITY_DEGENERATE_MEASURE_EPS`; Quad4 skewness is
+///   `max |corner_angle - 90| / 90` over its 4 perimeter corner
+///   angles (square = 0, a 10-degree rhombus = 80/90). Corner angles
+///   are the unsigned angle between the two edge vectors, in
+///   `[0, 180]` degrees, so a concave Quad4 corner (reflex interior
+///   angle) is reported by its smaller angle and can score deceptively
+///   low; the Quad4 scaled Jacobian above is the metric that catches
+///   concavity, and the two must be read together. Elements with a
+///   zero-length or non-finite corner edge are excluded from the
+///   statistics (counted via `degenerate_count` / `nonfinite_count`
+///   instead), so the report never carries a NaN here. Values above
+///   [`MESH_QUALITY_SKEWNESS_WARN`] only warn.
 /// - Line-element length statistics are over the lengths (the element
 ///   measure) of measured (well-formed, finite) Bar2/Beam2 elements.
 ///   Degenerate zero-length lines are included, mirroring the measured
@@ -399,6 +423,36 @@ pub struct MeshQualityReport {
     /// [`MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN`] (warning only).
     #[serde(default)]
     pub poor_quad4_scaled_jacobian_count: usize,
+    /// Tri3 elements that contributed a skewness (area above the
+    /// degenerate threshold; degenerate triangles excluded).
+    #[serde(default)]
+    pub tri_skewness_measured_count: usize,
+    #[serde(default)]
+    pub tri_skewness_max: Option<f64>,
+    #[serde(default)]
+    pub tri_skewness_mean: Option<f64>,
+    /// Tri3 element id with the largest skewness (first on ties).
+    #[serde(default)]
+    pub worst_tri_skewness_element_id: Option<usize>,
+    /// Triangles with skewness above [`MESH_QUALITY_SKEWNESS_WARN`]
+    /// (warning only).
+    #[serde(default)]
+    pub poor_tri_skewness_count: usize,
+    /// Quad4 elements that contributed a skewness (finite nodes, no
+    /// zero-length corner edge).
+    #[serde(default)]
+    pub quad4_skewness_measured_count: usize,
+    #[serde(default)]
+    pub quad4_skewness_max: Option<f64>,
+    #[serde(default)]
+    pub quad4_skewness_mean: Option<f64>,
+    /// Quad4 element id with the largest skewness (first on ties).
+    #[serde(default)]
+    pub worst_quad4_skewness_element_id: Option<usize>,
+    /// Quad4 elements with skewness above
+    /// [`MESH_QUALITY_SKEWNESS_WARN`] (warning only).
+    #[serde(default)]
+    pub poor_quad4_skewness_count: usize,
     /// Measured (well-formed, finite) Bar2/Beam2 elements, including
     /// degenerate zero-length lines (length 0).
     #[serde(default)]
@@ -669,6 +723,8 @@ impl StructMesh {
         let mut hex8_sj = StatAccum::default();
         let mut tri_q = StatAccum::default();
         let mut quad4_sj = StatAccum::default();
+        let mut tri_skew = StatAccum::default();
+        let mut quad4_skew = StatAccum::default();
         let mut line_lengths = StatAccum::default();
 
         for el in &self.elements {
@@ -844,6 +900,38 @@ impl StructMesh {
                     }
                 }
             }
+
+            if el.kind == ElementKind::Tri3 && measure > MESH_QUALITY_DEGENERATE_MEASURE_EPS {
+                if let Some(skewness) = tri3_skewness(&pts) {
+                    if report
+                        .tri_skewness_max
+                        .is_none_or(|current_max| skewness > current_max)
+                    {
+                        report.worst_tri_skewness_element_id = Some(el.id);
+                    }
+                    tri_skew.push(skewness);
+                    report.tri_skewness_max = tri_skew.max();
+                    if skewness > MESH_QUALITY_SKEWNESS_WARN {
+                        report.poor_tri_skewness_count += 1;
+                    }
+                }
+            }
+
+            if el.kind == ElementKind::Quad4 {
+                if let Some(skewness) = quad4_skewness(&pts) {
+                    if report
+                        .quad4_skewness_max
+                        .is_none_or(|current_max| skewness > current_max)
+                    {
+                        report.worst_quad4_skewness_element_id = Some(el.id);
+                    }
+                    quad4_skew.push(skewness);
+                    report.quad4_skewness_max = quad4_skew.max();
+                    if skewness > MESH_QUALITY_SKEWNESS_WARN {
+                        report.poor_quad4_skewness_count += 1;
+                    }
+                }
+            }
         }
 
         report.min_element_volume_m3 = volumes.min();
@@ -868,6 +956,12 @@ impl StructMesh {
         report.quad4_scaled_jacobian_measured_count = quad4_sj.count;
         report.quad4_scaled_jacobian_min = quad4_sj.min();
         report.quad4_scaled_jacobian_mean = quad4_sj.mean();
+        report.tri_skewness_measured_count = tri_skew.count;
+        report.tri_skewness_max = tri_skew.max();
+        report.tri_skewness_mean = tri_skew.mean();
+        report.quad4_skewness_measured_count = quad4_skew.count;
+        report.quad4_skewness_max = quad4_skew.max();
+        report.quad4_skewness_mean = quad4_skew.mean();
         (
             report.boundary_face_count,
             report.covered_boundary_face_count,
@@ -956,6 +1050,24 @@ impl StructMesh {
                 MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN,
                 report.worst_quad4_scaled_jacobian_element_id,
                 report.quad4_scaled_jacobian_min.unwrap_or(f64::NAN)
+            ));
+        }
+        if report.poor_tri_skewness_count > 0 {
+            report.warnings.push(format!(
+                "{} Tri3 element(s) with skewness > {} (worst tri {:?}, max skewness {:.4})",
+                report.poor_tri_skewness_count,
+                MESH_QUALITY_SKEWNESS_WARN,
+                report.worst_tri_skewness_element_id,
+                report.tri_skewness_max.unwrap_or(f64::NAN)
+            ));
+        }
+        if report.poor_quad4_skewness_count > 0 {
+            report.warnings.push(format!(
+                "{} Quad4 element(s) with skewness > {} (worst element {:?}, max skewness {:.4})",
+                report.poor_quad4_skewness_count,
+                MESH_QUALITY_SKEWNESS_WARN,
+                report.worst_quad4_skewness_element_id,
+                report.quad4_skewness_max.unwrap_or(f64::NAN)
             ));
         }
         if report.uncovered_boundary_face_count > 0 {
@@ -1357,6 +1469,63 @@ fn quad4_scaled_jacobian(pts: &[[f64; 3]]) -> Option<f64> {
         }
     }
     Some(min_scaled.clamp(-1.0, 1.0))
+}
+
+/// Unsigned angle in degrees, in `[0, 180]`, at `pts[corner]`
+/// between the edge vectors to `pts[a]` and `pts[b]`. `None` when
+/// either edge is zero-length or non-finite, so callers exclude the
+/// element instead of recording a NaN.
+fn corner_angle_deg(pts: &[[f64; 3]], corner: usize, a: usize, b: usize) -> Option<f64> {
+    let va = sub(pts[a], pts[corner]);
+    let vb = sub(pts[b], pts[corner]);
+    let denom = norm(va) * norm(vb);
+    if !denom.is_finite() || denom == 0.0 {
+        return None;
+    }
+    let dot = va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2];
+    let cos = dot / denom;
+    if !cos.is_finite() {
+        return None;
+    }
+    Some(cos.clamp(-1.0, 1.0).acos().to_degrees())
+}
+
+/// Tri3 skewness `max((max_angle - 60) / 120, (60 - min_angle) / 60)`
+/// over the 3 corner angles in degrees, in `[0, 1]` with 0 =
+/// equilateral: the CAD mesh pipeline's definition, so the two
+/// reports agree. `None` when any corner edge is zero-length or
+/// non-finite. Clamped to `[0, 1]`, its mathematical range, against
+/// floating-point overshoot. `pts` must hold exactly 3 points.
+fn tri3_skewness(pts: &[[f64; 3]]) -> Option<f64> {
+    debug_assert_eq!(pts.len(), 3);
+    let angles = [
+        corner_angle_deg(pts, 0, 1, 2)?,
+        corner_angle_deg(pts, 1, 2, 0)?,
+        corner_angle_deg(pts, 2, 0, 1)?,
+    ];
+    let max_angle = angles.iter().copied().fold(f64::MIN, f64::max);
+    let min_angle = angles.iter().copied().fold(f64::MAX, f64::min);
+    let skewness = ((max_angle - 60.0) / 120.0).max((60.0 - min_angle) / 60.0);
+    skewness.is_finite().then(|| skewness.clamp(0.0, 1.0))
+}
+
+/// Quad4 skewness `max |corner_angle - 90| / 90` over the 4
+/// perimeter corner angles in degrees, in `[0, 1]` with 0 = square:
+/// the CAD mesh pipeline's definition, so the two reports agree.
+/// Corner angles are unsigned (`[0, 180]`), so a concave corner is
+/// reported by its smaller angle and can score deceptively low; the
+/// Quad4 scaled Jacobian is the concavity metric. `None` when any
+/// corner edge is zero-length or non-finite. Clamped to `[0, 1]`,
+/// its mathematical range, against floating-point overshoot. `pts`
+/// must hold exactly 4 points in perimeter order.
+fn quad4_skewness(pts: &[[f64; 3]]) -> Option<f64> {
+    debug_assert_eq!(pts.len(), 4);
+    let mut max_skew = 0.0_f64;
+    for corner in 0..4 {
+        let angle = corner_angle_deg(pts, corner, (corner + 3) % 4, (corner + 1) % 4)?;
+        max_skew = max_skew.max((angle - 90.0).abs() / 90.0);
+    }
+    max_skew.is_finite().then(|| max_skew.clamp(0.0, 1.0))
 }
 
 /// Generates a structured 3D Hex8 box mesh `[0, lx] x [0, ly] x [0, lz]`.
@@ -2860,6 +3029,119 @@ $EndElements
         assert!(rep.tri_quality_mean.is_none());
         assert!(rep.worst_tri_id.is_none());
         assert_eq!(rep.poor_tri_quality_count, 0);
+        assert!(!serde_json::to_string(&rep).unwrap().contains("NaN"));
+    }
+
+    #[test]
+    fn quality_tri_skewness_equilateral_is_zero() {
+        let rep = tri_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.5, 3.0_f64.sqrt() / 2.0, 0.0],
+        ])
+        .quality_report();
+        assert_eq!(rep.tri_skewness_measured_count, 1);
+        assert!(rep.tri_skewness_max.unwrap().abs() < 1e-12);
+        assert!(rep.tri_skewness_mean.unwrap().abs() < 1e-12);
+        assert_eq!(rep.worst_tri_skewness_element_id, Some(42));
+        assert_eq!(rep.poor_tri_skewness_count, 0);
+    }
+
+    #[test]
+    fn quality_tri_skewness_right_isosceles_matches_hand_value() {
+        // Corner angles 90/45/45 degrees, so skewness =
+        // max((90-60)/120, (60-45)/60) = max(0.25, 0.25) = 0.25.
+        let rep =
+            tri_mesh(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]).quality_report();
+        assert_eq!(rep.tri_skewness_measured_count, 1);
+        assert!((rep.tri_skewness_max.unwrap() - 0.25).abs() < 1e-12);
+        assert_eq!(rep.poor_tri_skewness_count, 0);
+    }
+
+    #[test]
+    fn quality_tri_skewness_sliver_warns_but_still_validates() {
+        // Base 1, apex height 0.01: base angles atan(0.01/0.5)
+        // ~= 1.146 degrees, so skewness ~= (60-1.146)/60 ~= 0.981
+        // > 0.85 warn threshold. Warning only: validate() passes.
+        let mesh = tri_mesh(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.01, 0.0]]);
+        assert!(mesh.validate().valid, "warn threshold is not a gate");
+        let rep = mesh.quality_report();
+        let expected = (60.0 - (0.01_f64 / 0.5).atan().to_degrees()) / 60.0;
+        assert!(expected > MESH_QUALITY_SKEWNESS_WARN);
+        assert!((rep.tri_skewness_max.unwrap() - expected).abs() < 1e-9);
+        assert_eq!(rep.poor_tri_skewness_count, 1);
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("Tri3 element(s) with skewness > 0.85")
+                    && w.contains("worst tri Some(42)")),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn quality_tri_skewness_degenerate_excluded() {
+        let rep =
+            tri_mesh(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]).quality_report();
+        assert_eq!(rep.tri_skewness_measured_count, 0);
+        assert!(rep.tri_skewness_max.is_none());
+        assert!(rep.worst_tri_skewness_element_id.is_none());
+        assert!(!serde_json::to_string(&rep).unwrap().contains("NaN"));
+    }
+
+    #[test]
+    fn quality_quad4_skewness_square_is_zero() {
+        let rep = quad_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ])
+        .quality_report();
+        assert_eq!(rep.quad4_skewness_measured_count, 1);
+        assert!(rep.quad4_skewness_max.unwrap().abs() < 1e-12);
+        assert_eq!(rep.poor_quad4_skewness_count, 0);
+    }
+
+    #[test]
+    fn quality_quad4_skewness_rhombus_warns_but_still_validates() {
+        // 10-degree rhombus (unit edges): corner angles 10/170, so
+        // skewness = 80/90 ~= 0.889 > 0.85, while every edge is
+        // unit length (aspect ratio 1). Warning only.
+        let a = 10.0_f64.to_radians();
+        let mesh = quad_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0 + a.cos(), a.sin(), 0.0],
+            [a.cos(), a.sin(), 0.0],
+        ]);
+        assert!(mesh.validate().valid, "warn threshold is not a gate");
+        let rep = mesh.quality_report();
+        assert!((rep.quad4_skewness_max.unwrap() - 80.0 / 90.0).abs() < 1e-9);
+        assert_eq!(rep.poor_quad4_skewness_count, 1);
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("Quad4 element(s) with skewness > 0.85")),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn quality_quad4_skewness_zero_edge_excluded() {
+        // Repeated corner: zero-length corner edges, so no skewness
+        // is recorded (never NaN).
+        let rep = quad_mesh(vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ])
+        .quality_report();
+        assert_eq!(rep.quad4_skewness_measured_count, 0);
+        assert!(rep.quad4_skewness_max.is_none());
         assert!(!serde_json::to_string(&rep).unwrap().contains("NaN"));
     }
 
