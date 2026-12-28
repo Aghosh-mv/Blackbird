@@ -4,18 +4,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure row models for CAD topology blockers and result
-//! equilibrium/provenance/mesh-quality/stress-singularity display
-//! (PLAN_55 rank 3, PLAN_12H §10.2, §10.5).
+//! equilibrium/provenance/mesh-provenance/mesh-quality/stress-singularity
+//! display (PLAN_55 rank 3, PLAN_12H §10.1, §10.2, §10.5).
 //!
 //! Rendering lives in `cad_panel`; everything here is headless-testable
 //! string building. Nothing is invented: a missing equilibrium report or
 //! provenance block renders as UNKNOWN/UNVERIFIED, never as passing, a
-//! missing mesh-quality report or metric renders as unavailable, and a
-//! missing or refused stress-singularity summary never guesses a peak.
+//! missing mesh-provenance record or CAD-face association renders as
+//! UNAVAILABLE, a missing mesh-quality report or metric renders as
+//! unavailable, and a missing or refused stress-singularity summary
+//! never guesses a peak.
 
+use blackbird_structures::mesh_provenance::CadFaceAssociation;
 use blackbird_structures::workflow::{AnalysisProvenance, EquilibriumReport};
 use blackbird_structures::{
     AveragingPolicy, LabelledStressPeak, MeshQualityReport, StressSingularitySummary,
+    MESH_PROVENANCE_SCHEMA,
 };
 
 use crate::cad_workspace::{PersistentSelection, SelectionResolveStatus};
@@ -256,6 +260,195 @@ pub fn provenance_rows(provenance: Option<&AnalysisProvenance>) -> Vec<DisplayRo
     for warning in &p.warnings {
         rows.push(row("Run warning", warning.clone(), RowTone::Warning));
     }
+    rows
+}
+
+/// Hash shortened for display, saying so when it is shortened; the
+/// full hash stays in the record itself.
+fn display_hash(hash: &str) -> String {
+    if hash.chars().count() > 16 {
+        format!("{} (truncated for display)", short_hash(hash))
+    } else {
+        hash.to_string()
+    }
+}
+
+/// Caller-supplied identity field, or explicit UNAVAILABLE when the
+/// record carries none; identity is never invented for display.
+fn identity_text(value: Option<&str>) -> String {
+    value
+        .map(str::to_string)
+        .unwrap_or_else(|| "UNAVAILABLE — not recorded; not invented".to_string())
+}
+
+/// Mesh-provenance rows (PLAN_12H §10.1) from the
+/// [`MeshProvenance`](blackbird_structures::mesh_provenance::MeshProvenance)
+/// record embedded in loaded workflow results or in a mesh-study level.
+/// `None` (nothing loaded, or a legacy report written before mesh
+/// provenance was recorded) is a single UNAVAILABLE row, never assumed.
+/// Identity fields the record does not carry render UNAVAILABLE, a
+/// physical group or boundary element whose CAD-face association is
+/// `Unavailable` says so explicitly and is never relabelled with a
+/// guessed face, and boundary elements are summarised by count, not
+/// listed one by one.
+pub fn mesh_provenance_rows(
+    provenance: Option<&blackbird_structures::mesh_provenance::MeshProvenance>,
+) -> Vec<DisplayRow> {
+    let Some(p) = provenance else {
+        return vec![row(
+            "Mesh provenance",
+            "UNAVAILABLE — no mesh-provenance record for this mesh (nothing \
+             loaded, or a legacy report written before mesh provenance was \
+             recorded); geometry-to-mesh association not assumed.",
+            RowTone::Warning,
+        )];
+    };
+    let kinds = if p.element_counts_by_kind.is_empty() {
+        "no elements by kind reported".to_string()
+    } else {
+        p.element_counts_by_kind
+            .iter()
+            .map(|(kind, count)| format!("{kind}: {count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let named_sets = |sets: &[blackbird_structures::mesh_provenance::NamedSetProvenance]| {
+        if sets.is_empty() {
+            "none recorded".to_string()
+        } else {
+            sets.iter()
+                .map(|set| format!("{}: {}", set.name, set.count))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    let mut rows = vec![
+        row(
+            "Schema",
+            if p.schema == MESH_PROVENANCE_SCHEMA {
+                p.schema.clone()
+            } else {
+                format!(
+                    "{} (unsupported schema; this build reads {MESH_PROVENANCE_SCHEMA})",
+                    p.schema
+                )
+            },
+            if p.schema == MESH_PROVENANCE_SCHEMA {
+                RowTone::Neutral
+            } else {
+                RowTone::Warning
+            },
+        ),
+        row(
+            "Source part",
+            identity_text(p.source_part_id.as_deref()),
+            RowTone::Neutral,
+        ),
+        row(
+            "Geometry revision",
+            identity_text(p.geometry_revision.as_deref()),
+            RowTone::Neutral,
+        ),
+        row(
+            "Geometry hash",
+            p.geometry_hash
+                .as_deref()
+                .map(display_hash)
+                .unwrap_or_else(|| "UNAVAILABLE — not recorded; not invented".to_string()),
+            RowTone::Neutral,
+        ),
+        row(
+            "Mesh revision",
+            identity_text(p.mesh_revision.as_deref()),
+            RowTone::Neutral,
+        ),
+        row("Mesh hash", display_hash(&p.mesh_hash), RowTone::Neutral),
+        row(
+            "Mesh",
+            format!("{} nodes, {} elements", p.node_count, p.element_count),
+            RowTone::Neutral,
+        ),
+        row("Elements by kind", kinds, RowTone::Neutral),
+        row(
+            "Physical groups",
+            if p.physical_groups.is_empty() {
+                "none recorded — no element traces to a physical group or CAD face".to_string()
+            } else {
+                format!("{} recorded", p.physical_groups.len())
+            },
+            if p.physical_groups.is_empty() && p.element_count > 0 {
+                RowTone::Warning
+            } else {
+                RowTone::Neutral
+            },
+        ),
+    ];
+    for group in &p.physical_groups {
+        let (cad_face, tone) = match group.cad_face {
+            CadFaceAssociation::Known { kernel_face_id } => (
+                format!("CAD face Known, kernel face id {kernel_face_id}"),
+                RowTone::Neutral,
+            ),
+            CadFaceAssociation::Unavailable => (
+                "CAD-face association UNAVAILABLE — not recorded, never \
+                 relabelled or guessed"
+                    .to_string(),
+                RowTone::Warning,
+            ),
+        };
+        rows.push(row(
+            format!("Physical group · {}", group.name),
+            format!(
+                "{} elements, {} boundary elements, {cad_face}",
+                group.element_count, group.boundary_element_count
+            ),
+            tone,
+        ));
+    }
+    rows.push(row(
+        "Untagged elements",
+        format!(
+            "{} of {} elements carry no physical tag; they trace to no \
+             group and no CAD face",
+            p.untagged_element_count, p.element_count
+        ),
+        if p.untagged_element_count > 0 {
+            RowTone::Warning
+        } else {
+            RowTone::Ok
+        },
+    ));
+    rows.push(row("Node sets", named_sets(&p.node_sets), RowTone::Neutral));
+    rows.push(row(
+        "Element sets",
+        named_sets(&p.element_sets),
+        RowTone::Neutral,
+    ));
+    let boundary_known = p
+        .boundary_elements
+        .iter()
+        .filter(|b| matches!(b.cad_face, CadFaceAssociation::Known { .. }))
+        .count();
+    let boundary_unavailable = p.boundary_elements.len() - boundary_known;
+    rows.push(row(
+        "Boundary elements",
+        if p.boundary_elements.is_empty() {
+            "0 boundary elements recorded; none trace to a CAD face".to_string()
+        } else {
+            format!(
+                "{} boundary elements: {boundary_known} trace to a Known CAD \
+                 face, {boundary_unavailable} with CAD-face association \
+                 UNAVAILABLE (not relabelled or guessed); individual \
+                 boundary elements not listed",
+                p.boundary_elements.len()
+            )
+        },
+        if boundary_unavailable > 0 {
+            RowTone::Warning
+        } else {
+            RowTone::Neutral
+        },
+    ));
     rows
 }
 
@@ -952,5 +1145,156 @@ mod tests {
             "no singular regions supplied: the away-from-singular maximum \
              is unavailable"
         );
+    }
+
+    fn mesh_provenance_fixture() -> blackbird_structures::mesh_provenance::MeshProvenance {
+        use blackbird_structures::mesh_provenance::{
+            BoundaryElementProvenance, MeshProvenance, NamedSetProvenance, PhysicalGroupProvenance,
+        };
+        use blackbird_structures::ElementKind;
+        let boundary = |element_id: usize, group: &str, cad_face: CadFaceAssociation| {
+            BoundaryElementProvenance {
+                element_id,
+                kind: ElementKind::Tri3,
+                physical_group: Some(group.to_string()),
+                cad_face,
+            }
+        };
+        MeshProvenance {
+            schema: MESH_PROVENANCE_SCHEMA.to_string(),
+            source_part_id: Some("bracket".to_string()),
+            geometry_revision: None,
+            geometry_hash: Some("g".repeat(64)),
+            mesh_revision: None,
+            mesh_hash: "m".repeat(64),
+            node_count: 8,
+            element_count: 10,
+            element_counts_by_kind: [("tet4".to_string(), 6), ("tri3".to_string(), 4)]
+                .into_iter()
+                .collect(),
+            physical_groups: vec![
+                PhysicalGroupProvenance {
+                    name: "fixed".to_string(),
+                    element_count: 2,
+                    boundary_element_count: 2,
+                    cad_face: CadFaceAssociation::Known { kernel_face_id: 7 },
+                },
+                PhysicalGroupProvenance {
+                    name: "load".to_string(),
+                    element_count: 2,
+                    boundary_element_count: 2,
+                    cad_face: CadFaceAssociation::Unavailable,
+                },
+            ],
+            untagged_element_count: 6,
+            node_sets: vec![NamedSetProvenance {
+                name: "fixed_nodes".to_string(),
+                count: 3,
+            }],
+            element_sets: Vec::new(),
+            boundary_elements: vec![
+                boundary(1, "fixed", CadFaceAssociation::Known { kernel_face_id: 7 }),
+                boundary(2, "fixed", CadFaceAssociation::Known { kernel_face_id: 7 }),
+                boundary(3, "load", CadFaceAssociation::Unavailable),
+                boundary(4, "load", CadFaceAssociation::Unavailable),
+            ],
+        }
+    }
+
+    #[test]
+    fn mesh_provenance_none_is_unavailable_not_assumed() {
+        let rows = mesh_provenance_rows(None);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].label, "Mesh provenance");
+        assert!(rows[0].value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[0].value.contains("not assumed"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn mesh_provenance_rows_name_known_and_unavailable_cad_faces() {
+        let rows = mesh_provenance_rows(Some(&mesh_provenance_fixture()));
+        let text: Vec<String> = rows
+            .iter()
+            .map(|r| format!("{}={}", r.label, r.value))
+            .collect();
+        let joined = text.join("\n");
+        for needle in [
+            "Schema=blackbird.mesh_provenance.v1",
+            "Source part=bracket",
+            "Geometry revision=UNAVAILABLE — not recorded; not invented",
+            "Geometry hash=gggggggggggggggg… (truncated for display)",
+            "Mesh revision=UNAVAILABLE — not recorded; not invented",
+            "Mesh hash=mmmmmmmmmmmmmmmm… (truncated for display)",
+            "Mesh=8 nodes, 10 elements",
+            "Elements by kind=tet4: 6, tri3: 4",
+            "Physical groups=2 recorded",
+            "Physical group · fixed=2 elements, 2 boundary elements, \
+             CAD face Known, kernel face id 7",
+            "Physical group · load=2 elements, 2 boundary elements, \
+             CAD-face association UNAVAILABLE",
+            "Untagged elements=6 of 10 elements carry no physical tag",
+            "Node sets=fixed_nodes: 3",
+            "Element sets=none recorded",
+            "Boundary elements=4 boundary elements: 2 trace to a Known CAD \
+             face, 2 with CAD-face association UNAVAILABLE",
+        ] {
+            assert!(joined.contains(needle), "missing {needle} in:\n{joined}");
+        }
+        // Boundary elements are summarised, never listed one by one, and
+        // the unavailable group is never relabelled with the known face.
+        assert!(!joined.contains("element 1"), "{joined}");
+        let load = rows
+            .iter()
+            .find(|r| r.label == "Physical group · load")
+            .unwrap();
+        assert!(!load.value.contains("kernel face id"), "{load:?}");
+        assert_eq!(load.tone, RowTone::Warning);
+        let untagged = rows
+            .iter()
+            .find(|r| r.label == "Untagged elements")
+            .unwrap();
+        assert_eq!(untagged.tone, RowTone::Warning);
+        let boundary = rows
+            .iter()
+            .find(|r| r.label == "Boundary elements")
+            .unwrap();
+        assert_eq!(boundary.tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn mesh_provenance_missing_identity_and_empty_collections_are_explicit() {
+        let mut p = mesh_provenance_fixture();
+        p.source_part_id = None;
+        p.geometry_hash = None;
+        p.element_counts_by_kind.clear();
+        p.physical_groups.clear();
+        p.untagged_element_count = 0;
+        p.node_sets.clear();
+        p.boundary_elements.clear();
+        let rows = mesh_provenance_rows(Some(&p));
+        let joined = rows
+            .iter()
+            .map(|r| format!("{}={}", r.label, r.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in [
+            "Source part=UNAVAILABLE — not recorded; not invented",
+            "Geometry hash=UNAVAILABLE — not recorded; not invented",
+            "Elements by kind=no elements by kind reported",
+            "Physical groups=none recorded — no element traces to a \
+             physical group or CAD face",
+            "Untagged elements=0 of 10 elements carry no physical tag",
+            "Node sets=none recorded",
+            "Boundary elements=0 boundary elements recorded; none trace \
+             to a CAD face",
+        ] {
+            assert!(joined.contains(needle), "missing {needle} in:\n{joined}");
+        }
+        let untagged = rows
+            .iter()
+            .find(|r| r.label == "Untagged elements")
+            .unwrap();
+        assert_eq!(untagged.tone, RowTone::Ok);
     }
 }
