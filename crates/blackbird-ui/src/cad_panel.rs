@@ -2875,6 +2875,29 @@ impl CadPanelState {
                     .collect();
                 draw_display_rows(ui, &rows, t);
             }
+            // Run receipt embedded in the loaded results, read as
+            // recorded (never recomputed here); its headline maxima
+            // are cross-checked against the loaded results. With
+            // nothing loaded the section still shows, as explicit
+            // UNAVAILABLE.
+            ui.separator();
+            egui::CollapsingHeader::new("Run receipt")
+                .id_salt("run_receipt_loaded_results")
+                .default_open(true)
+                .show(ui, |ui| {
+                    draw_display_rows(
+                        ui,
+                        &crate::cad_rows::run_receipt_rows(
+                            self.loaded_results
+                                .as_ref()
+                                .map(|res| &res.run.receipt),
+                            self.loaded_results
+                                .as_ref()
+                                .map(|res| &res.run.results),
+                        ),
+                        t,
+                    );
+                });
             // §10.1 mesh provenance embedded in the loaded results,
             // read as recorded (never recomputed here). Both ingest
             // sites — a completed analysis job and loading a saved
