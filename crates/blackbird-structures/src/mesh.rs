@@ -6,7 +6,7 @@
 //! FEA mesh types, Route A in-code generators, Route B external Gmsh `.msh`
 //! intake, CAD surface conversion, and mandatory mesh validation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -290,6 +290,25 @@ pub const MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN: f64 = 0.2;
 ///   alone says nothing about slenderness or buckling without the
 ///   cross-section, so no warning threshold is invented for it and
 ///   [`StructMesh::validate`] is untouched by these statistics.
+/// - Boundary-face coverage is purely topological: a face of a
+///   well-formed Tet4/Hex8 element (correct node count and in-range
+///   node indices; coordinate finiteness, degeneracy, and inversion do
+///   not affect this count and are reported separately) is a boundary
+///   face when it belongs to exactly one volume element, and a
+///   non-manifold face when it belongs to more than two. Tet4 faces are
+///   its 4 node triples; Hex8 faces are the 6 node quadruples of the
+///   [`HEX8_NODE_SIGNS`] ordering (the `element.rs` `HEX_SIGNS`
+///   convention). A boundary face is covered only when its sorted
+///   node-set exactly matches a well-formed Tri3 (tet face) or Quad4
+///   (hex face) surface element in the same mesh: exact node-set match
+///   only, with no geometric tolerance, so a geometrically coincident
+///   surface element on different nodes does not cover it. Duplicate
+///   surface elements do not double-count coverage, and a surface
+///   element matching an internal (shared) or non-manifold face covers
+///   nothing. Malformed volume and surface elements are excluded.
+///   Uncovered boundary faces and non-manifold faces only warn; they
+///   never change [`StructMesh::validate`] behaviour. A mesh with no
+///   volume elements has no boundary faces and earns no such warning.
 /// - `characteristic_size_m` is `h = (total_positive_volume_m3 /
 ///   volume_element_count)^(1/3)`, `None` when there is no positive
 ///   volume. It is a single global isotropic size: it assumes the
@@ -396,6 +415,27 @@ pub struct MeshQualityReport {
     /// Bar2/Beam2 element id with the shortest length (first on ties).
     #[serde(default)]
     pub shortest_line_element_id: Option<usize>,
+    /// Faces of well-formed Tet4/Hex8 elements (correct node count,
+    /// in-range node indices) belonging to exactly one volume element.
+    /// Topological only: no geometric test. See the type-level
+    /// definitions for the face conventions and exclusions.
+    #[serde(default)]
+    pub boundary_face_count: usize,
+    /// Boundary faces whose sorted node-set exactly matches a
+    /// well-formed Tri3 (tet face) or Quad4 (hex face) surface element
+    /// in the same mesh. Exact node-set match only, no geometric
+    /// tolerance; duplicate surface elements do not double-count.
+    #[serde(default)]
+    pub covered_boundary_face_count: usize,
+    /// `boundary_face_count - covered_boundary_face_count`.
+    #[serde(default)]
+    pub uncovered_boundary_face_count: usize,
+    /// Faces shared by more than two well-formed volume elements,
+    /// which indicates a broken (non-manifold) volume mesh. Such faces
+    /// are neither boundary nor covered, even if a surface element
+    /// matches their node-set.
+    #[serde(default)]
+    pub non_manifold_face_count: usize,
     pub degenerate_count: usize,
     pub inverted_count: usize,
     pub nonfinite_count: usize,
@@ -828,6 +868,12 @@ impl StructMesh {
         report.quad4_scaled_jacobian_measured_count = quad4_sj.count;
         report.quad4_scaled_jacobian_min = quad4_sj.min();
         report.quad4_scaled_jacobian_mean = quad4_sj.mean();
+        (
+            report.boundary_face_count,
+            report.covered_boundary_face_count,
+            report.uncovered_boundary_face_count,
+            report.non_manifold_face_count,
+        ) = boundary_face_coverage(self);
         report.line_element_count = line_lengths.count;
         report.min_line_length_m = line_lengths.min();
         report.max_line_length_m = line_lengths.max();
@@ -910,6 +956,22 @@ impl StructMesh {
                 MESH_QUALITY_QUAD4_SCALED_JACOBIAN_WARN,
                 report.worst_quad4_scaled_jacobian_element_id,
                 report.quad4_scaled_jacobian_min.unwrap_or(f64::NAN)
+            ));
+        }
+        if report.uncovered_boundary_face_count > 0 {
+            report.warnings.push(format!(
+                "{} uncovered boundary face(s) with no matching Tri3/Quad4 \
+                 surface element ({} of {} boundary faces covered; exact \
+                 node-set match only)",
+                report.uncovered_boundary_face_count,
+                report.covered_boundary_face_count,
+                report.boundary_face_count
+            ));
+        }
+        if report.non_manifold_face_count > 0 {
+            report.warnings.push(format!(
+                "{} non-manifold face(s) shared by more than 2 volume elements",
+                report.non_manifold_face_count
             ));
         }
 
@@ -1045,6 +1107,98 @@ fn hex8_approx_volume_points(pts: &[[f64; 3]]) -> f64 {
 fn hex8_approx_volume(nodes: &[[f64; 3]], idx: &[usize]) -> f64 {
     let pts: Vec<[f64; 3]> = idx.iter().map(|&i| nodes[i]).collect();
     hex8_approx_volume_points(&pts)
+}
+
+/// Tet4 faces as local node-index triples (each omits one corner).
+const TET4_FACES: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
+
+/// Hex8 faces as local node-index quadruples in [`HEX8_NODE_SIGNS`]
+/// order (the `element.rs` `HEX_SIGNS` convention: bottom ring
+/// `0,1,2,3` at `zeta = -1`, top ring `4,5,6,7` at `zeta = +1`, node
+/// `i + 4` above node `i`): `zeta-`, `zeta+`, `eta-`, `eta+`, `xi-`,
+/// `xi+`. Consistent with the 12 Hex8 edges in
+/// `element_edge_lengths`.
+const HEX8_FACES: [[usize; 4]; 6] = [
+    [0, 1, 2, 3],
+    [4, 5, 6, 7],
+    [0, 1, 5, 4],
+    [3, 2, 6, 7],
+    [0, 3, 7, 4],
+    [1, 2, 6, 5],
+];
+
+/// Boundary-face coverage of the volume mesh as `(boundary, covered,
+/// uncovered, non_manifold)`; see [`MeshQualityReport`] for the exact
+/// definitions. Well-formed means correct node count and in-range
+/// node indices only, so this is a separate topological pass over the
+/// element records: malformed elements are excluded, while
+/// non-finite, degenerate, or inverted elements still contribute
+/// their faces (those faults are counted separately in the report).
+/// A face repeated within one element (repeated node indices) counts
+/// once for that element, so sharing is always between distinct
+/// volume elements.
+fn boundary_face_coverage(mesh: &StructMesh) -> (usize, usize, usize, usize) {
+    let well_formed = |el: &ElementRecord| {
+        el.nodes.len() == el.kind.expected_node_count()
+            && el.nodes.iter().all(|&nid| nid < mesh.nodes.len())
+    };
+    let sorted_set = |nodes: &[usize]| {
+        let mut set = nodes.to_vec();
+        set.sort_unstable();
+        set
+    };
+
+    // Well-formed surface node-sets; a set, so duplicate surface
+    // elements cannot double-count coverage.
+    let surface_sets: HashSet<Vec<usize>> = mesh
+        .elements
+        .iter()
+        .filter(|el| matches!(el.kind, ElementKind::Tri3 | ElementKind::Quad4))
+        .filter(|el| well_formed(el))
+        .map(|el| sorted_set(&el.nodes))
+        .collect();
+
+    // Distinct volume elements owning each face node-set.
+    let mut face_owners: HashMap<Vec<usize>, usize> = HashMap::new();
+    for el in &mesh.elements {
+        if !matches!(el.kind, ElementKind::Tet4 | ElementKind::Hex8) || !well_formed(el) {
+            continue;
+        }
+        let mut faces: HashSet<Vec<usize>> = HashSet::new();
+        match el.kind {
+            ElementKind::Tet4 => {
+                for face in TET4_FACES {
+                    faces.insert(sorted_set(&face.map(|i| el.nodes[i])));
+                }
+            }
+            ElementKind::Hex8 => {
+                for face in HEX8_FACES {
+                    faces.insert(sorted_set(&face.map(|i| el.nodes[i])));
+                }
+            }
+            _ => unreachable!("filtered to Tet4/Hex8 above"),
+        }
+        for face in faces {
+            *face_owners.entry(face).or_insert(0) += 1;
+        }
+    }
+
+    let mut boundary = 0;
+    let mut covered = 0;
+    let mut non_manifold = 0;
+    for (face, owners) in &face_owners {
+        match owners {
+            1 => {
+                boundary += 1;
+                if surface_sets.contains(face) {
+                    covered += 1;
+                }
+            }
+            2 => {}
+            _ => non_manifold += 1,
+        }
+    }
+    (boundary, covered, boundary - covered, non_manifold)
 }
 
 /// Hex8 node signs in natural coordinates, in element node order. This is
@@ -2192,7 +2346,11 @@ $EndElements
             (rep.characteristic_size_m.unwrap() - expected_volume.powf(1.0 / 3.0)).abs() < 1e-12
         );
         assert_eq!(rep.untagged_element_count, 1);
-        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        // No surface elements: all 4 tet faces are uncovered boundary.
+        assert_eq!(rep.boundary_face_count, 4);
+        assert_eq!(rep.uncovered_boundary_face_count, 4);
+        assert_eq!(rep.warnings.len(), 1, "{:?}", rep.warnings);
+        assert!(rep.warnings[0].contains("uncovered boundary"));
         // Report round-trips through serde unchanged.
         let back: MeshQualityReport =
             serde_json::from_str(&serde_json::to_string(&rep).unwrap()).unwrap();
@@ -2218,9 +2376,10 @@ $EndElements
         assert!((rep.tet_quality_min.unwrap() - expected_q).abs() < 1e-12);
         assert!(expected_q < 1.0 && expected_q > MESH_QUALITY_TET_MEAN_RATIO_WARN);
         // Aspect sqrt(101) > 10 warns; q stays above the warn threshold.
+        // The 4 uncovered tet boundary faces warn too.
         assert_eq!(rep.poor_aspect_count, 1);
         assert_eq!(rep.poor_tet_quality_count, 0);
-        assert_eq!(rep.warnings.len(), 1, "{:?}", rep.warnings);
+        assert_eq!(rep.warnings.len(), 2, "{:?}", rep.warnings);
         assert!(
             rep.warnings[0].contains("aspect ratio"),
             "{:?}",
@@ -2330,7 +2489,12 @@ $EndElements
         assert_eq!(rep.physical_tagged_element_count, 2);
         assert_eq!(rep.node_set_count, 2, "x_min and x_max");
         assert_eq!(rep.element_set_count, 0);
-        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        // Two cubes sharing one face: 10 boundary faces, none covered
+        // (no Quad4 surface elements), so exactly one warning.
+        assert_eq!(rep.boundary_face_count, 10);
+        assert_eq!(rep.uncovered_boundary_face_count, 10);
+        assert_eq!(rep.warnings.len(), 1, "{:?}", rep.warnings);
+        assert!(rep.warnings[0].contains("uncovered boundary"));
     }
 
     fn hex8_mesh(nodes: Vec<[f64; 3]>) -> StructMesh {
@@ -2452,7 +2616,11 @@ $EndElements
         assert!((rep.hex8_scaled_jacobian_mean.unwrap() - 1.0).abs() < 1e-12);
         assert_eq!(rep.worst_hex8_scaled_jacobian_element_id, Some(42));
         assert_eq!(rep.poor_hex8_scaled_jacobian_count, 0);
-        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        // The cube's 6 boundary faces have no Quad4 surface elements.
+        assert_eq!(rep.boundary_face_count, 6);
+        assert_eq!(rep.uncovered_boundary_face_count, 6);
+        assert_eq!(rep.warnings.len(), 1, "{:?}", rep.warnings);
+        assert!(rep.warnings[0].contains("uncovered boundary"));
     }
 
     #[test]
@@ -3045,6 +3213,221 @@ $EndElements
         assert!(back.longest_line_element_id.is_none());
         assert!(back.shortest_line_element_id.is_none());
         assert_eq!(back.node_count, rep.node_count);
+    }
+
+    fn boundary_mesh(nodes: Vec<[f64; 3]>, elements: Vec<(ElementKind, Vec<usize>)>) -> StructMesh {
+        StructMesh {
+            nodes,
+            elements: elements
+                .into_iter()
+                .enumerate()
+                .map(|(id, (kind, nodes))| ElementRecord {
+                    id,
+                    kind,
+                    nodes,
+                    physical_tag: None,
+                })
+                .collect(),
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        }
+    }
+
+    fn corner_tet_nodes() -> Vec<[f64; 3]> {
+        vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+    }
+
+    #[test]
+    fn quality_boundary_single_tet_all_faces_uncovered() {
+        let mesh = boundary_mesh(
+            corner_tet_nodes(),
+            vec![(ElementKind::Tet4, vec![0, 1, 2, 3])],
+        );
+        // Coverage is a warning only: validation is unchanged.
+        assert!(mesh.validate().valid);
+        let rep = mesh.quality_report();
+        assert_eq!(rep.boundary_face_count, 4);
+        assert_eq!(rep.covered_boundary_face_count, 0);
+        assert_eq!(rep.uncovered_boundary_face_count, 4);
+        assert_eq!(rep.non_manifold_face_count, 0);
+        assert_eq!(rep.warnings.len(), 1, "{:?}", rep.warnings);
+        assert!(rep.warnings[0].contains("4 uncovered boundary face(s)"));
+    }
+
+    #[test]
+    fn quality_boundary_tet_with_matching_tri3_surface_is_covered() {
+        // The tet's 4 faces as Tri3 elements, one in shuffled node
+        // order and one duplicated: exact node-set match covers each
+        // boundary face once, duplicates do not double-count.
+        let mesh = boundary_mesh(
+            corner_tet_nodes(),
+            vec![
+                (ElementKind::Tet4, vec![0, 1, 2, 3]),
+                (ElementKind::Tri3, vec![2, 0, 1]),
+                (ElementKind::Tri3, vec![0, 1, 3]),
+                (ElementKind::Tri3, vec![0, 2, 3]),
+                (ElementKind::Tri3, vec![1, 2, 3]),
+                (ElementKind::Tri3, vec![1, 2, 3]),
+            ],
+        );
+        let rep = mesh.quality_report();
+        assert_eq!(rep.boundary_face_count, 4);
+        assert_eq!(rep.covered_boundary_face_count, 4);
+        assert_eq!(rep.uncovered_boundary_face_count, 0);
+        assert_eq!(rep.non_manifold_face_count, 0);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    }
+
+    #[test]
+    fn quality_boundary_shared_tet_face_is_not_boundary() {
+        // Two tets sharing face {0,1,2} from opposite sides: 8 faces
+        // minus the shared face counted for both = 6 boundary faces.
+        // A Tri3 on the shared (internal) face covers nothing.
+        let mut nodes = corner_tet_nodes();
+        nodes.push([0.0, 0.0, -1.0]);
+        let mesh = boundary_mesh(
+            nodes,
+            vec![
+                (ElementKind::Tet4, vec![0, 1, 2, 3]),
+                (ElementKind::Tet4, vec![0, 2, 1, 4]),
+                (ElementKind::Tri3, vec![0, 1, 2]),
+            ],
+        );
+        let rep = mesh.quality_report();
+        assert_eq!(rep.boundary_face_count, 6);
+        assert_eq!(rep.covered_boundary_face_count, 0);
+        assert_eq!(rep.uncovered_boundary_face_count, 6);
+        assert_eq!(rep.non_manifold_face_count, 0);
+    }
+
+    #[test]
+    fn quality_boundary_single_hex8_and_one_matching_quad4() {
+        let rep = hex8_mesh(unit_hex8_nodes()).quality_report();
+        assert_eq!(rep.boundary_face_count, 6);
+        assert_eq!(rep.covered_boundary_face_count, 0);
+        assert_eq!(rep.uncovered_boundary_face_count, 6);
+        assert_eq!(rep.non_manifold_face_count, 0);
+
+        // One Quad4 on the bottom face {0,1,2,3} (shuffled, plus a
+        // duplicate) covers exactly that one of the 6 faces.
+        let mesh = boundary_mesh(
+            unit_hex8_nodes(),
+            vec![
+                (ElementKind::Hex8, (0..8).collect()),
+                (ElementKind::Quad4, vec![2, 1, 0, 3]),
+                (ElementKind::Quad4, vec![0, 1, 2, 3]),
+            ],
+        );
+        let rep = mesh.quality_report();
+        assert_eq!(rep.boundary_face_count, 6);
+        assert_eq!(rep.covered_boundary_face_count, 1);
+        assert_eq!(rep.uncovered_boundary_face_count, 5);
+        assert_eq!(rep.non_manifold_face_count, 0);
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("5 uncovered boundary face(s)")),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn quality_boundary_non_manifold_face_is_counted_and_warned() {
+        // Three tets sharing face {0,1,2}: that face is non-manifold
+        // (3 owners), the other 3 faces of each tet are boundary.
+        let mut nodes = corner_tet_nodes();
+        nodes.push([0.0, 0.0, -1.0]);
+        nodes.push([1.0, 1.0, 1.0]);
+        let mesh = boundary_mesh(
+            nodes,
+            vec![
+                (ElementKind::Tet4, vec![0, 1, 2, 3]),
+                (ElementKind::Tet4, vec![0, 2, 1, 4]),
+                (ElementKind::Tet4, vec![0, 1, 2, 5]),
+                // A surface element on the non-manifold face covers
+                // nothing: it is not a boundary face.
+                (ElementKind::Tri3, vec![0, 1, 2]),
+            ],
+        );
+        let rep = mesh.quality_report();
+        assert_eq!(rep.boundary_face_count, 9);
+        assert_eq!(rep.covered_boundary_face_count, 0);
+        assert_eq!(rep.uncovered_boundary_face_count, 9);
+        assert_eq!(rep.non_manifold_face_count, 1);
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("1 non-manifold face(s)")),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn quality_boundary_malformed_elements_excluded_and_pure_surface_quiet() {
+        // Malformed volume elements (wrong node count, out-of-range
+        // node) contribute no faces; malformed surface elements cover
+        // nothing. Only the one well-formed tet counts.
+        let mesh = boundary_mesh(
+            corner_tet_nodes(),
+            vec![
+                (ElementKind::Tet4, vec![0, 1, 2, 3]),
+                (ElementKind::Tet4, vec![0, 1, 2]),
+                (ElementKind::Tet4, vec![0, 1, 2, 99]),
+                (ElementKind::Hex8, vec![0, 1, 2, 3]),
+                (ElementKind::Tri3, vec![0, 1]),
+                (ElementKind::Tri3, vec![0, 1, 99]),
+            ],
+        );
+        let rep = mesh.quality_report();
+        assert_eq!(rep.malformed_count, 5);
+        assert_eq!(rep.boundary_face_count, 4);
+        assert_eq!(rep.covered_boundary_face_count, 0);
+        assert_eq!(rep.uncovered_boundary_face_count, 4);
+        assert_eq!(rep.non_manifold_face_count, 0);
+
+        // A pure surface mesh has no boundary faces and no warning.
+        let rep =
+            tri_mesh(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]).quality_report();
+        assert_eq!(rep.boundary_face_count, 0);
+        assert_eq!(rep.covered_boundary_face_count, 0);
+        assert_eq!(rep.uncovered_boundary_face_count, 0);
+        assert_eq!(rep.non_manifold_face_count, 0);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    }
+
+    #[test]
+    fn quality_boundary_old_json_without_fields_loads() {
+        // A report written before the boundary fields existed must
+        // load with them defaulted to 0, not fail.
+        let rep = boundary_mesh(
+            corner_tet_nodes(),
+            vec![(ElementKind::Tet4, vec![0, 1, 2, 3])],
+        )
+        .quality_report();
+        assert_eq!(rep.boundary_face_count, 4);
+        let mut value = serde_json::to_value(&rep).unwrap();
+        let object = value.as_object_mut().unwrap();
+        for field in [
+            "boundary_face_count",
+            "covered_boundary_face_count",
+            "uncovered_boundary_face_count",
+            "non_manifold_face_count",
+        ] {
+            assert!(object.remove(field).is_some(), "field {field} present");
+        }
+        let back: MeshQualityReport = serde_json::from_value(value).unwrap();
+        assert_eq!(back.boundary_face_count, 0);
+        assert_eq!(back.covered_boundary_face_count, 0);
+        assert_eq!(back.uncovered_boundary_face_count, 0);
+        assert_eq!(back.non_manifold_face_count, 0);
+        assert_eq!(back.volume_element_count, rep.volume_element_count);
     }
 
     #[test]
