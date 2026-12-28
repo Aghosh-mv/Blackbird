@@ -669,6 +669,82 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
             RowTone::Neutral,
         ),
     });
+    rows.push(match q.tri_skewness_max {
+        // A non-finite, unmeasured, or out-of-range ([0, 1]) maximum
+        // is never rendered as a number: it is UNAVAILABLE, exactly
+        // like a legacy report written before skewness was recorded.
+        Some(max_skew)
+            if max_skew.is_finite()
+                && (0.0..=1.0).contains(&max_skew)
+                && q.tri_skewness_measured_count > 0 =>
+        {
+            row(
+                "Tri3 skewness",
+                format!(
+                    "max {max_skew:.4}{}, mean {} ({} Tri3 elements measured, \
+                     {} above the warn threshold; 0 is equilateral, 1 is degenerate)",
+                    q.worst_tri_skewness_element_id
+                        .map(|id| format!(" on element {id}"))
+                        .unwrap_or_else(|| ", element id unavailable".to_string()),
+                    q.tri_skewness_mean
+                        .filter(|mean| mean.is_finite() && (0.0..=1.0).contains(mean))
+                        .map(|mean| format!("{mean:.4}"))
+                        .unwrap_or_else(|| "unavailable".to_string()),
+                    q.tri_skewness_measured_count,
+                    q.poor_tri_skewness_count
+                ),
+                if q.poor_tri_skewness_count > 0 {
+                    RowTone::Warning
+                } else {
+                    RowTone::Neutral
+                },
+            )
+        }
+        _ => row(
+            "Tri3 skewness",
+            "UNAVAILABLE — no Tri3 elements measured for skewness \
+             (none present, all excluded as degenerate/non-finite, or a \
+             legacy report written before it was recorded); not assumed good.",
+            RowTone::Neutral,
+        ),
+    });
+    rows.push(match q.quad4_skewness_max {
+        Some(max_skew)
+            if max_skew.is_finite()
+                && (0.0..=1.0).contains(&max_skew)
+                && q.quad4_skewness_measured_count > 0 =>
+        {
+            row(
+                "Quad4 skewness",
+                format!(
+                    "max {max_skew:.4}{}, mean {} ({} Quad4 elements measured, \
+                     {} above the warn threshold; 0 is a square, 1 is degenerate; \
+                     concave corners read low — see Quad4 scaled Jacobian)",
+                    q.worst_quad4_skewness_element_id
+                        .map(|id| format!(" on element {id}"))
+                        .unwrap_or_else(|| ", element id unavailable".to_string()),
+                    q.quad4_skewness_mean
+                        .filter(|mean| mean.is_finite() && (0.0..=1.0).contains(mean))
+                        .map(|mean| format!("{mean:.4}"))
+                        .unwrap_or_else(|| "unavailable".to_string()),
+                    q.quad4_skewness_measured_count,
+                    q.poor_quad4_skewness_count
+                ),
+                if q.poor_quad4_skewness_count > 0 {
+                    RowTone::Warning
+                } else {
+                    RowTone::Neutral
+                },
+            )
+        }
+        _ => row(
+            "Quad4 skewness",
+            "UNAVAILABLE — no Quad4 elements measured for skewness \
+             (none present, all excluded as degenerate/non-finite, or a \
+             legacy report written before it was recorded); not assumed good.",
+            RowTone::Neutral,
+        ),
+    });
     rows.push(match (q.min_line_length_m, q.max_line_length_m) {
         // A missing, non-finite, or impossible (negative, or max below
         // min) length is never rendered as a number: it is
@@ -2690,6 +2766,16 @@ mod tests {
             quad4_scaled_jacobian_mean: Some(0.9012),
             worst_quad4_scaled_jacobian_element_id: Some(17),
             poor_quad4_scaled_jacobian_count: 0,
+            tri_skewness_measured_count: 67,
+            tri_skewness_max: Some(0.9123),
+            tri_skewness_mean: Some(0.2345),
+            worst_tri_skewness_element_id: Some(21),
+            poor_tri_skewness_count: 1,
+            quad4_skewness_measured_count: 30,
+            quad4_skewness_max: Some(0.3456),
+            quad4_skewness_mean: Some(0.1234),
+            worst_quad4_skewness_element_id: Some(25),
+            poor_quad4_skewness_count: 0,
             line_element_count: 24,
             min_line_length_m: Some(0.5),
             max_line_length_m: Some(5.0),
@@ -2768,39 +2854,54 @@ mod tests {
         assert_eq!(rows[6].tone, RowTone::Neutral);
         assert_eq!(
             text[7],
+            "Tri3 skewness=max 0.9123 on element 21, mean 0.2345 \
+             (67 Tri3 elements measured, 1 above the warn threshold; \
+             0 is equilateral, 1 is degenerate)"
+        );
+        assert_eq!(rows[7].tone, RowTone::Warning);
+        assert_eq!(
+            text[8],
+            "Quad4 skewness=max 0.3456 on element 25, mean 0.1234 \
+             (30 Quad4 elements measured, 0 above the warn threshold; \
+             0 is a square, 1 is degenerate; concave corners read low \
+             — see Quad4 scaled Jacobian)"
+        );
+        assert_eq!(rows[8].tone, RowTone::Neutral);
+        assert_eq!(
+            text[9],
             "Line elements (Bar2/Beam2)=min 5.0000e-1 m on element 19, \
              max 5.0000e0 m on element 23, mean 2.7500e0 m \
              (24 Bar2/Beam2 elements measured; length alone says nothing \
              about slenderness or buckling without cross-section)"
         );
-        assert_eq!(rows[7].tone, RowTone::Neutral);
+        assert_eq!(rows[9].tone, RowTone::Neutral);
         assert_eq!(
-            text[8],
+            text[10],
             "Boundary-face coverage=67/67 boundary faces covered by surface \
              elements, 0 uncovered, 0 non-manifold (exact node-set match \
              only; no geometric tolerance)"
         );
-        assert_eq!(rows[8].tone, RowTone::Neutral);
+        assert_eq!(rows[10].tone, RowTone::Neutral);
         assert_eq!(
-            text[9],
+            text[11],
             "Element health=2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
         );
-        assert_eq!(rows[9].tone, RowTone::Error);
+        assert_eq!(rows[11].tone, RowTone::Error);
         assert_eq!(
-            text[10],
+            text[12],
             "Physical groups=67 of 567 elements tagged, 500 untagged; 2 node sets, 3 element sets"
         );
-        assert_eq!(rows[10].tone, RowTone::Neutral);
+        assert_eq!(rows[12].tone, RowTone::Neutral);
     }
 
     #[test]
     fn mesh_quality_warnings_pass_through_verbatim() {
         let rows = mesh_quality_rows(Some(&full_quality_report()));
-        assert_eq!(rows.len(), 13, "{rows:?}");
-        assert_eq!(rows[11].label, "Mesh warning");
-        assert_eq!(rows[11].value, "3 elements with aspect ratio above 10");
-        assert_eq!(rows[11].tone, RowTone::Warning);
-        assert_eq!(rows[12].value, "1 inverted element");
+        assert_eq!(rows.len(), 15, "{rows:?}");
+        assert_eq!(rows[13].label, "Mesh warning");
+        assert_eq!(rows[13].value, "3 elements with aspect ratio above 10");
+        assert_eq!(rows[13].tone, RowTone::Warning);
+        assert_eq!(rows[14].value, "1 inverted element");
 
         let mut clean = full_quality_report();
         clean.warnings.clear();
@@ -2808,10 +2909,10 @@ mod tests {
         clean.inverted_count = 0;
         clean.malformed_count = 0;
         let rows = mesh_quality_rows(Some(&clean));
-        assert_eq!(rows[9].tone, RowTone::Ok);
-        assert_eq!(rows[11].label, "Mesh warnings");
-        assert_eq!(rows[11].value, "none reported by the quality report");
         assert_eq!(rows[11].tone, RowTone::Ok);
+        assert_eq!(rows[13].label, "Mesh warnings");
+        assert_eq!(rows[13].value, "none reported by the quality report");
+        assert_eq!(rows[13].tone, RowTone::Ok);
     }
 
     #[test]
@@ -2831,6 +2932,8 @@ mod tests {
             "Hex8 scaled Jacobian=UNAVAILABLE — no Hex8 elements measured for scaled Jacobian (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Tri3 mean-ratio q=UNAVAILABLE — no Tri3 elements measured for mean-ratio q (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Quad4 scaled Jacobian=UNAVAILABLE — no Quad4 elements measured for scaled Jacobian (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
+            "Tri3 skewness=UNAVAILABLE — no Tri3 elements measured for skewness (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
+            "Quad4 skewness=UNAVAILABLE — no Quad4 elements measured for skewness (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Line elements (Bar2/Beam2)=UNAVAILABLE — no Bar2/Beam2 line elements measured for length (none present, all excluded as malformed/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Boundary-face coverage=UNAVAILABLE — no boundary-face coverage recorded (no volume elements, inconsistent counts, or a legacy report written before it was recorded); not assumed covered.",
             "Element health=0 degenerate, 0 inverted, 0 nonfinite, 0 malformed",
@@ -2881,7 +2984,7 @@ mod tests {
             "{rows:?}"
         );
         assert!(
-            rows[7].value.contains(
+            rows[9].value.contains(
                 "min 5.0000e-1 m, element id unavailable, \
                  max 5.0000e0 m, element id unavailable, mean unavailable"
             ),
@@ -3010,15 +3113,15 @@ mod tests {
         let mut zero = full_quality_report();
         zero.min_line_length_m = Some(0.0);
         let rows = mesh_quality_rows(Some(&zero));
-        assert_eq!(rows[7].label, "Line elements (Bar2/Beam2)");
+        assert_eq!(rows[9].label, "Line elements (Bar2/Beam2)");
         assert!(
-            rows[7].value.contains("min 0.0000e0 m on element 19")
-                && rows[7]
+            rows[9].value.contains("min 0.0000e0 m on element 19")
+                && rows[9]
                     .value
                     .contains("WARNING: degenerate zero-length line element present"),
             "{rows:?}"
         );
-        assert_eq!(rows[7].tone, RowTone::Warning);
+        assert_eq!(rows[9].tone, RowTone::Warning);
 
         // Non-finite min/max are never rendered: UNAVAILABLE instead,
         // and no NaN/inf text anywhere in the rows. A zero measured
@@ -3033,8 +3136,8 @@ mod tests {
             let mut bad = full_quality_report();
             mutate(&mut bad);
             let rows = mesh_quality_rows(Some(&bad));
-            assert!(rows[7].value.contains("UNAVAILABLE"), "{rows:?}");
-            assert_eq!(rows[7].tone, RowTone::Neutral);
+            assert!(rows[9].value.contains("UNAVAILABLE"), "{rows:?}");
+            assert_eq!(rows[9].tone, RowTone::Neutral);
             let joined = rows
                 .iter()
                 .map(|r| format!("{}={}", r.label, r.value))
@@ -3052,14 +3155,14 @@ mod tests {
         bad_mean.mean_line_length_m = Some(f64::NAN);
         let rows = mesh_quality_rows(Some(&bad_mean));
         assert!(
-            rows[7].value.contains(
+            rows[9].value.contains(
                 "min 5.0000e-1 m on element 19, max 5.0000e0 m on element 23, \
                  mean unavailable"
             ),
             "{rows:?}"
         );
-        assert_eq!(rows[7].tone, RowTone::Neutral);
-        assert!(!rows[7].value.contains("NaN"), "{rows:?}");
+        assert_eq!(rows[9].tone, RowTone::Neutral);
+        assert!(!rows[9].value.contains("NaN"), "{rows:?}");
     }
 
     #[test]
