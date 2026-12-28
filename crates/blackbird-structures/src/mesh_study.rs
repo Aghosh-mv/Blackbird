@@ -39,8 +39,14 @@ use thiserror::Error;
 use crate::convergence::{
     assess_convergence, ConvergenceError, ConvergenceReport, ConvergenceSample, ConvergenceStatus,
 };
-use crate::mesh::{MeshQualityReport, DEFAULT_MAX_MESH_ELEMENTS, DEFAULT_MAX_MESH_NODES};
+use crate::mesh::{
+    MeshQualityReport, StructMesh, DEFAULT_MAX_MESH_ELEMENTS, DEFAULT_MAX_MESH_NODES,
+};
 use crate::mesh_provenance::{MeshProvenance, MESH_PROVENANCE_SCHEMA};
+use crate::recover::ElementStressResult;
+use crate::stress_singularity::{
+    assess_peak_stress_growth, PeakStressGrowth, PeakStressGrowthAssessment,
+};
 use crate::workflow::{run_structural_workflow, WorkflowError};
 
 pub const MESH_STUDY_SCHEMA: &str = "bb-mesh-study/1";
@@ -280,6 +286,19 @@ pub struct MeshStudyLevelResult {
     /// that level's workflow provenance warnings).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_provenance: Option<MeshProvenance>,
+    /// Element carrying this level's peak elemental von Mises stress
+    /// (`max_von_mises_pa`; ties resolve to the smallest element id, as
+    /// in `stress_singularity`). Additive: absent in older reports and
+    /// in synthetic samples that never recorded a location, which load
+    /// with `None` — unavailable, never guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_stress_element_id: Option<usize>,
+    /// Node-average centroid (m) of `peak_stress_element_id` on this
+    /// level's own mesh, so a peak that migrates (or stays pinned at a
+    /// corner) under refinement is visible per level. Additive like
+    /// `peak_stress_element_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_stress_centroid_m: Option<[f64; 3]>,
 }
 
 /// Richardson extrapolation and GCI uncertainty estimate (Roache, factor of
@@ -318,6 +337,17 @@ pub struct MeshStudyReport {
     pub stress_convergence: ConvergenceReport,
     pub richardson_displacement: Option<RichardsonEstimate>,
     pub richardson_stress: Option<RichardsonEstimate>,
+    /// Peak-stress growth diagnostic over the level sequence
+    /// (`stress_singularity::assess_peak_stress_growth`, §10.5):
+    /// `GrowingWithoutBoundSuspected` is the singularity signature and
+    /// forces `overall_status` to `NotConverged` even when the finest
+    /// stress change is inside tolerance — a still-growing peak must
+    /// not be reported as converged. `Settling` is not a convergence
+    /// claim and changes no verdict. Additive: absent in older
+    /// reports, which load with `None`; always `Some` on a fresh
+    /// evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_stress_growth: Option<PeakStressGrowthAssessment>,
     pub overall_status: ConvergenceStatus,
     pub warnings: Vec<String>,
 }
@@ -445,6 +475,17 @@ pub fn evaluate_mesh_study_samples(
     // only be re-derived from the level's `results.json`, where load
     // does exactly that). A mismatch is grafted/stale, refused by name.
     for level in &levels {
+        if let Some(centroid) = &level.peak_stress_centroid_m {
+            if !centroid.iter().all(|c| c.is_finite()) {
+                return Err(MeshStudyError::InvalidLevel {
+                    label: level.label.clone(),
+                    reason: format!(
+                        "peak_stress_centroid_m {centroid:?} is not finite; a peak \
+                         location must be a measured centroid or absent"
+                    ),
+                });
+            }
+        }
         if let Some(mesh_provenance) = &level.mesh_provenance {
             if mesh_provenance.schema != MESH_PROVENANCE_SCHEMA {
                 return Err(MeshStudyError::InvalidLevel {
@@ -484,6 +525,15 @@ pub fn evaluate_mesh_study_samples(
         .collect();
     let disp_report = assess_convergence(&samples, config.displacement_tol_percent)?;
     let stress_report = assess_convergence(&samples, config.stress_tol_percent)?;
+    // §10.5 diagnostic over the same level samples. assess_convergence
+    // has already refused empty labels, non-positive peaks, and zero
+    // element counts by name, so this cannot refuse here; map any
+    // refusal to a named level error rather than dropping the label.
+    let peak_stress_growth =
+        assess_peak_stress_growth(&samples).map_err(|e| MeshStudyError::InvalidLevel {
+            label: levels.last().map_or_else(String::new, |l| l.label.clone()),
+            reason: format!("peak-stress growth assessment refused the level samples: {e}"),
+        })?;
 
     // Ratio basis (§10.4): when the last 3 levels all carry a measured
     // characteristic size, r = h_medium / h_fine and a non-decreasing h
@@ -572,12 +622,69 @@ pub fn evaluate_mesh_study_samples(
         );
     }
 
+    // Surface the growth diagnostic in warnings (the UI renders
+    // warnings verbatim). GrowingWithoutBoundSuspected and
+    // InsufficientData always warn; Settling warns only as part of
+    // the assessment record, since it is not a convergence claim.
+    match peak_stress_growth.classification {
+        PeakStressGrowth::GrowingWithoutBoundSuspected => {
+            let finest = levels.last();
+            let location = match finest {
+                Some(level) => match (level.peak_stress_element_id, level.peak_stress_centroid_m) {
+                    (Some(id), Some(c)) => format!(
+                        " Finest-level peak sits in element {id} at centroid \
+                         [{:.6}, {:.6}, {:.6}] m.",
+                        c[0], c[1], c[2]
+                    ),
+                    (Some(id), None) => {
+                        format!(" Finest-level peak sits in element {id} (centroid unavailable).")
+                    }
+                    _ => " Finest-level peak element/centroid unavailable (not recorded)."
+                        .to_string(),
+                },
+                None => String::new(),
+            };
+            warnings.push(format!(
+                "Peak stress growth diagnostic: growing without bound suspected \
+                 (possible stress singularity). {}.{location} Do not report the \
+                 peak stress as converged; overall status is NotConverged \
+                 regardless of the stress tolerance.",
+                peak_stress_growth.reason
+            ));
+        }
+        PeakStressGrowth::InsufficientData => {
+            warnings.push(format!(
+                "Peak stress growth diagnostic: insufficient data to label peak \
+                 growth ({}); this is not evidence that the peak stress has settled.",
+                peak_stress_growth.reason
+            ));
+        }
+        PeakStressGrowth::Settling => {}
+    }
+    let missing_peak_locations: Vec<&str> = levels
+        .iter()
+        .filter(|l| l.peak_stress_element_id.is_none() || l.peak_stress_centroid_m.is_none())
+        .map(|l| l.label.as_str())
+        .collect();
+    if !missing_peak_locations.is_empty() {
+        warnings.push(format!(
+            "Peak stress element/centroid not recorded for level(s) {}; where the \
+             peak sits under refinement cannot be checked for those levels.",
+            missing_peak_locations.join(", ")
+        ));
+    }
+
     // Per-quantity verdicts at each quantity's own tolerance: the
     // displacement report is assessed at the displacement tolerance, so its
     // coupled `status` would also fail on a stress change that is inside
     // the (looser) stress tolerance. Judge displacement by
     // `displacement_status` and stress by `stress_status` instead.
-    let overall_status = if disp_report.displacement_status == ConvergenceStatus::Converged
+    // A suspected-unbounded peak overrides a within-tolerance finest
+    // change: tolerances are never loosened here, and a still-growing
+    // singularity peak is not converged by any reading.
+    let overall_status = if peak_stress_growth.classification
+        != PeakStressGrowth::GrowingWithoutBoundSuspected
+        && disp_report.displacement_status == ConvergenceStatus::Converged
         && stress_report.stress_status == ConvergenceStatus::Converged
     {
         ConvergenceStatus::Converged
@@ -596,9 +703,66 @@ pub fn evaluate_mesh_study_samples(
         stress_convergence: stress_report,
         richardson_displacement,
         richardson_stress,
+        peak_stress_growth: Some(peak_stress_growth),
         overall_status,
         warnings,
     })
+}
+
+/// Peak elemental von Mises location on one level's solved mesh:
+/// `(element_id, node-average centroid_m)`, ties to the smallest
+/// element id (the `stress_singularity` convention). Either part is
+/// `None` when it cannot be measured from what the level produced
+/// (no element stresses, peak element absent from the mesh, or a
+/// node reference/coordinate that cannot form a finite centroid) —
+/// unavailable, never guessed. The workflow's own result binding
+/// normally guarantees both are present on a real level.
+fn peak_stress_location(
+    mesh: &StructMesh,
+    element_stresses: &[ElementStressResult],
+) -> (Option<usize>, Option<[f64; 3]>) {
+    let mut best: Option<(usize, f64)> = None;
+    for stress in element_stresses {
+        if !stress.von_mises_pa.is_finite() {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((best_id, best_value)) => {
+                stress.von_mises_pa > best_value
+                    || (stress.von_mises_pa == best_value && stress.element_id < best_id)
+            }
+        };
+        if better {
+            best = Some((stress.element_id, stress.von_mises_pa));
+        }
+    }
+    let Some((peak_id, _)) = best else {
+        return (None, None);
+    };
+    let centroid = mesh
+        .elements
+        .iter()
+        .find(|element| element.id == peak_id)
+        .and_then(|element| {
+            if element.nodes.is_empty() {
+                return None;
+            }
+            let mut sum = [0.0; 3];
+            for &node in &element.nodes {
+                let coord = mesh.nodes.get(node)?;
+                if !coord.iter().all(|c| c.is_finite()) {
+                    return None;
+                }
+                for axis in 0..3 {
+                    sum[axis] += coord[axis];
+                }
+            }
+            let n = element.nodes.len() as f64;
+            let centroid = [sum[0] / n, sum[1] / n, sum[2] / n];
+            centroid.iter().all(|c| c.is_finite()).then_some(centroid)
+        });
+    (Some(peak_id), centroid)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -699,6 +863,8 @@ pub fn run_mesh_study(
             // this level's actual mesh, retained in the report.
             let quality = rep.mesh.mesh.quality_report();
             let characteristic_size_m = quality.characteristic_size_m;
+            let (peak_stress_element_id, peak_stress_centroid_m) =
+                peak_stress_location(&rep.mesh.mesh, &rep.run.results.element_stresses);
             level_results.push(MeshStudyLevelResult {
                 label,
                 mesh_size_m: h,
@@ -714,6 +880,8 @@ pub fn run_mesh_study(
                 characteristic_size_m,
                 quality: Some(quality),
                 mesh_provenance: rep.mesh_provenance.clone(),
+                peak_stress_element_id,
+                peak_stress_centroid_m,
             });
         }
         Ok(level_results)
@@ -759,6 +927,8 @@ mod tests {
             characteristic_size_m: None,
             quality: None,
             mesh_provenance: None,
+            peak_stress_element_id: None,
+            peak_stress_centroid_m: None,
         }
     }
 
@@ -1304,5 +1474,234 @@ mod tests {
         assert!((estimate.refinement_ratio - 2.0).abs() < 1e-12);
         assert!((estimate.observed_order - 2.0).abs() < 1e-6);
         assert!((estimate.extrapolated_value - 100.0).abs() < 1e-6);
+    }
+
+    fn lvl_peak(
+        label: &str,
+        elems: usize,
+        u: f64,
+        s: f64,
+        peak_element_id: usize,
+        centroid_m: [f64; 3],
+    ) -> MeshStudyLevelResult {
+        MeshStudyLevelResult {
+            peak_stress_element_id: Some(peak_element_id),
+            peak_stress_centroid_m: Some(centroid_m),
+            ..lvl(label, 0.004, elems, u, s)
+        }
+    }
+
+    #[test]
+    fn growing_peak_is_surfaced_and_never_reported_converged() {
+        // Peak rises 20% then 15% (relative increments not decaying
+        // geometrically: the singularity signature) while displacement
+        // settles and the finest stress change (13.0% of finest, with
+        // shrinking absolute increments) is inside a loose
+        // 15% stress tolerance. The growth diagnostic must surface in
+        // the report and warnings and force NotConverged.
+        let cfg = MeshStudyConfig {
+            stress_tol_percent: 15.0,
+            ..Default::default()
+        };
+        let levels = vec![
+            lvl_peak("coarse", 1_000, 99.0, 100.0, 7, [0.010, 0.0, 0.0]),
+            lvl_peak("medium", 8_000, 99.75, 120.0, 42, [0.004, 0.0, 0.0]),
+            lvl_peak("fine", 64_000, 99.9375, 138.0, 913, [0.001, 0.0, 0.0]),
+        ];
+        let rep = evaluate_mesh_study_samples(&cfg, "g1", "b1", "Al 7075-T6", levels).unwrap();
+        let growth = rep.peak_stress_growth.as_ref().unwrap();
+        assert_eq!(
+            growth.classification,
+            PeakStressGrowth::GrowingWithoutBoundSuspected
+        );
+        assert_eq!(growth.levels, 3);
+        assert_eq!(
+            rep.stress_convergence.stress_status,
+            ConvergenceStatus::Converged,
+            "finest change is inside the 15% tolerance on its own"
+        );
+        assert_eq!(
+            rep.overall_status,
+            ConvergenceStatus::NotConverged,
+            "a suspected-unbounded peak must not be reported converged"
+        );
+        assert!(
+            rep.warnings.iter().any(|w| {
+                w.contains("growing without bound suspected")
+                    && w.contains("element 913")
+                    && w.contains("0.001000")
+            }),
+            "{:?}",
+            rep.warnings
+        );
+        // Per-level peak locations are recorded and round-trip.
+        assert_eq!(rep.levels[2].peak_stress_element_id, Some(913));
+        assert_eq!(
+            rep.levels[2].peak_stress_centroid_m,
+            Some([0.001, 0.0, 0.0])
+        );
+        let back: MeshStudyReport =
+            serde_json::from_str(&serde_json::to_string(&rep).unwrap()).unwrap();
+        assert_eq!(back, rep);
+        // A report written before the diagnostic existed (no
+        // peak_stress_growth key) still loads, with None.
+        let mut value = serde_json::to_value(&rep).unwrap();
+        value.as_object_mut().unwrap().remove("peak_stress_growth");
+        let old: MeshStudyReport = serde_json::from_value(value).unwrap();
+        assert!(old.peak_stress_growth.is_none());
+    }
+
+    #[test]
+    fn settling_peak_with_locations_adds_no_growth_warning() {
+        let cfg = MeshStudyConfig {
+            initial_size_m: 0.008,
+            refinement_factor: 2.0,
+            levels: 3,
+            min_size_m: 0.001,
+            max_size_m: 0.02,
+            ..Default::default()
+        };
+        let levels = vec![
+            lvl_peak("coarse", 1_000, 99.0, 198.0, 3, [0.02, 0.01, 0.0]),
+            lvl_peak("medium", 8_000, 99.75, 199.5, 17, [0.02, 0.01, 0.0]),
+            lvl_peak("fine", 64_000, 99.9375, 199.875, 128, [0.02, 0.01, 0.0]),
+        ];
+        let rep = evaluate_mesh_study_samples(&cfg, "g1", "b1", "Al 7075-T6", levels).unwrap();
+        assert_eq!(
+            rep.peak_stress_growth.as_ref().unwrap().classification,
+            PeakStressGrowth::Settling
+        );
+        assert_eq!(rep.overall_status, ConvergenceStatus::Converged);
+        assert!(
+            !rep.warnings
+                .iter()
+                .any(|w| w.contains("growing without bound")
+                    || w.contains("insufficient data")
+                    || w.contains("not recorded")),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn insufficient_growth_data_and_missing_peak_locations_warn_by_level() {
+        let cfg = MeshStudyConfig::default();
+        let rep = evaluate_mesh_study_samples(
+            &cfg,
+            "g1",
+            "b1",
+            "Al 7075-T6",
+            vec![
+                lvl("coarse", 0.006, 1_000, 99.0, 198.0),
+                lvl("medium", 0.004, 3_000, 99.5, 199.0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            rep.peak_stress_growth.as_ref().unwrap().classification,
+            PeakStressGrowth::InsufficientData
+        );
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("insufficient data") && w.contains("not evidence")),
+            "{:?}",
+            rep.warnings
+        );
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("not recorded") && w.contains("coarse, medium")),
+            "{:?}",
+            rep.warnings
+        );
+        // Absent locations are not serialized (old reports stay clean)
+        // and old level JSON loads them as None.
+        let text = serde_json::to_string(&rep.levels[0]).unwrap();
+        assert!(!text.contains("peak_stress_element_id"), "{text}");
+        assert!(!text.contains("peak_stress_centroid_m"), "{text}");
+        let level: MeshStudyLevelResult = serde_json::from_str(
+            r#"{"label":"coarse","mesh_size_m":0.008,"node_count":251,
+                "element_count":1000,"max_displacement_m":99.0,
+                "max_von_mises_pa":198.0,"force_residual_n":0.0,
+                "moment_residual_nm":0.0,"run_id":null,
+                "results_hash":null,"results_path":null}"#,
+        )
+        .unwrap();
+        assert!(level.peak_stress_element_id.is_none());
+        assert!(level.peak_stress_centroid_m.is_none());
+    }
+
+    #[test]
+    fn non_finite_peak_centroid_is_refused_by_field_name() {
+        let cfg = MeshStudyConfig::default();
+        let mut bad = lvl_peak("coarse", 1_000, 99.0, 198.0, 3, [f64::NAN, 0.0, 0.0]);
+        bad.label = "coarse".into();
+        let err = evaluate_mesh_study_samples(
+            &cfg,
+            "g1",
+            "b1",
+            "Al 7075-T6",
+            vec![
+                bad,
+                lvl("medium", 0.004, 3_000, 99.5, 199.0),
+                lvl("fine", 0.0026, 9_000, 99.9, 199.5),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("peak_stress_centroid_m"), "{err}");
+    }
+
+    #[test]
+    fn peak_stress_location_picks_smallest_id_on_ties_and_averages_nodes() {
+        use crate::mesh::{ElementKind, ElementRecord};
+
+        let mesh = StructMesh {
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [0.004, 0.0, 0.0],
+                [0.0, 0.004, 0.0],
+                [0.0, 0.0, 0.004],
+                [0.008, 0.0, 0.0],
+                [0.008, 0.004, 0.0],
+                [0.008, 0.0, 0.004],
+            ],
+            elements: vec![
+                ElementRecord {
+                    id: 9,
+                    kind: ElementKind::Tet4,
+                    nodes: vec![0, 1, 2, 3],
+                    physical_tag: None,
+                },
+                ElementRecord {
+                    id: 4,
+                    kind: ElementKind::Tet4,
+                    nodes: vec![1, 4, 5, 6],
+                    physical_tag: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let stress = |element_id: usize, von_mises_pa: f64| ElementStressResult {
+            element_id,
+            axial_strain: 0.0,
+            axial_stress_pa: 0.0,
+            von_mises_pa,
+            principal_stresses_pa: [0.0; 3],
+            tresca_pa: 0.0,
+            voigt_stress_pa: [0.0; 6],
+        };
+        // Tie at 300 Pa: smallest element id (4) wins; centroid is the
+        // node average of element 4's nodes.
+        let (id, centroid) = peak_stress_location(&mesh, &[stress(9, 300.0), stress(4, 300.0)]);
+        assert_eq!(id, Some(4));
+        assert_eq!(centroid, Some([0.007, 0.001, 0.001]));
+        // Peak element absent from the mesh: id recorded, centroid
+        // unavailable rather than guessed.
+        let (id, centroid) = peak_stress_location(&mesh, &[stress(77, 300.0)]);
+        assert_eq!(id, Some(77));
+        assert!(centroid.is_none());
+        // No element stresses: nothing recorded.
+        assert_eq!(peak_stress_location(&mesh, &[]), (None, None));
     }
 }
