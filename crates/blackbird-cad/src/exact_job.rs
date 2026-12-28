@@ -12,6 +12,15 @@
 //! shared [`CancelToken`]. A cancelled or failed job never touches the
 //! caller's document: the document is cloned into the job and only the report
 //! crosses back.
+//!
+//! # Deprecation
+//!
+//! This module's public types are deprecated: there are no production
+//! callers in-tree. UI code uses `CadJobHandle::spawn_exact_recompute`
+//! (`blackbird-ui` `cad_jobs`), which adds snapshot/staleness handling and
+//! kernel discovery; headless callers should call
+//! [`CadDocument::recompute_exact`] directly with a [`CancelToken`]. The
+//! types are retained (not removed) because this is public Apache-2.0 API.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +38,9 @@ use crate::kernel::GeometryKernel;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
+#[deprecated(
+    note = "superseded by blackbird-ui cad_jobs CadJobHandle::spawn_exact_recompute for UI use; headless callers should use CadDocument::recompute_exact with a CancelToken directly"
+)]
 pub enum ExactJobStatus {
     Running,
     Completed { report: Box<ExactRecomputeReport> },
@@ -36,6 +48,7 @@ pub enum ExactJobStatus {
     Cancelled,
 }
 
+#[allow(deprecated)]
 impl ExactJobStatus {
     pub fn is_finished(&self) -> bool {
         !matches!(self, Self::Running)
@@ -50,6 +63,7 @@ enum Inner {
     Cancelled,
 }
 
+#[allow(deprecated)]
 impl Inner {
     fn to_status(&self) -> ExactJobStatus {
         match self {
@@ -65,6 +79,9 @@ impl Inner {
     }
 }
 
+#[deprecated(
+    note = "superseded by blackbird-ui cad_jobs CadJobHandle::spawn_exact_recompute for UI use; headless callers should use CadDocument::recompute_exact with a CancelToken directly"
+)]
 pub struct ExactJobHandle {
     pub id: u64,
     cancel: CancelToken,
@@ -72,6 +89,7 @@ pub struct ExactJobHandle {
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
+#[allow(deprecated)]
 impl ExactJobHandle {
     /// Requests cooperative cancellation; the status changes when the worker
     /// observes the token and exits (never before).
@@ -117,6 +135,7 @@ impl ExactJobHandle {
     }
 }
 
+#[allow(deprecated)]
 impl Drop for ExactJobHandle {
     fn drop(&mut self) {
         // A dropped handle asks its worker to stop and joins so the worker
@@ -132,17 +151,23 @@ impl Drop for ExactJobHandle {
 
 /// Owns background exact-recompute jobs. Each job gets a cloned document and
 /// its own output directory; job ids are unique for the runner's lifetime.
+#[deprecated(
+    note = "superseded by blackbird-ui cad_jobs CadJobHandle::spawn_exact_recompute for UI use; headless callers should use CadDocument::recompute_exact with a CancelToken directly"
+)]
+#[allow(deprecated)]
 pub struct ExactJobRunner {
     next_id: AtomicU64,
     jobs: Vec<ExactJobHandle>,
 }
 
+#[allow(deprecated)]
 impl Default for ExactJobRunner {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[allow(deprecated)]
 impl ExactJobRunner {
     pub fn new() -> Self {
         Self {
@@ -232,6 +257,7 @@ impl ExactJobRunner {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::document::DOCUMENT_SCHEMA_VERSION;
