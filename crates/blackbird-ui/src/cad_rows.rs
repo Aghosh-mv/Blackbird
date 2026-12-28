@@ -15,11 +15,14 @@
 //! unavailable, and a missing or refused stress-singularity summary
 //! never guesses a peak.
 
+use std::collections::BTreeSet;
+
+use blackbird_structures::assemble::ConstraintPreset;
 use blackbird_structures::mesh_provenance::CadFaceAssociation;
 use blackbird_structures::workflow::{AnalysisProvenance, EquilibriumReport};
 use blackbird_structures::{
-    AveragingPolicy, LabelledStressPeak, MeshQualityReport, StressSingularitySummary,
-    MESH_PROVENANCE_SCHEMA,
+    AveragingPolicy, FaceMeshBinding, LabelledStressPeak, MeshQualityReport, SingularRegion,
+    StressSingularitySummary, StructMesh, StructScene, MESH_PROVENANCE_SCHEMA,
 };
 
 use crate::cad_workspace::{PersistentSelection, SelectionResolveStatus};
@@ -625,10 +628,11 @@ fn stress_peak_text(peak: &LabelledStressPeak) -> String {
 /// and guesses no global maximum. In an `Ok` summary the global
 /// maximum, the maximum away from named singular regions, and each
 /// region's own peak are labelled separately; when no singular
-/// regions are named (the UI names none yet) the away-from-singular
-/// maximum is UNAVAILABLE, never the global maximum relabelled, and
-/// the global maximum must not be read as converged. The summary's
-/// averaging note and note pass through verbatim.
+/// regions could be named from the loaded results (see
+/// [`singular_region_naming`]) the away-from-singular maximum is
+/// UNAVAILABLE, never the global maximum relabelled, and the global
+/// maximum must not be read as converged. The summary's averaging
+/// note and note pass through verbatim.
 pub fn stress_singularity_rows(
     summary: Option<&Result<StressSingularitySummary, String>>,
 ) -> Vec<DisplayRow> {
@@ -689,8 +693,9 @@ pub fn stress_singularity_rows(
         ),
         None if s.singular_regions.is_empty() => row(
             "Max away from singular",
-            "UNAVAILABLE — no singular regions are named in the UI yet, so \
-             the away-from-singular maximum is not guessed; the global max \
+            "UNAVAILABLE — no singular regions could be named from the \
+             loaded results (see region naming below), so the \
+             away-from-singular maximum is not guessed; the global max \
              must not be read as converged or away-from-singular.",
             RowTone::Warning,
         ),
@@ -714,6 +719,409 @@ pub fn stress_singularity_rows(
         ));
     }
     rows.push(row("Note", s.note.clone(), RowTone::Warning));
+    rows
+}
+
+/// Singular regions named from a loaded result's own scene data
+/// (PLAN_12H §10.5), plus every naming that data cannot support.
+///
+/// `regions` feeds `summarize_element_stress` so the
+/// away-from-singular maximum is computed against named regions
+/// instead of staying UNAVAILABLE. `unavailable` names, with reasons,
+/// what could not be named — never silently dropped, because an
+/// unnamed singularity (above all a re-entrant corner) can still
+/// carry the away-from-singular maximum.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SingularRegionNaming {
+    pub regions: Vec<SingularRegion>,
+    pub unavailable: Vec<String>,
+}
+
+/// Sorted unique ids of elements touching any of `nodes`.
+fn elements_touching(mesh: &StructMesh, nodes: &BTreeSet<usize>) -> Vec<usize> {
+    let mut ids: Vec<usize> = mesh
+        .elements
+        .iter()
+        .filter(|e| e.nodes.iter().any(|n| nodes.contains(n)))
+        .map(|e| e.id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// ` (CAD face <id>)` when a face binding maps the surface group to a
+/// kernel face, else empty — the caller records the missing
+/// association in `unavailable` rather than inventing an id.
+fn cad_face_suffix(face_bindings: &[FaceMeshBinding], surface_group: &str) -> Option<usize> {
+    face_bindings
+        .iter()
+        .find(|b| b.surface_group == surface_group)
+        .map(|b| b.kernel_face_id)
+}
+
+/// Junction-edge regions for one boundary-condition/load node set:
+/// the mesh `node_sets` are the Gmsh surface groups (`face_<tag>`),
+/// so a group lying entirely inside `bc_nodes` is a support/load
+/// face, and its nodes that also belong to a group outside the BC
+/// set are the support/load-to-free-surface junction edge — the
+/// classic fixed-edge / traction-discontinuity singularity line.
+/// One region per such face, named by surface group and CAD face id
+/// where a binding exists. `Err(reason)` when the junction cannot
+/// be isolated from the data (no node sets, no group inside the BC
+/// set, or no shared edge nodes); the caller then falls back to a
+/// labelled adjacent-element exclusion or UNAVAILABLE.
+fn junction_edge_regions(
+    kind: &str,
+    bc_nodes: &BTreeSet<usize>,
+    mesh: &StructMesh,
+    face_bindings: &[FaceMeshBinding],
+    unavailable: &mut Vec<String>,
+) -> Result<Vec<SingularRegion>, String> {
+    if mesh.node_sets.is_empty() {
+        return Err(
+            "the scene mesh carries no node sets (surface groups), so no \
+             support/load face or junction edge can be identified"
+                .to_string(),
+        );
+    }
+    let mut groups: Vec<(&String, &Vec<usize>)> = mesh
+        .node_sets
+        .iter()
+        .filter(|(_, nodes)| !nodes.is_empty() && nodes.iter().all(|n| bc_nodes.contains(n)))
+        .collect();
+    groups.sort_by(|a, b| a.0.cmp(b.0));
+    if groups.is_empty() {
+        return Err(format!(
+            "no mesh node set (surface group) lies entirely inside the {kind} \
+             node set, so the {kind} face cannot be identified"
+        ));
+    }
+    let mut regions = Vec::new();
+    for (group, nodes) in &groups {
+        let edge_nodes: BTreeSet<usize> = nodes
+            .iter()
+            .copied()
+            .filter(|node| {
+                mesh.node_sets.iter().any(|(other, other_nodes)| {
+                    other != *group
+                        && other_nodes.contains(node)
+                        && !other_nodes.iter().all(|n| bc_nodes.contains(n))
+                })
+            })
+            .collect();
+        if edge_nodes.is_empty() {
+            continue;
+        }
+        let element_ids = elements_touching(mesh, &edge_nodes);
+        if element_ids.is_empty() {
+            unavailable.push(format!(
+                "{kind} edge · {group}: {} junction node(s) touch no mesh \
+                 element, so no region is named for this face",
+                edge_nodes.len()
+            ));
+            continue;
+        }
+        let label = match cad_face_suffix(face_bindings, group) {
+            Some(kernel_face_id) => {
+                format!("{kind} edge · {group} (CAD face {kernel_face_id})")
+            }
+            None => {
+                unavailable.push(format!(
+                    "{kind} edge · {group}: CAD-face association UNAVAILABLE \
+                     — no face binding maps this surface group to a kernel \
+                     face id; the region is named by surface group only"
+                ));
+                format!("{kind} edge · {group}")
+            }
+        };
+        regions.push(SingularRegion { label, element_ids });
+    }
+    if regions.is_empty() {
+        return Err(format!(
+            "the {kind} surface group(s) {} share no edge nodes with any \
+             non-{kind} surface group, so no junction edge can be isolated",
+            groups
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(regions)
+}
+
+/// One BC/load kind's regions: junction edges where the data
+/// isolates them, else a conservative adjacent-element exclusion
+/// (elements touching the BC/load nodes) labelled as exactly that —
+/// an exclusion zone around the support/load, not a claim that
+/// every such element is singular. UNAVAILABLE when the nodes touch
+/// no element at all.
+fn bc_regions(
+    kind: &str,
+    bc_nodes: &BTreeSet<usize>,
+    mesh: &StructMesh,
+    face_bindings: &[FaceMeshBinding],
+    unavailable: &mut Vec<String>,
+) -> Vec<SingularRegion> {
+    let outside = bc_nodes.iter().filter(|&&n| n >= mesh.nodes.len()).count();
+    if outside > 0 {
+        unavailable.push(format!(
+            "{kind}: {outside} node(s) lie outside the mesh ({} nodes) and \
+             name no region; only in-mesh nodes are used",
+            mesh.nodes.len()
+        ));
+    }
+    match junction_edge_regions(kind, bc_nodes, mesh, face_bindings, unavailable) {
+        Ok(regions) => regions,
+        Err(reason) => {
+            let element_ids = elements_touching(mesh, bc_nodes);
+            if element_ids.is_empty() {
+                unavailable.push(format!(
+                    "{kind} region UNAVAILABLE — {reason}; and the {kind} \
+                     nodes touch no mesh element, so no adjacent-element \
+                     exclusion can be named either"
+                ));
+                Vec::new()
+            } else {
+                vec![SingularRegion {
+                    label: format!(
+                        "{kind}-adjacent elements (junction edge not isolated: {reason})"
+                    ),
+                    element_ids,
+                }]
+            }
+        }
+    }
+}
+
+/// Names singular regions from a loaded workflow result's scene,
+/// face bindings and provenance — existing data only, nothing
+/// invented:
+///
+/// - **Support edges** per constraint kind (fixed / pinned /
+///   symmetry / Dirichlet): junction-edge elements of the support
+///   surface group(s), named by group + CAD face id where bound.
+/// - **Load edges** likewise from the nonzero point-load nodes
+///   (workflow loads are integrated over a face, so their nodes
+///   cover the load surface group); a single loaded node is named
+///   as the point load it is.
+/// - **Face-pressure / beam-load elements** by their exact scene
+///   element ids.
+/// - Where a junction edge cannot be isolated, a labelled
+///   adjacent-element exclusion stands in (see [`bc_regions`]).
+///
+/// Explicitly UNAVAILABLE, with reasons in `unavailable`:
+/// re-entrant/sharp corners (results carry no CAD edge/dihedral
+/// data — face bindings map faces to surface groups only) and
+/// persistent CAD face names (provenance lists fixed/load names and
+/// bindings map groups to kernel ids, but no name-to-group mapping
+/// is persisted, so a name cannot be attached to a group honestly).
+pub fn singular_region_naming(
+    scene: &StructScene,
+    face_bindings: &[FaceMeshBinding],
+    provenance: Option<&AnalysisProvenance>,
+) -> SingularRegionNaming {
+    let mesh = &scene.mesh;
+    let mut naming = SingularRegionNaming::default();
+    let unavailable = &mut naming.unavailable;
+
+    // Supports, grouped by constraint kind so labels say which.
+    let mut fixed = BTreeSet::new();
+    let mut pinned = BTreeSet::new();
+    let mut symmetry = BTreeSet::new();
+    for preset in &scene.constraint_presets {
+        match preset {
+            ConstraintPreset::Fixed { nodes } => fixed.extend(nodes.iter().copied()),
+            ConstraintPreset::Pinned { nodes } => pinned.extend(nodes.iter().copied()),
+            ConstraintPreset::Symmetry { nodes, .. } => symmetry.extend(nodes.iter().copied()),
+        }
+    }
+    let dirichlet: BTreeSet<usize> = scene.dirichlet_bcs.iter().map(|bc| bc.node).collect();
+    let supports: [(&str, &BTreeSet<usize>); 4] = [
+        ("fixed support", &fixed),
+        ("pinned support", &pinned),
+        ("symmetry support", &symmetry),
+        ("constrained (Dirichlet) support", &dirichlet),
+    ];
+    if supports.iter().all(|(_, nodes)| nodes.is_empty()) {
+        unavailable.push(
+            "support region UNAVAILABLE — the scene carries no constraint \
+             presets or Dirichlet BCs, so no support face or edge can be named"
+                .to_string(),
+        );
+    }
+    for (kind, nodes) in supports {
+        if !nodes.is_empty() {
+            naming
+                .regions
+                .extend(bc_regions(kind, nodes, mesh, face_bindings, unavailable));
+        }
+    }
+
+    // Loads: nonzero nodal forces/moments.
+    let loaded: BTreeSet<usize> = scene
+        .point_loads
+        .iter()
+        .filter(|load| {
+            load.force
+                .iter()
+                .chain(load.moment.iter())
+                .any(|v| *v != 0.0)
+        })
+        .map(|load| load.node)
+        .collect();
+    if loaded.len() == 1 {
+        let node = *loaded.iter().next().expect("one loaded node");
+        let element_ids = elements_touching(mesh, &loaded);
+        if element_ids.is_empty() {
+            unavailable.push(format!(
+                "point-load region UNAVAILABLE — the loaded node {node} \
+                 touches no mesh element"
+            ));
+        } else {
+            naming.regions.push(SingularRegion {
+                label: format!("point load · node {node}"),
+                element_ids,
+            });
+        }
+    } else if !loaded.is_empty() {
+        naming.regions.extend(bc_regions(
+            "load",
+            &loaded,
+            mesh,
+            face_bindings,
+            unavailable,
+        ));
+    }
+
+    // Element-addressed loads, by exact scene element id.
+    for (kind, ids) in [
+        (
+            "face-pressure",
+            scene
+                .face_pressures
+                .iter()
+                .map(|load| load.element_id)
+                .collect::<BTreeSet<_>>(),
+        ),
+        (
+            "distributed beam-load",
+            scene
+                .beam_loads
+                .iter()
+                .map(|load| load.element_id)
+                .collect::<BTreeSet<_>>(),
+        ),
+    ] {
+        if ids.is_empty() {
+            continue;
+        }
+        let mesh_ids: BTreeSet<usize> = mesh.elements.iter().map(|e| e.id).collect();
+        let (known, unknown): (Vec<usize>, Vec<usize>) =
+            ids.into_iter().partition(|id| mesh_ids.contains(id));
+        if !unknown.is_empty() {
+            unavailable.push(format!(
+                "{kind} region: element id(s) {unknown:?} are not in the \
+                 mesh and name no region"
+            ));
+        }
+        if !known.is_empty() {
+            naming.regions.push(SingularRegion {
+                label: format!("{kind} elements"),
+                element_ids: known,
+            });
+        }
+    }
+    if loaded.is_empty() && scene.face_pressures.is_empty() && scene.beam_loads.is_empty() {
+        unavailable.push(
+            "load region UNAVAILABLE — the scene carries no nonzero point, \
+             face-pressure or beam loads, so no load face, edge or point \
+             can be named"
+                .to_string(),
+        );
+    }
+
+    // What the results format cannot name, stated every time so the
+    // away-from-singular maximum is never read as corner-free.
+    unavailable.push(
+        "re-entrant/sharp-corner regions UNAVAILABLE — loaded results carry \
+         no CAD edge or dihedral data (face bindings map faces to surface \
+         groups only), so corner elements cannot be identified; the max \
+         away from named regions may still sit at an unnamed corner and \
+         must not be read as converged"
+            .to_string(),
+    );
+    match provenance {
+        Some(p) if !p.fixed_face_names.is_empty() || !p.load_face_names.is_empty() => {
+            unavailable.push(format!(
+                "persistent CAD face names UNAVAILABLE for region labels — \
+                 provenance records fixed face(s) [{}] and load face(s) [{}], \
+                 but no name-to-surface-group mapping is persisted, so a \
+                 name cannot be attached to a group honestly; regions are \
+                 named by surface group / CAD face id instead",
+                p.fixed_face_names.join(", "),
+                p.load_face_names.join(", ")
+            ));
+        }
+        Some(_) => {}
+        None => unavailable.push(
+            "persistent CAD face names UNAVAILABLE — the results carry no \
+             provenance block recording fixed/load face names"
+                .to_string(),
+        ),
+    }
+    naming
+}
+
+/// Region-naming rows shown under the stress-singularity summary:
+/// which regions were named from the loaded scene data (the summary
+/// rows above give each region's peak), and every naming that is
+/// UNAVAILABLE with its reason. `None` (nothing loaded) is
+/// UNAVAILABLE and names nothing.
+pub fn singular_region_naming_rows(naming: Option<&SingularRegionNaming>) -> Vec<DisplayRow> {
+    let Some(naming) = naming else {
+        return vec![row(
+            "Region naming",
+            "UNAVAILABLE — no results loaded, so no singular regions are named.",
+            RowTone::Warning,
+        )];
+    };
+    let mut rows = vec![row(
+        "Region naming",
+        if naming.regions.is_empty() {
+            "no singular regions could be named from the loaded scene data; \
+             see UNAVAILABLE reasons below."
+                .to_string()
+        } else {
+            format!(
+                "{} region(s) named from the loaded scene data (support/load \
+                 junction edges, point/element loads, or labelled \
+                 adjacent-element exclusions — exclusion zones around \
+                 BC/load discontinuities, not proof every listed element \
+                 is singular): {}",
+                naming.regions.len(),
+                naming
+                    .regions
+                    .iter()
+                    .map(|r| format!("{} ({} elements)", r.label, r.element_ids.len()))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        },
+        if naming.regions.is_empty() {
+            RowTone::Warning
+        } else {
+            RowTone::Neutral
+        },
+    )];
+    for reason in &naming.unavailable {
+        rows.push(row(
+            "Region naming unavailable",
+            reason.clone(),
+            RowTone::Warning,
+        ));
+    }
     rows
 }
 
@@ -1127,7 +1535,7 @@ mod tests {
         assert!(
             rows[3]
                 .value
-                .contains("no singular regions are named in the UI yet"),
+                .contains("no singular regions could be named from the"),
             "{rows:?}"
         );
         assert!(rows[3].value.contains("not guessed"), "{rows:?}");
@@ -1145,6 +1553,243 @@ mod tests {
             "no singular regions supplied: the away-from-singular maximum \
              is unavailable"
         );
+    }
+
+    /// Scene whose mesh node sets are surface groups: `face_1` fixed,
+    /// `face_3` loaded, `face_2`/`face_4` free sides sharing the
+    /// junction edge nodes 2 and 5 respectively.
+    fn naming_scene() -> StructScene {
+        use blackbird_structures::assemble::PointLoad;
+        use blackbird_structures::{ElementKind, ElementRecord};
+        let element = |id: usize, nodes: [usize; 4]| ElementRecord {
+            id,
+            kind: ElementKind::Tet4,
+            nodes: nodes.to_vec(),
+            physical_tag: None,
+        };
+        StructScene {
+            schema_version: "test".into(),
+            case_name: "naming".into(),
+            seed: 0,
+            analysis: Default::default(),
+            material: "test".into(),
+            bar_area_m2: 1.0e-4,
+            sections: Default::default(),
+            mesh: StructMesh {
+                nodes: (0..8).map(|i| [i as f64, 0.0, 0.0]).collect(),
+                elements: vec![
+                    element(0, [0, 1, 2, 3]),
+                    element(1, [2, 3, 4, 5]),
+                    element(2, [4, 5, 6, 7]),
+                    element(3, [5, 6, 7, 1]),
+                ],
+                node_sets: [
+                    ("face_1".to_string(), vec![0, 1, 2]),
+                    ("face_2".to_string(), vec![2, 3, 4]),
+                    ("face_3".to_string(), vec![5, 6, 7]),
+                    ("face_4".to_string(), vec![3, 4, 5]),
+                ]
+                .into_iter()
+                .collect(),
+                element_sets: Default::default(),
+            },
+            dirichlet_bcs: Vec::new(),
+            constraint_presets: vec![ConstraintPreset::Fixed {
+                nodes: vec![0, 1, 2],
+            }],
+            point_loads: [5, 6, 7]
+                .iter()
+                .map(|&node| PointLoad {
+                    node,
+                    force: [0.0, -10.0, 0.0],
+                    moment: [0.0; 3],
+                })
+                .collect(),
+            beam_loads: Vec::new(),
+            face_pressures: Vec::new(),
+            aero_field: None,
+            gravity_mps2: None,
+            centrifugal: None,
+        }
+    }
+
+    fn naming_provenance() -> AnalysisProvenance {
+        AnalysisProvenance {
+            document_hash: "a".repeat(64),
+            body_hash: None,
+            part_id: "bracket".into(),
+            engineering_setup_hash: None,
+            material: MaterialProvenance {
+                name: "Al 7075-T6".into(),
+                youngs_modulus_pa: None,
+                poisson_ratio: None,
+                density_kg_m3: 2810.0,
+                yield_strength_pa: None,
+                ultimate_strength_pa: None,
+            },
+            mesh_node_count: 8,
+            mesh_element_count: 4,
+            mesh_global_size_m: 0.005,
+            mesh_min_size_m: None,
+            mesh_max_size_m: None,
+            mesh_element_family: "tet4".into(),
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            fixed_node_count: 3,
+            load_face_names: vec!["LoadFace_01".into()],
+            point_load_count: 3,
+            solver: "blackbird-structures".into(),
+            solver_version: "0.1.0".into(),
+            run_id: "run-1".into(),
+            results_hash: "c".repeat(64),
+            solver_scene_hash: "d".repeat(64),
+            units: "SI".into(),
+            warnings: Vec::new(),
+            equilibrium: EquilibriumReport::new([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]),
+            convergence_state: ConvergenceState::NotAssessed,
+            recorded_at_unix_seconds: None,
+        }
+    }
+
+    #[test]
+    fn naming_isolates_support_and_load_junction_edges() {
+        let scene = naming_scene();
+        let bindings = vec![FaceMeshBinding {
+            kernel_face_id: 7,
+            surface_group: "face_1".into(),
+            node_count: 3,
+            area_rel_error: 0.0,
+            centroid_error_m: 0.0,
+            confidence: 1.0,
+            score_margin: None,
+            candidates_considered: 1,
+            tolerance: None,
+        }];
+        let provenance = naming_provenance();
+        let naming = singular_region_naming(&scene, &bindings, Some(&provenance));
+        assert_eq!(naming.regions.len(), 2, "{naming:?}");
+        // Fixed face_1 junction node is 2 (shared with free face_2);
+        // elements touching it are 0 and 1. CAD face id from binding.
+        assert_eq!(
+            naming.regions[0].label,
+            "fixed support edge · face_1 (CAD face 7)"
+        );
+        assert_eq!(naming.regions[0].element_ids, vec![0, 1]);
+        // Load face_3 junction node is 5 (shared with free face_4);
+        // no binding, so no CAD face id is invented.
+        assert_eq!(naming.regions[1].label, "load edge · face_3");
+        assert_eq!(naming.regions[1].element_ids, vec![1, 2, 3]);
+        let unavailable = naming.unavailable.join("\n");
+        assert!(
+            unavailable.contains("load edge · face_3: CAD-face association UNAVAILABLE"),
+            "{unavailable}"
+        );
+        assert!(
+            unavailable.contains("re-entrant/sharp-corner regions UNAVAILABLE"),
+            "{unavailable}"
+        );
+        assert!(
+            unavailable.contains("FixedSupport_01") && unavailable.contains("LoadFace_01"),
+            "{unavailable}"
+        );
+        // The named regions make the away maximum computable and the
+        // global peak on a junction element is labelled as such.
+        let values = vec![(0, 900.0), (1, 100.0), (2, 300.0), (3, 200.0)];
+        let summary =
+            blackbird_structures::summarize_element_stress(&scene.mesh, &values, &naming.regions)
+                .unwrap();
+        assert_eq!(summary.global_max.element_id, 0);
+        assert_eq!(
+            summary.global_max.singular_region_labels,
+            vec!["fixed support edge · face_1 (CAD face 7)".to_string()]
+        );
+        // Every element touches a junction node here, so no away
+        // maximum exists — stated, not guessed.
+        assert_eq!(summary.max_away_from_singular, None);
+    }
+
+    #[test]
+    fn naming_without_node_sets_falls_back_to_labelled_adjacent_exclusion() {
+        let mut scene = naming_scene();
+        scene.mesh.node_sets.clear();
+        let naming = singular_region_naming(&scene, &[], None);
+        assert_eq!(naming.regions.len(), 2, "{naming:?}");
+        assert!(
+            naming.regions[0]
+                .label
+                .starts_with("fixed support-adjacent elements (junction edge not isolated:"),
+            "{naming:?}"
+        );
+        assert!(
+            naming.regions[0].label.contains("no node sets"),
+            "{naming:?}"
+        );
+        // Elements touching fixed nodes 0,1,2.
+        assert_eq!(naming.regions[0].element_ids, vec![0, 1, 3]);
+        assert!(
+            naming.regions[1]
+                .label
+                .starts_with("load-adjacent elements"),
+            "{naming:?}"
+        );
+        assert_eq!(naming.regions[1].element_ids, vec![1, 2, 3]);
+        let unavailable = naming.unavailable.join("\n");
+        assert!(unavailable.contains("no provenance block"), "{unavailable}");
+    }
+
+    #[test]
+    fn naming_single_loaded_node_is_a_point_load_and_empty_scene_names_nothing() {
+        let mut scene = naming_scene();
+        scene.point_loads.truncate(1);
+        let naming = singular_region_naming(&scene, &[], None);
+        assert!(
+            naming
+                .regions
+                .iter()
+                .any(|r| r.label == "point load · node 5" && r.element_ids == vec![1, 2, 3]),
+            "{naming:?}"
+        );
+
+        let mut empty = naming_scene();
+        empty.constraint_presets.clear();
+        empty.point_loads.clear();
+        let naming = singular_region_naming(&empty, &[], None);
+        assert!(naming.regions.is_empty(), "{naming:?}");
+        let unavailable = naming.unavailable.join("\n");
+        assert!(
+            unavailable.contains("support region UNAVAILABLE"),
+            "{unavailable}"
+        );
+        assert!(
+            unavailable.contains("load region UNAVAILABLE"),
+            "{unavailable}"
+        );
+        let rows = singular_region_naming_rows(Some(&naming));
+        assert!(
+            rows[0].value.contains("no singular regions could be named"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[0].tone, RowTone::Warning);
+        assert!(rows.len() > 1, "{rows:?}");
+        assert!(rows[1..]
+            .iter()
+            .all(|r| r.label == "Region naming unavailable" && r.tone == RowTone::Warning));
+    }
+
+    #[test]
+    fn naming_rows_none_is_unavailable_and_named_regions_are_listed() {
+        let rows = singular_region_naming_rows(None);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].value.contains("UNAVAILABLE"), "{rows:?}");
+
+        let naming = singular_region_naming(&naming_scene(), &[], None);
+        let rows = singular_region_naming_rows(Some(&naming));
+        assert!(rows[0].value.contains("2 region(s) named"), "{rows:?}");
+        assert!(
+            rows[0].value.contains("fixed support edge · face_1"),
+            "{rows:?}"
+        );
+        assert!(rows[0].value.contains("not proof"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Neutral);
     }
 
     fn mesh_provenance_fixture() -> blackbird_structures::mesh_provenance::MeshProvenance {
