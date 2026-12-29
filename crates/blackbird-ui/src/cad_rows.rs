@@ -34,7 +34,8 @@ use blackbird_structures::{
     FailureReport, LabelledStressPeak, MeshQualityReport, MeshStudyLevelResult, MeshStudyReport,
     PeakStressGrowth, PeakStressGrowthAssessment, SingularRegion, StressSingularitySummary,
     StructMesh, StructReceipt, StructResults, StructScene, MESH_PROVENANCE_SCHEMA,
-    MESH_QUALITY_DEGENERATE_MEASURE_EPS,
+    MESH_QUALITY_DEGENERATE_MEASURE_EPS, PEAK_GROWTH_DECAY_RATIO,
+    PEAK_GROWTH_MIN_RELATIVE_INCREASE,
 };
 
 use crate::cad_workspace::{PersistentSelection, SelectionResolveStatus};
@@ -1984,6 +1985,32 @@ fn stress_peak_text(peak: &LabelledStressPeak) -> String {
 /// UNAVAILABLE, never the global maximum relabelled, and the global
 /// maximum must not be read as converged. The summary's averaging
 /// note and note pass through verbatim.
+///
+/// The producer (`summarize_element_stress`) guarantees: quantity
+/// `"elemental_von_mises_pa"` with elemental averaging and
+/// non-blank notes; at least one element; the singular-element
+/// count is the distinct union of the regions (zero exactly when
+/// no regions were supplied, never above the element total, the
+/// sum of region counts, or below any single region's count, and
+/// each region names at least one element); every peak is a
+/// finite, non-negative elemental value, the global maximum is at
+/// least the away/region maxima (smallest element id on ties, so
+/// an equal away/region peak never carries a smaller id, and a
+/// global peak in no region is itself the away maximum); peak
+/// region labels are a subsequence of the region labels in caller
+/// order (empty for the away peak, containing its own label for a
+/// region peak, and the same element id always carries the same
+/// value and labels); and an away maximum exists exactly when
+/// regions were supplied and some element lies outside them. A
+/// recorded summary breaking those invariants — a hand-edited or
+/// corrupted record — renders each affected row UNAVAILABLE with
+/// a warning tone and no figures as fact, while unaffected rows
+/// still render. Deliberately not guarded, because the producer
+/// does not guarantee them: duplicate region labels (the caller
+/// may supply two regions with one label, and a peak may then
+/// list it twice), peak element ids against the element count
+/// (ids are arbitrary, not a range), and the exact wording of
+/// the notes beyond non-blank (they pass through verbatim).
 pub fn stress_singularity_rows(
     summary: Option<&Result<StressSingularitySummary, String>>,
 ) -> Vec<DisplayRow> {
@@ -2008,39 +2035,177 @@ pub fn stress_singularity_rows(
             )];
         }
     };
+    let region_labels: Vec<&str> = s
+        .singular_regions
+        .iter()
+        .map(|region| region.label.as_str())
+        .collect();
+    // Peak labels in caller order: a subsequence of the region
+    // labels, each non-blank.
+    let labels_consistent = |peak: &LabelledStressPeak| {
+        let mut rest = region_labels.iter();
+        peak.singular_region_labels.iter().all(|label| {
+            !label.trim().is_empty() && rest.any(|region_label| *region_label == label.as_str())
+        })
+    };
+    let peak_consistent = |peak: &LabelledStressPeak| {
+        peak.von_mises_pa.is_finite() && peak.von_mises_pa >= 0.0 && labels_consistent(peak)
+    };
+    // The same element id is the same peak everywhere it appears,
+    // and an equal-valued peak never beats the global maximum's
+    // smallest-id tie break.
+    // A non-finite value is flagged on its own row only; it does
+    // not by itself falsify the other peak's figure.
+    let agrees_with_global = |peak: &LabelledStressPeak| {
+        let ordering_ok = !peak.von_mises_pa.is_finite()
+            || !s.global_max.von_mises_pa.is_finite()
+            || (peak.von_mises_pa <= s.global_max.von_mises_pa
+                && (peak.von_mises_pa != s.global_max.von_mises_pa
+                    || peak.element_id >= s.global_max.element_id));
+        let same_element_ok = peak.element_id != s.global_max.element_id
+            || (peak.singular_region_labels == s.global_max.singular_region_labels
+                && (!peak.von_mises_pa.is_finite()
+                    || !s.global_max.von_mises_pa.is_finite()
+                    || peak.von_mises_pa == s.global_max.von_mises_pa));
+        ordering_ok && same_element_ok
+    };
+    let quantity_valid = s.quantity == "elemental_von_mises_pa"
+        && s.averaging == AveragingPolicy::Elemental
+        && !s.averaging_note.trim().is_empty();
+    let region_count_sum = s.singular_regions.iter().fold(0_usize, |sum, region| {
+        sum.saturating_add(region.element_count)
+    });
+    let counts_valid = s.element_count > 0
+        && s.singular_element_count <= s.element_count
+        && s.singular_regions.is_empty() == (s.singular_element_count == 0)
+        && s.singular_element_count <= region_count_sum
+        && s.singular_regions.iter().all(|region| {
+            region.element_count >= 1
+                && region.element_count <= s.element_count
+                && region.element_count <= s.singular_element_count
+        });
+    // A global peak in no named region is itself the away
+    // maximum, with the same element and value.
+    let away_matches_unlabelled_global = !s.global_max.singular_region_labels.is_empty()
+        || s.singular_regions.is_empty()
+        || s.max_away_from_singular.as_ref().is_some_and(|away| {
+            away.element_id == s.global_max.element_id
+                && away.von_mises_pa == s.global_max.von_mises_pa
+        });
+    let global_valid = peak_consistent(&s.global_max)
+        && away_matches_unlabelled_global
+        && s.max_away_from_singular
+            .as_ref()
+            .is_none_or(&agrees_with_global)
+        && s.singular_regions
+            .iter()
+            .all(|region| agrees_with_global(&region.max));
     let averaging = match s.averaging {
         AveragingPolicy::Elemental => "elemental, unaveraged",
         AveragingPolicy::NodalAveraged => "nodal-averaged",
     };
     let mut rows = vec![
-        row(
-            "Quantity / averaging",
-            format!("{} — {averaging}; {}", s.quantity, s.averaging_note),
-            RowTone::Neutral,
-        ),
-        row(
-            "Elements",
-            format!(
-                "{} elements, {} in named singular regions",
-                s.element_count, s.singular_element_count
-            ),
-            RowTone::Neutral,
-        ),
-        row(
-            "Global max",
-            stress_peak_text(&s.global_max),
-            if s.global_max.singular_region_labels.is_empty() {
-                RowTone::Neutral
-            } else {
-                RowTone::Warning
-            },
-        ),
+        if quantity_valid {
+            row(
+                "Quantity / averaging",
+                format!("{} — {averaging}; {}", s.quantity, s.averaging_note),
+                RowTone::Neutral,
+            )
+        } else {
+            row(
+                "Quantity / averaging",
+                "UNAVAILABLE — recorded quantity/averaging is inconsistent \
+                 (the producer labels elemental von Mises stress in Pa, \
+                 unaveraged, with a non-blank averaging note); the \
+                 recorded quantity, averaging and note are not shown as \
+                 fact.",
+                RowTone::Warning,
+            )
+        },
+        if counts_valid {
+            row(
+                "Elements",
+                format!(
+                    "{} elements, {} in named singular regions",
+                    s.element_count, s.singular_element_count
+                ),
+                RowTone::Neutral,
+            )
+        } else {
+            row(
+                "Elements",
+                "UNAVAILABLE — recorded element counts do not reconcile \
+                 (the element total is zero, the singular-element count \
+                 exceeds the element total or the sum of region counts, \
+                 a region names no elements or more than the singular \
+                 total, or regions and a zero singular count disagree); \
+                 inconsistent record, counts not shown as fact.",
+                RowTone::Warning,
+            )
+        },
+        if global_valid {
+            row(
+                "Global max",
+                stress_peak_text(&s.global_max),
+                if s.global_max.singular_region_labels.is_empty() {
+                    RowTone::Neutral
+                } else {
+                    RowTone::Warning
+                },
+            )
+        } else {
+            row(
+                "Global max",
+                "UNAVAILABLE — recorded global maximum is inconsistent \
+                 (its value is non-finite or negative, its region labels \
+                 do not match the recorded regions, an away/region peak \
+                 exceeds it or beats its smallest-id tie break, the same \
+                 element carries a different value or labels elsewhere, \
+                 or an unlabelled global peak is not the away maximum); \
+                 no peak figure is shown as fact and none is guessed.",
+                RowTone::Warning,
+            )
+        },
     ];
+    let away_expected =
+        !s.singular_regions.is_empty() && s.singular_element_count < s.element_count;
     rows.push(match &s.max_away_from_singular {
-        Some(away) => row(
+        Some(away)
+            if away_expected
+                && peak_consistent(away)
+                && away.singular_region_labels.is_empty()
+                && agrees_with_global(away)
+                && away_matches_unlabelled_global
+                && s.singular_regions
+                    .iter()
+                    .all(|region| region.max.element_id != away.element_id) =>
+        {
+            row(
+                "Max away from singular",
+                stress_peak_text(away),
+                RowTone::Neutral,
+            )
+        }
+        Some(_) => row(
             "Max away from singular",
-            stress_peak_text(away),
-            RowTone::Neutral,
+            "UNAVAILABLE — recorded away-from-singular maximum is \
+             inconsistent (no away maximum can exist for the recorded \
+             regions/counts, its value is non-finite or negative, it \
+             carries singular-region labels, it exceeds the global \
+             maximum or beats its smallest-id tie break, it is also a \
+             region peak, or an unlabelled global peak is not this \
+             maximum); no peak figure is shown as fact and the global \
+             max must not be read as converged or away-from-singular.",
+            RowTone::Warning,
+        ),
+        None if away_expected => row(
+            "Max away from singular",
+            "UNAVAILABLE — recorded summary is inconsistent: singular \
+             regions were named and not every element is in one, so an \
+             away-from-singular maximum must exist, but none is \
+             recorded; it is not guessed and the global max must not \
+             be read as converged or away-from-singular.",
+            RowTone::Warning,
         ),
         None if s.singular_regions.is_empty() => row(
             "Max away from singular",
@@ -2059,17 +2224,61 @@ pub fn stress_singularity_rows(
         ),
     });
     for region in &s.singular_regions {
-        rows.push(row(
-            format!("Singular region · {}", region.label),
-            format!(
-                "{} elements, max {}",
-                region.element_count,
-                stress_peak_text(&region.max)
-            ),
-            RowTone::Warning,
-        ));
+        let region_valid = !region.label.trim().is_empty()
+            && region.element_count >= 1
+            && region.element_count <= s.element_count
+            && region.element_count <= s.singular_element_count
+            && peak_consistent(&region.max)
+            && region
+                .max
+                .singular_region_labels
+                .iter()
+                .any(|label| label == &region.label)
+            && agrees_with_global(&region.max)
+            && s.max_away_from_singular
+                .as_ref()
+                .is_none_or(|away| away.element_id != region.max.element_id);
+        if region_valid {
+            rows.push(row(
+                format!("Singular region · {}", region.label),
+                format!(
+                    "{} elements, max {}",
+                    region.element_count,
+                    stress_peak_text(&region.max)
+                ),
+                RowTone::Warning,
+            ));
+        } else {
+            rows.push(row(
+                if region.label.trim().is_empty() {
+                    "Singular region".to_string()
+                } else {
+                    format!("Singular region · {}", region.label)
+                },
+                "UNAVAILABLE — recorded singular region is inconsistent \
+                 (its label is blank, its element count is zero or \
+                 exceeds the element/singular totals, its peak value is \
+                 non-finite or negative, its peak labels do not include \
+                 this region or do not match the recorded regions, its \
+                 peak exceeds the global maximum or beats its \
+                 smallest-id tie break, or its peak is also the \
+                 away-from-singular maximum); its count and peak are \
+                 not shown as fact.",
+                RowTone::Warning,
+            ));
+        }
     }
-    rows.push(row("Note", s.note.clone(), RowTone::Warning));
+    rows.push(if s.note.trim().is_empty() {
+        row(
+            "Note",
+            "UNAVAILABLE — recorded note is blank; the producer always \
+             records why the peaks are labelled separately, so this \
+             record is inconsistent and no note is invented.",
+            RowTone::Warning,
+        )
+    } else {
+        row("Note", s.note.clone(), RowTone::Warning)
+    });
     rows
 }
 
@@ -2086,6 +2295,41 @@ pub fn stress_singularity_rows(
 /// convergence claim. A level whose peak element id and/or centroid
 /// was not recorded (legacy) renders that part UNAVAILABLE, never
 /// guessed.
+///
+/// The producer (`assess_peak_stress_growth`, over the mesh-study
+/// levels) guarantees: a growing/settling label only from at least
+/// three levels; exactly one relative change per refinement step
+/// (`levels - 1`, none below two levels), each change derived from
+/// finite positive peaks so never NaN, never below -100%, and
+/// exactly `(next - previous) / previous * 100` for the recorded
+/// level peaks when the full level sequence is supplied; the
+/// classification follows the documented growth rule over the last
+/// three levels (strictly refining element counts, peak direction,
+/// the 1% materiality and decay-ratio thresholds), so from the
+/// recorded changes alone a growing label needs both last changes
+/// positive with the last above 1% and not decaying, and a
+/// settling label needs both last changes non-positive or both
+/// positive but decaying/immaterial; non-blank reason and note;
+/// and per level a non-blank label, a finite positive peak, and a
+/// finite centroid when one is recorded. A recorded assessment or
+/// level breaking those invariants renders each affected row
+/// UNAVAILABLE with a warning tone and no figures as fact, while
+/// unaffected rows still render. Deliberately not guarded: the
+/// assessment's level count against a supplied level slice of a
+/// different length (callers may pass no levels, or a subset, so
+/// cross-checks against level peaks/counts apply only when the
+/// slice length equals the assessed level count), an
+/// insufficient-data label beside growing-looking changes when the
+/// full sequence is not supplied (non-refining element counts,
+/// which the changes alone cannot show, also produce it), a
+/// recorded change of positive infinity (the producer's own
+/// arithmetic overflows to it for an extreme peak ratio, so that
+/// figure is UNAVAILABLE but the verdict is not thereby
+/// falsified), duplicate level labels and peak element ids
+/// against the element count (neither is guaranteed), a recorded
+/// centroid without an element id or vice versa (synthetic levels
+/// may carry either part alone), and the exact wording of the
+/// reason/note beyond non-blank.
 pub fn peak_stress_growth_rows(
     growth: Option<&PeakStressGrowthAssessment>,
     levels: &[MeshStudyLevelResult],
@@ -2099,29 +2343,145 @@ pub fn peak_stress_growth_rows(
             RowTone::Warning,
         )];
     };
-    let (verdict, verdict_tone) = match g.classification {
-        PeakStressGrowth::GrowingWithoutBoundSuspected => (
-            "GROWING WITHOUT BOUND SUSPECTED — singularity suspected: the peak \
-             stress keeps rising under refinement, must not be reported as \
-             converged, and forces the study overall status to NotConverged \
-             regardless of the stress tolerance."
+    let changes_len_valid = g.relative_changes_percent.len() == g.levels.saturating_sub(1);
+    // Positive infinity is the one non-finite change the producer's
+    // arithmetic can itself produce (overflow on an extreme peak
+    // ratio); NaN, negative infinity and below -100% cannot occur.
+    let changes_impossible = !changes_len_valid
+        || g.relative_changes_percent
+            .iter()
+            .any(|change| change.is_nan() || *change < -100.0);
+    let changes_shown = changes_len_valid
+        && g.relative_changes_percent
+            .iter()
+            .all(|change| change.is_finite() && *change >= -100.0);
+    // Cross-checks against the level sequence apply only when the
+    // full assessed sequence was supplied.
+    let full_sequence = levels.len() == g.levels;
+    let levels_assessable = levels.iter().all(|level| {
+        !level.label.trim().is_empty()
+            && level.element_count > 0
+            && level.max_von_mises_pa.is_finite()
+            && level.max_von_mises_pa > 0.0
+    });
+    let changes_match_levels = !full_sequence
+        || !levels_assessable
+        || g.relative_changes_percent
+            == levels
+                .windows(2)
+                .map(|pair| {
+                    (pair[1].max_von_mises_pa - pair[0].max_von_mises_pa) / pair[0].max_von_mises_pa
+                        * 100.0
+                })
+                .collect::<Vec<_>>();
+    // The producer's classification rule over the last three
+    // levels, replicated only to check the recorded label.
+    let derived_classification = if !full_sequence || !levels_assessable {
+        None
+    } else if levels.len() < 3 {
+        Some(PeakStressGrowth::InsufficientData)
+    } else {
+        let n = levels.len();
+        let (coarse, mid, fine) = (&levels[n - 3], &levels[n - 2], &levels[n - 1]);
+        if mid.element_count <= coarse.element_count || fine.element_count <= mid.element_count {
+            Some(PeakStressGrowth::InsufficientData)
+        } else {
+            let (p1, p2, p3) = (
+                coarse.max_von_mises_pa,
+                mid.max_von_mises_pa,
+                fine.max_von_mises_pa,
+            );
+            let g1 = (p2 - p1) / p1;
+            let g2 = (p3 - p2) / p2;
+            if p2 > p1 && p3 > p2 {
+                if g2 > PEAK_GROWTH_MIN_RELATIVE_INCREASE && g2 >= PEAK_GROWTH_DECAY_RATIO * g1 {
+                    Some(PeakStressGrowth::GrowingWithoutBoundSuspected)
+                } else {
+                    Some(PeakStressGrowth::Settling)
+                }
+            } else if p3 <= p2 && p2 <= p1 {
+                Some(PeakStressGrowth::Settling)
+            } else {
+                Some(PeakStressGrowth::InsufficientData)
+            }
+        }
+    };
+    // Without the full sequence, the last two recorded changes
+    // still bound which labels are possible (element counts, which
+    // could also force insufficient data, are not visible in the
+    // changes). A small slack absorbs the percent/fraction
+    // rounding at the thresholds.
+    let classification_possible_from_changes = if full_sequence || changes_impossible {
+        true
+    } else if g.levels < 3 {
+        g.classification == PeakStressGrowth::InsufficientData
+    } else {
+        let n = g.relative_changes_percent.len();
+        let (g1, g2) = (
+            g.relative_changes_percent[n - 2],
+            g.relative_changes_percent[n - 1],
+        );
+        let slack = 1.0e-9 * g1.abs().max(g2.abs()).max(1.0);
+        match g.classification {
+            PeakStressGrowth::GrowingWithoutBoundSuspected => {
+                g1 > 0.0
+                    && g2 > PEAK_GROWTH_MIN_RELATIVE_INCREASE * 100.0 - slack
+                    && g2 >= PEAK_GROWTH_DECAY_RATIO * g1 - slack
+            }
+            PeakStressGrowth::Settling => {
+                (g1 <= slack && g2 <= slack)
+                    || (g1 > 0.0
+                        && g2 > 0.0
+                        && (g2 <= PEAK_GROWTH_MIN_RELATIVE_INCREASE * 100.0 + slack
+                            || g2 < PEAK_GROWTH_DECAY_RATIO * g1 + slack))
+            }
+            PeakStressGrowth::InsufficientData => true,
+        }
+    };
+    let classification_valid = (g.classification == PeakStressGrowth::InsufficientData
+        || g.levels >= 3)
+        && classification_possible_from_changes
+        && derived_classification.is_none_or(|derived| derived == g.classification)
+        && !(full_sequence && !levels_assessable)
+        && (full_sequence || !changes_impossible);
+    let (verdict, verdict_tone) = if !classification_valid {
+        (
+            "UNAVAILABLE — recorded peak-stress growth assessment is \
+             inconsistent (a growing/settling label below three levels, \
+             a label the recorded peak changes or the supplied level \
+             peaks/element counts cannot produce under the growth \
+             rule, an assessed level with a blank label, zero element \
+             count or non-finite/non-positive peak, or recorded peak \
+             changes that cannot come from finite positive peaks); no \
+             growth, settling or convergence claim is shown as fact."
                 .to_string(),
             RowTone::Warning,
-        ),
-        PeakStressGrowth::Settling => (
-            "SETTLING — no unbounded-growth evidence in this sequence; this is \
-             NOT a convergence claim, and a sharp-corner peak must still not be \
-             reported as converged."
-                .to_string(),
-            RowTone::Neutral,
-        ),
-        PeakStressGrowth::InsufficientData => (
-            "INSUFFICIENT DATA — this sequence cannot support a growth or \
-             settling label; that is not evidence the peak stress has settled \
-             or converged."
-                .to_string(),
-            RowTone::Neutral,
-        ),
+        )
+    } else {
+        match g.classification {
+            PeakStressGrowth::GrowingWithoutBoundSuspected => (
+                "GROWING WITHOUT BOUND SUSPECTED — singularity suspected: the peak \
+                 stress keeps rising under refinement, must not be reported as \
+                 converged, and forces the study overall status to NotConverged \
+                 regardless of the stress tolerance."
+                    .to_string(),
+                RowTone::Warning,
+            ),
+            PeakStressGrowth::Settling => (
+                "SETTLING — no unbounded-growth evidence in this sequence; this is \
+                 NOT a convergence claim, and a sharp-corner peak must still not be \
+                 reported as converged."
+                    .to_string(),
+                RowTone::Neutral,
+            ),
+            PeakStressGrowth::InsufficientData => (
+                "INSUFFICIENT DATA — this sequence cannot support a growth or \
+                 settling label; that is not evidence the peak stress has settled \
+                 or converged."
+                    .to_string(),
+                RowTone::Neutral,
+            ),
+        }
     };
     let mut rows = vec![
         row("Peak-stress growth", verdict, verdict_tone),
@@ -2130,38 +2490,79 @@ pub fn peak_stress_growth_rows(
             format!("{} refinement level(s)", g.levels),
             RowTone::Neutral,
         ),
-        row(
-            "Peak change per refinement",
-            if g.relative_changes_percent.is_empty() {
-                "unavailable — fewer than two levels, so no refinement step \
-                 was recorded."
-                    .to_string()
-            } else {
-                g.relative_changes_percent
-                    .iter()
-                    .map(|change| format!("{change:+.2}%"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            },
-            RowTone::Neutral,
-        ),
-        row("Reason", g.reason.clone(), verdict_tone),
-        row("Note", g.note.clone(), RowTone::Warning),
+        if changes_shown && changes_match_levels {
+            row(
+                "Peak change per refinement",
+                if g.relative_changes_percent.is_empty() {
+                    "unavailable — fewer than two levels, so no refinement step \
+                     was recorded."
+                        .to_string()
+                } else {
+                    g.relative_changes_percent
+                        .iter()
+                        .map(|change| format!("{change:+.2}%"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+                RowTone::Neutral,
+            )
+        } else {
+            row(
+                "Peak change per refinement",
+                "UNAVAILABLE — recorded peak changes are inconsistent \
+                 (their count does not match the assessed levels, a \
+                 change is non-finite or below -100%, or they do not \
+                 match the supplied level peaks); inconsistent record, \
+                 changes not shown as fact.",
+                RowTone::Warning,
+            )
+        },
+        if g.reason.trim().is_empty() {
+            row(
+                "Reason",
+                "UNAVAILABLE — recorded reason is blank; the producer \
+                 always records why the label was given, so this record \
+                 is inconsistent and no reason is invented.",
+                RowTone::Warning,
+            )
+        } else {
+            row("Reason", g.reason.clone(), verdict_tone)
+        },
+        if g.note.trim().is_empty() {
+            row(
+                "Note",
+                "UNAVAILABLE — recorded note is blank; the producer \
+                 always records that settling is not a convergence \
+                 claim, so this record is inconsistent and no note is \
+                 invented.",
+                RowTone::Warning,
+            )
+        } else {
+            row("Note", g.note.clone(), RowTone::Warning)
+        },
     ];
     for level in levels {
-        let peak = if level.max_von_mises_pa.is_finite() {
+        let peak_valid = level.max_von_mises_pa.is_finite() && level.max_von_mises_pa > 0.0;
+        let peak = if peak_valid {
             format!(
                 "{:.3} MPa ({:.3e} Pa)",
                 level.max_von_mises_pa / 1e6,
                 level.max_von_mises_pa
             )
+        } else if level.max_von_mises_pa.is_finite() {
+            "peak value UNAVAILABLE — non-positive value recorded; a peak \
+             von Mises stress must be positive, so no peak figure is shown"
+                .to_string()
         } else {
             "peak value unavailable (non-finite value recorded)".to_string()
         };
         let centroid = level
             .peak_stress_centroid_m
             .filter(|c| c.iter().all(|v| v.is_finite()));
-        let (location, tone) = match (level.peak_stress_element_id, centroid) {
+        let centroid_nonfinite = level
+            .peak_stress_centroid_m
+            .is_some_and(|c| c.iter().any(|v| !v.is_finite()));
+        let (location, location_tone) = match (level.peak_stress_element_id, centroid) {
             (Some(id), Some(c)) => (
                 format!(
                     "on element {id}, centroid [{:.4}, {:.4}, {:.4}] mm \
@@ -2174,6 +2575,13 @@ pub fn peak_stress_growth_rows(
                     c[2]
                 ),
                 RowTone::Neutral,
+            ),
+            (Some(id), None) if centroid_nonfinite => (
+                format!(
+                    "on element {id}, centroid UNAVAILABLE — recorded \
+                     centroid is non-finite; location not guessed"
+                ),
+                RowTone::Warning,
             ),
             (Some(id), None) => (
                 format!(
@@ -2196,6 +2604,13 @@ pub fn peak_stress_growth_rows(
                 ),
                 RowTone::Warning,
             ),
+            (None, None) if centroid_nonfinite => (
+                "element id UNAVAILABLE — not recorded for this level \
+                 (legacy report); centroid UNAVAILABLE — recorded \
+                 centroid is non-finite; location not guessed"
+                    .to_string(),
+                RowTone::Warning,
+            ),
             (None, None) => (
                 "peak element/centroid UNAVAILABLE — not recorded for this \
                  level (legacy report); location not guessed"
@@ -2203,8 +2618,18 @@ pub fn peak_stress_growth_rows(
                 RowTone::Warning,
             ),
         };
+        let label_blank = level.label.trim().is_empty();
+        let tone = if !peak_valid || label_blank {
+            RowTone::Warning
+        } else {
+            location_tone
+        };
         rows.push(row(
-            format!("Peak · {}", level.label),
+            if label_blank {
+                "Peak · (blank level label recorded)".to_string()
+            } else {
+                format!("Peak · {}", level.label)
+            },
             format!("{peak}, {location}"),
             tone,
         ));
@@ -3639,6 +4064,20 @@ pub fn singular_region_naming(
 /// rows above give each region's peak), and every naming that is
 /// UNAVAILABLE with its reason. `None` (nothing loaded) is
 /// UNAVAILABLE and names nothing.
+///
+/// The producer ([`singular_region_naming`]) guarantees every
+/// named region a non-blank label, unique across the naming
+/// (labels are built from the distinct support/load kind, surface
+/// group, or load form), and a non-empty, sorted, duplicate-free
+/// element id list; and it always records at least the
+/// re-entrant/sharp-corner UNAVAILABLE reason, each reason
+/// non-blank and recorded once. A naming breaking those
+/// invariants renders the affected row UNAVAILABLE with a warning
+/// tone and no region count/list as fact, while unaffected rows
+/// still render; an empty unavailable list gets its own
+/// UNAVAILABLE row rather than implying every naming succeeded.
+/// Deliberately not guarded: region element ids against any mesh
+/// (the naming rows carry no mesh to check them against).
 pub fn singular_region_naming_rows(naming: Option<&SingularRegionNaming>) -> Vec<DisplayRow> {
     let Some(naming) = naming else {
         return vec![row(
@@ -3647,40 +4086,82 @@ pub fn singular_region_naming_rows(naming: Option<&SingularRegionNaming>) -> Vec
             RowTone::Warning,
         )];
     };
-    let mut rows = vec![row(
-        "Region naming",
-        if naming.regions.is_empty() {
-            "no singular regions could be named from the loaded scene data; \
-             see UNAVAILABLE reasons below."
-                .to_string()
-        } else {
-            format!(
-                "{} region(s) named from the loaded scene data (support/load \
-                 junction edges, point/element loads, or labelled \
-                 adjacent-element exclusions — exclusion zones around \
-                 BC/load discontinuities, not proof every listed element \
-                 is singular): {}",
-                naming.regions.len(),
-                naming
-                    .regions
-                    .iter()
-                    .map(|r| format!("{} ({} elements)", r.label, r.element_ids.len()))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )
-        },
-        if naming.regions.is_empty() {
-            RowTone::Warning
-        } else {
-            RowTone::Neutral
-        },
-    )];
-    for reason in &naming.unavailable {
+    let mut seen_labels = BTreeSet::new();
+    let regions_valid = naming.regions.iter().all(|region| {
+        !region.label.trim().is_empty()
+            && seen_labels.insert(region.label.as_str())
+            && !region.element_ids.is_empty()
+            && region.element_ids.windows(2).all(|pair| pair[0] < pair[1])
+    });
+    let mut rows = vec![if regions_valid {
+        row(
+            "Region naming",
+            if naming.regions.is_empty() {
+                "no singular regions could be named from the loaded scene data; \
+                 see UNAVAILABLE reasons below."
+                    .to_string()
+            } else {
+                format!(
+                    "{} region(s) named from the loaded scene data (support/load \
+                     junction edges, point/element loads, or labelled \
+                     adjacent-element exclusions — exclusion zones around \
+                     BC/load discontinuities, not proof every listed element \
+                     is singular): {}",
+                    naming.regions.len(),
+                    naming
+                        .regions
+                        .iter()
+                        .map(|r| format!("{} ({} elements)", r.label, r.element_ids.len()))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
+            },
+            if naming.regions.is_empty() {
+                RowTone::Warning
+            } else {
+                RowTone::Neutral
+            },
+        )
+    } else {
+        row(
+            "Region naming",
+            "UNAVAILABLE — recorded region naming is inconsistent (a \
+             region label is blank or duplicated, or a region names no \
+             elements or carries duplicate/unsorted element ids); the \
+             region count and list are not shown as fact and no region \
+             is assumed named.",
+            RowTone::Warning,
+        )
+    }];
+    if naming.unavailable.is_empty() {
         rows.push(row(
             "Region naming unavailable",
-            reason.clone(),
+            "UNAVAILABLE — recorded naming carries no unavailable \
+             reasons; the producer always records at least the \
+             re-entrant/sharp-corner naming it cannot support, so this \
+             record is inconsistent and it is not assumed that every \
+             singularity was named.",
             RowTone::Warning,
         ));
+    }
+    let mut seen_reasons = BTreeSet::new();
+    for reason in &naming.unavailable {
+        if reason.trim().is_empty() || !seen_reasons.insert(reason.as_str()) {
+            rows.push(row(
+                "Region naming unavailable",
+                "UNAVAILABLE — recorded unavailable reason is blank or \
+                 duplicated; the producer records each reason once and \
+                 non-blank, so this record is inconsistent and no \
+                 reason is invented.",
+                RowTone::Warning,
+            ));
+        } else {
+            rows.push(row(
+                "Region naming unavailable",
+                reason.clone(),
+                RowTone::Warning,
+            ));
+        }
     }
     rows
 }
@@ -6139,6 +6620,170 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stress_singularity_all_elements_singular_away_unavailable_counts_reconcile() {
+        let mut summary = stress_summary_with_regions();
+        summary.singular_element_count = 100;
+        summary.singular_regions[0].element_count = 60;
+        summary.singular_regions[1].element_count = 40;
+        summary.max_away_from_singular = None;
+        let summary = Ok(summary);
+        let rows = stress_singularity_rows(Some(&summary));
+        assert_eq!(rows[1].value, "100 elements, 100 in named singular regions");
+        assert_eq!(rows[1].tone, RowTone::Neutral);
+        assert!(
+            rows[3]
+                .value
+                .contains("every element is in a named singular region"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[3].tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn stress_singularity_inconsistent_recorded_summary_rows_unavailable() {
+        // Each mutation breaks one producer invariant; the named
+        // row renders UNAVAILABLE with a warning and no figure as
+        // fact, and no NaN/inf ever prints.
+        type SummaryMutation = Box<dyn Fn(&mut StressSingularitySummary)>;
+        let cases: Vec<(&str, SummaryMutation)> = vec![
+            (
+                "Quantity / averaging",
+                Box::new(|s| s.quantity = "von_mises".into()),
+            ),
+            (
+                "Quantity / averaging",
+                Box::new(|s| s.averaging = AveragingPolicy::NodalAveraged),
+            ),
+            (
+                "Quantity / averaging",
+                Box::new(|s| s.averaging_note = "  ".into()),
+            ),
+            ("Elements", Box::new(|s| s.element_count = 0)),
+            ("Elements", Box::new(|s| s.singular_element_count = 101)),
+            // Singular count above the sum of region counts (3 + 4).
+            ("Elements", Box::new(|s| s.singular_element_count = 8)),
+            (
+                "Elements",
+                Box::new(|s| s.singular_regions[0].element_count = 0),
+            ),
+            // Region count above the singular total.
+            (
+                "Elements",
+                Box::new(|s| s.singular_regions[0].element_count = 6),
+            ),
+            (
+                "Global max",
+                Box::new(|s| s.global_max.von_mises_pa = f64::NAN),
+            ),
+            ("Global max", Box::new(|s| s.global_max.von_mises_pa = -1.0)),
+            (
+                "Global max",
+                Box::new(|s| s.global_max.singular_region_labels = vec!["ghost".into()]),
+            ),
+            // Unlabelled global peak that is not the away maximum.
+            (
+                "Global max",
+                Box::new(|s| s.global_max.singular_region_labels.clear()),
+            ),
+            // Same element as the global peak, different value.
+            (
+                "Singular region · sharp corner",
+                Box::new(|s| s.singular_regions[0].max.von_mises_pa = 240e6),
+            ),
+            (
+                "Singular region · sharp corner",
+                Box::new(|s| s.singular_regions[0].label = " ".into()),
+            ),
+            // Region peak labels missing the region itself.
+            (
+                "Singular region · fixed edge",
+                Box::new(|s| {
+                    s.singular_regions[1].max.singular_region_labels = vec!["sharp corner".into()]
+                }),
+            ),
+            // Region peak above the global maximum.
+            (
+                "Singular region · fixed edge",
+                Box::new(|s| s.singular_regions[1].max.von_mises_pa = 260e6),
+            ),
+            (
+                "Max away from singular",
+                Box::new(|s| {
+                    s.max_away_from_singular.as_mut().unwrap().von_mises_pa = f64::INFINITY
+                }),
+            ),
+            (
+                "Max away from singular",
+                Box::new(|s| {
+                    s.max_away_from_singular
+                        .as_mut()
+                        .unwrap()
+                        .singular_region_labels = vec!["sharp corner".into()]
+                }),
+            ),
+            // Away peak above the global maximum.
+            (
+                "Max away from singular",
+                Box::new(|s| s.max_away_from_singular.as_mut().unwrap().von_mises_pa = 260e6),
+            ),
+            // Equal away peak with a smaller element id than the
+            // global peak beats the smallest-id tie break.
+            (
+                "Max away from singular",
+                Box::new(|s| s.max_away_from_singular.as_mut().unwrap().von_mises_pa = 250e6),
+            ),
+            // Away maximum missing although regions were named and
+            // not every element is in one.
+            (
+                "Max away from singular",
+                Box::new(|s| s.max_away_from_singular = None),
+            ),
+            ("Note", Box::new(|s| s.note = String::new())),
+        ];
+        for (label, mutate) in cases {
+            let mut summary = stress_summary_with_regions();
+            mutate(&mut summary);
+            let summary = Ok(summary);
+            let rows = stress_singularity_rows(Some(&summary));
+            let row = rows
+                .iter()
+                .find(|r| r.label == label || r.label == "Singular region")
+                .unwrap_or_else(|| panic!("no row {label} in {rows:?}"));
+            assert!(row.value.starts_with("UNAVAILABLE"), "{label}: {rows:?}");
+            assert_eq!(row.tone, RowTone::Warning, "{label}: {rows:?}");
+            assert!(
+                rows.iter()
+                    .all(|r| !r.value.contains("NaN") && !r.value.contains("inf")),
+                "{label}: {rows:?}"
+            );
+        }
+
+        // An away maximum recorded when no regions were named.
+        let mut summary = stress_summary_with_regions();
+        summary.singular_element_count = 0;
+        summary.global_max.singular_region_labels.clear();
+        summary.singular_regions.clear();
+        let summary = Ok(summary);
+        let rows = stress_singularity_rows(Some(&summary));
+        assert!(rows[3].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[3].value.contains("inconsistent"), "{rows:?}");
+        assert_eq!(rows[3].tone, RowTone::Warning);
+
+        // Unaffected rows still render: a blank note alone does not
+        // falsify the peaks.
+        let mut summary = stress_summary_with_regions();
+        summary.note = String::new();
+        let summary = Ok(summary);
+        let rows = stress_singularity_rows(Some(&summary));
+        assert_eq!(
+            rows[2].value,
+            "250.000 MPa (2.500e8 Pa) on element 42, in singular \
+             region(s): sharp corner, fixed edge"
+        );
+        assert!(rows[6].value.starts_with("UNAVAILABLE"), "{rows:?}");
+    }
+
     /// Scene whose mesh node sets are surface groups: `face_1` fixed,
     /// `face_3` loaded, `face_2`/`face_4` free sides sharing the
     /// junction edge nodes 2 and 5 respectively.
@@ -6374,6 +7019,83 @@ mod tests {
         );
         assert!(rows[0].value.contains("not proof"), "{rows:?}");
         assert_eq!(rows[0].tone, RowTone::Neutral);
+    }
+
+    #[test]
+    fn naming_rows_inconsistent_recorded_naming_unavailable() {
+        let region = |label: &str, element_ids: Vec<usize>| SingularRegion {
+            label: label.into(),
+            element_ids,
+        };
+        let valid = SingularRegionNaming {
+            regions: vec![region("fixed support edge · face_1", vec![0, 1])],
+            unavailable: vec!["re-entrant/sharp-corner regions UNAVAILABLE".into()],
+        };
+        let rows = singular_region_naming_rows(Some(&valid));
+        assert!(rows[0].value.contains("1 region(s) named"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Neutral);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+
+        // Blank/duplicate labels and empty/duplicate/unsorted ids
+        // each make the region list UNAVAILABLE; the recorded
+        // unavailable reason still renders.
+        for regions in [
+            vec![region("  ", vec![0, 1])],
+            vec![
+                region("fixed support edge · face_1", vec![0, 1]),
+                region("fixed support edge · face_1", vec![2]),
+            ],
+            vec![region("fixed support edge · face_1", Vec::new())],
+            vec![region("fixed support edge · face_1", vec![1, 1])],
+            vec![region("fixed support edge · face_1", vec![2, 1])],
+        ] {
+            let naming = SingularRegionNaming {
+                regions,
+                unavailable: valid.unavailable.clone(),
+            };
+            let rows = singular_region_naming_rows(Some(&naming));
+            assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+            assert_eq!(rows[0].tone, RowTone::Warning, "{rows:?}");
+            assert!(
+                rows[1].value.contains("re-entrant/sharp-corner"),
+                "{rows:?}"
+            );
+        }
+
+        // No unavailable reasons recorded: the regions still render,
+        // but an explicit UNAVAILABLE row replaces the implication
+        // that every naming succeeded.
+        let naming = SingularRegionNaming {
+            regions: valid.regions.clone(),
+            unavailable: Vec::new(),
+        };
+        let rows = singular_region_naming_rows(Some(&naming));
+        assert!(rows[0].value.contains("1 region(s) named"), "{rows:?}");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert_eq!(rows[1].tone, RowTone::Warning);
+
+        // Blank and duplicated reasons render UNAVAILABLE, never a
+        // blank row or the same reason twice as fact.
+        for unavailable in [
+            vec![" ".to_string()],
+            vec![
+                "re-entrant/sharp-corner regions UNAVAILABLE".to_string(),
+                "re-entrant/sharp-corner regions UNAVAILABLE".to_string(),
+            ],
+        ] {
+            let naming = SingularRegionNaming {
+                regions: valid.regions.clone(),
+                unavailable,
+            };
+            let rows = singular_region_naming_rows(Some(&naming));
+            assert!(rows[0].value.contains("1 region(s) named"), "{rows:?}");
+            assert!(
+                rows[1..].iter().any(|r| r.value.starts_with("UNAVAILABLE")),
+                "{rows:?}"
+            );
+            assert!(rows.iter().all(|r| !r.value.trim().is_empty()), "{rows:?}");
+        }
     }
 
     fn mesh_provenance_fixture() -> blackbird_structures::mesh_provenance::MeshProvenance {
@@ -6988,7 +7710,11 @@ mod tests {
 
     #[test]
     fn peak_stress_growth_insufficient_data_is_plain_and_not_settled() {
-        let growth = peak_assessment(PeakStressGrowth::InsufficientData, Vec::new());
+        // Non-monotonic sequence: insufficient data, changes shown.
+        let growth = peak_assessment(
+            PeakStressGrowth::InsufficientData,
+            vec![30.0, -15.384_615_384_615_385],
+        );
         let rows = peak_stress_growth_rows(Some(&growth), &[]);
         assert!(rows[0].value.starts_with("INSUFFICIENT DATA"), "{rows:?}");
         assert!(
@@ -6998,20 +7724,35 @@ mod tests {
             "{rows:?}"
         );
         assert_eq!(rows[0].tone, RowTone::Neutral);
+        assert_eq!(rows[2].value, "+30.00%, -15.38%", "{rows:?}");
+
+        // Fewer than two levels: no refinement step recorded.
+        let mut growth = peak_assessment(PeakStressGrowth::InsufficientData, Vec::new());
+        growth.levels = 1;
+        let rows = peak_stress_growth_rows(Some(&growth), &[]);
+        assert!(rows[0].value.starts_with("INSUFFICIENT DATA"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Neutral);
         assert!(rows[2].value.contains("unavailable"), "{rows:?}");
+        assert_eq!(rows[2].tone, RowTone::Neutral);
     }
 
     #[test]
     fn peak_stress_growth_per_level_peak_and_legacy_unavailable() {
         let growth = peak_assessment(
             PeakStressGrowth::GrowingWithoutBoundSuspected,
-            vec![30.0, 26.92],
+            vec![
+                (130.0e6 - 100.0e6) / 100.0e6 * 100.0,
+                (165.0e6 - 130.0e6) / 130.0e6 * 100.0,
+            ],
         );
-        let levels = vec![
+        let mut levels = vec![
             peak_level("coarse", 100.0e6, Some(7), Some([0.01, 0.002, -0.001])),
             peak_level("medium", 130.0e6, Some(9), None),
             peak_level("fine", 165.0e6, None, None),
         ];
+        for (level, count) in levels.iter_mut().zip([500, 4_000, 32_000]) {
+            level.element_count = count;
+        }
         let rows = peak_stress_growth_rows(Some(&growth), &levels);
         let peaks: Vec<&DisplayRow> = rows
             .iter()
@@ -7038,6 +7779,236 @@ mod tests {
         );
         assert!(peaks[2].value.contains("not guessed"), "{peaks:?}");
         assert_eq!(peaks[2].tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn peak_stress_growth_inconsistent_recorded_assessment_unavailable() {
+        // Growing/settling below three levels.
+        for classification in [
+            PeakStressGrowth::GrowingWithoutBoundSuspected,
+            PeakStressGrowth::Settling,
+        ] {
+            let mut growth = peak_assessment(classification, vec![30.0]);
+            growth.levels = 2;
+            let rows = peak_stress_growth_rows(Some(&growth), &[]);
+            assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+            assert_eq!(rows[0].tone, RowTone::Warning, "{rows:?}");
+            // The recorded change itself still renders.
+            assert_eq!(rows[2].value, "+30.00%", "{rows:?}");
+        }
+
+        // Change count not matching the assessed levels, and
+        // impossible change values: verdict and changes both
+        // UNAVAILABLE, never NaN/inf as a figure.
+        for changes in [
+            Vec::new(),
+            vec![30.0],
+            vec![f64::NAN, 10.0],
+            vec![30.0, -150.0],
+        ] {
+            let growth = peak_assessment(PeakStressGrowth::InsufficientData, changes);
+            let rows = peak_stress_growth_rows(Some(&growth), &[]);
+            assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+            assert_eq!(rows[0].tone, RowTone::Warning, "{rows:?}");
+            assert!(rows[2].value.starts_with("UNAVAILABLE"), "{rows:?}");
+            assert_eq!(rows[2].tone, RowTone::Warning, "{rows:?}");
+            assert!(
+                rows.iter()
+                    .all(|r| !r.value.contains("NaN") && !r.value.contains("inf%")),
+                "{rows:?}"
+            );
+        }
+
+        // A positive-infinity change is the producer's own overflow
+        // on an extreme peak ratio: the figure is UNAVAILABLE but
+        // the growing verdict is not thereby falsified.
+        let growth = peak_assessment(
+            PeakStressGrowth::GrowingWithoutBoundSuspected,
+            vec![30.0, f64::INFINITY],
+        );
+        let rows = peak_stress_growth_rows(Some(&growth), &[]);
+        assert!(
+            rows[0].value.starts_with("GROWING WITHOUT BOUND SUSPECTED"),
+            "{rows:?}"
+        );
+        assert!(rows[2].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(!rows[2].value.contains("inf"), "{rows:?}");
+
+        // Labels the recorded changes cannot produce: growing with
+        // decaying/immaterial increments, settling with
+        // non-decaying growth or a mixed-sign sequence.
+        for (classification, changes) in [
+            (
+                PeakStressGrowth::GrowingWithoutBoundSuspected,
+                vec![30.0, 4.5],
+            ),
+            (
+                PeakStressGrowth::GrowingWithoutBoundSuspected,
+                vec![30.0, 0.5],
+            ),
+            (PeakStressGrowth::Settling, vec![30.0, 26.92]),
+            (PeakStressGrowth::Settling, vec![30.0, -5.0]),
+            (PeakStressGrowth::Settling, vec![-5.0, 30.0]),
+        ] {
+            let growth = peak_assessment(classification, changes);
+            let rows = peak_stress_growth_rows(Some(&growth), &[]);
+            assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+            assert_eq!(rows[0].tone, RowTone::Warning, "{rows:?}");
+            // The recorded changes themselves still render.
+            assert_eq!(rows[2].tone, RowTone::Neutral, "{rows:?}");
+        }
+
+        // Insufficient data beside growing-looking changes stays
+        // valid without the full sequence: non-refining element
+        // counts, invisible in the changes, also produce it.
+        let growth = peak_assessment(PeakStressGrowth::InsufficientData, vec![30.0, 26.92]);
+        let rows = peak_stress_growth_rows(Some(&growth), &[]);
+        assert!(rows[0].value.starts_with("INSUFFICIENT DATA"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Neutral, "{rows:?}");
+
+        // Blank reason/note render UNAVAILABLE, verdict unaffected.
+        let mut growth = peak_assessment(PeakStressGrowth::Settling, vec![10.0, 4.545_454_5]);
+        growth.reason = " ".into();
+        growth.note = String::new();
+        let rows = peak_stress_growth_rows(Some(&growth), &[]);
+        assert!(rows[0].value.starts_with("SETTLING"), "{rows:?}");
+        assert!(rows[3].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[4].value.starts_with("UNAVAILABLE"), "{rows:?}");
+    }
+
+    #[test]
+    fn peak_stress_growth_full_sequence_cross_checked_against_levels() {
+        let refining_levels = |peaks: [f64; 3]| {
+            let mut levels = vec![
+                peak_level("coarse", peaks[0], Some(7), Some([0.01, 0.0, 0.0])),
+                peak_level("medium", peaks[1], Some(9), Some([0.01, 0.0, 0.0])),
+                peak_level("fine", peaks[2], Some(11), Some([0.01, 0.0, 0.0])),
+            ];
+            for (level, count) in levels.iter_mut().zip([500, 4_000, 32_000]) {
+                level.element_count = count;
+            }
+            levels
+        };
+        let exact_changes = |peaks: [f64; 3]| {
+            vec![
+                (peaks[1] - peaks[0]) / peaks[0] * 100.0,
+                (peaks[2] - peaks[1]) / peaks[1] * 100.0,
+            ]
+        };
+
+        // Valid full sequence renders exactly as before.
+        let peaks = [100.0e6, 130.0e6, 165.0e6];
+        let growth = peak_assessment(
+            PeakStressGrowth::GrowingWithoutBoundSuspected,
+            exact_changes(peaks),
+        );
+        let rows = peak_stress_growth_rows(Some(&growth), &refining_levels(peaks));
+        assert!(
+            rows[0].value.starts_with("GROWING WITHOUT BOUND SUSPECTED"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[2].value, "+30.00%, +26.92%", "{rows:?}");
+
+        // Classification the level peaks/counts cannot produce:
+        // settling recorded over a growing sequence, and growing
+        // recorded over non-refining element counts.
+        let growth = peak_assessment(PeakStressGrowth::Settling, exact_changes(peaks));
+        let rows = peak_stress_growth_rows(Some(&growth), &refining_levels(peaks));
+        assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        let mut flat_levels = refining_levels(peaks);
+        for level in &mut flat_levels {
+            level.element_count = 500;
+        }
+        let growth = peak_assessment(
+            PeakStressGrowth::GrowingWithoutBoundSuspected,
+            exact_changes(peaks),
+        );
+        let rows = peak_stress_growth_rows(Some(&growth), &flat_levels);
+        assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+
+        // Recorded changes that do not match the level peaks: the
+        // changes row is UNAVAILABLE, the verdict (supported by the
+        // peaks themselves) still renders.
+        let growth = peak_assessment(
+            PeakStressGrowth::GrowingWithoutBoundSuspected,
+            vec![30.0, 10.0],
+        );
+        let rows = peak_stress_growth_rows(Some(&growth), &refining_levels(peaks));
+        assert!(
+            rows[0].value.starts_with("GROWING WITHOUT BOUND SUSPECTED"),
+            "{rows:?}"
+        );
+        assert!(rows[2].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert_eq!(rows[2].tone, RowTone::Warning, "{rows:?}");
+
+        // An assessed level the producer would have refused (zero
+        // element count, blank label) falsifies the verdict.
+        for mutate in [
+            (|levels: &mut Vec<MeshStudyLevelResult>| levels[1].element_count = 0)
+                as fn(&mut Vec<MeshStudyLevelResult>),
+            |levels: &mut Vec<MeshStudyLevelResult>| levels[1].label = " ".into(),
+        ] {
+            let mut levels = refining_levels(peaks);
+            mutate(&mut levels);
+            let growth = peak_assessment(
+                PeakStressGrowth::GrowingWithoutBoundSuspected,
+                exact_changes(peaks),
+            );
+            let rows = peak_stress_growth_rows(Some(&growth), &levels);
+            assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn peak_stress_growth_per_level_inconsistent_peak_and_centroid() {
+        let growth = peak_assessment(PeakStressGrowth::InsufficientData, vec![30.0, 26.92]);
+        // Non-positive and non-finite peaks: no figure as fact,
+        // warning tone even with a recorded location, never NaN.
+        for peak in [0.0, -5.0e6, f64::NAN, f64::INFINITY] {
+            let levels = vec![peak_level("fine", peak, Some(42), Some([0.01, 0.0, 0.0]))];
+            let rows = peak_stress_growth_rows(Some(&growth), &levels);
+            let peak_row = rows.last().unwrap();
+            assert!(
+                peak_row.value.contains("UNAVAILABLE") || peak_row.value.contains("unavailable"),
+                "{peak_row:?}"
+            );
+            assert_eq!(peak_row.tone, RowTone::Warning, "{peak_row:?}");
+            assert!(
+                !peak_row.value.contains("NaN") && !peak_row.value.contains("inf"),
+                "{peak_row:?}"
+            );
+            // The recorded location still renders.
+            assert!(peak_row.value.contains("on element 42"), "{peak_row:?}");
+        }
+
+        // A recorded non-finite centroid is not "not recorded": it
+        // renders UNAVAILABLE as recorded, with the peak figure
+        // still shown.
+        let levels = vec![peak_level(
+            "fine",
+            165.0e6,
+            Some(42),
+            Some([f64::NAN, 0.0, 0.0]),
+        )];
+        let rows = peak_stress_growth_rows(Some(&growth), &levels);
+        let peak_row = rows.last().unwrap();
+        assert!(peak_row.value.contains("165.000 MPa"), "{peak_row:?}");
+        assert!(
+            peak_row.value.contains("centroid UNAVAILABLE — recorded"),
+            "{peak_row:?}"
+        );
+        assert!(!peak_row.value.contains("not recorded"), "{peak_row:?}");
+        assert!(!peak_row.value.contains("NaN"), "{peak_row:?}");
+        assert_eq!(peak_row.tone, RowTone::Warning, "{peak_row:?}");
+
+        // Blank level label: named as blank, warning tone, peak
+        // figure still shown.
+        let levels = vec![peak_level(" ", 165.0e6, Some(42), Some([0.01, 0.0, 0.0]))];
+        let rows = peak_stress_growth_rows(Some(&growth), &levels);
+        let peak_row = rows.last().unwrap();
+        assert_eq!(peak_row.label, "Peak · (blank level label recorded)");
+        assert!(peak_row.value.contains("165.000 MPa"), "{peak_row:?}");
+        assert_eq!(peak_row.tone, RowTone::Warning, "{peak_row:?}");
     }
 
     fn convergence_report(
