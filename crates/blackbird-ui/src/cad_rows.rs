@@ -3379,21 +3379,65 @@ pub fn failure_summary_rows(report: Option<&FailureReport>) -> Vec<DisplayRow> {
 }
 /// Face-binding audit rows (PLAN_55 P1 / PLAN_12H §11) from the
 /// [`FaceMeshBinding`] records embedded in loaded workflow results,
-/// read as recorded — nothing is recomputed or re-associated here.
-/// `None` (nothing loaded) is a single UNAVAILABLE row and assumes
-/// no binding; an empty list says explicitly that no bindings were
+/// read as recorded — nothing is re-associated here. `None`
+/// (nothing loaded) is a single UNAVAILABLE row and assumes no
+/// binding; an empty list says explicitly that no bindings were
 /// recorded, so the CAD-face → mesh-surface association behind
 /// supports/loads is unverified (that alone does not invalidate the
-/// solve). Otherwise a summary row (count, minimum finite
-/// confidence and its kernel face) precedes one row per binding,
-/// sorted by kernel face id then surface group. The 0.5 confidence
-/// warning threshold is display-only: it colours the summary and
-/// the binding row, it is not a solve verdict and gates nothing.
-/// A duplicate kernel face id or surface group is named in a
-/// warning row as an ambiguous association. Non-finite numeric
-/// fields render unavailable, never as NaN/inf; a missing score
-/// margin or tolerance says so, with the single-candidate reason
-/// claimed only when at most one candidate was considered.
+/// solve). Otherwise a summary row (count, minimum confidence and
+/// its kernel face) precedes one row per binding, sorted by kernel
+/// face id then surface group. The 0.5 confidence warning
+/// threshold is display-only: it colours the summary and the
+/// binding row, it is not a solve verdict and gates nothing. A
+/// duplicate kernel face id or surface group is named in a warning
+/// row as an ambiguous association. A missing score margin or
+/// tolerance says so, with the single-candidate reason claimed
+/// only when exactly one candidate was considered.
+///
+/// The producer (`map_cad_faces_to_surface_mapping`, persisted by
+/// the workflow as the mapping's values) guarantees: a non-zero
+/// node count (a group with no nodes is refused); a finite
+/// non-negative area relative error below 1 (`|A_cad - A_mesh| /
+/// max(A_cad, A_mesh)` over positive areas) and a finite
+/// non-negative centroid error; a confidence in `[0, 1]`; at
+/// least one candidate considered (a legacy record's defaulted
+/// `candidates_considered` of 0 is not a measurement, so it
+/// renders UNAVAILABLE rather than as a zero or a single
+/// candidate); a score margin only when at least two candidates
+/// were considered, finite, positive and at most 1.01 (a
+/// candidate score is its area relative error, at most the area
+/// tolerance of at most 1, plus at most 0.01 of centroid term);
+/// and one tolerance policy shared by every binding of a mapping.
+/// When a tolerance is recorded it additionally guarantees the
+/// policy ranges the producer validates (area relative tolerance
+/// and ambiguity score gap in `(0, 1]`, centroid tolerance finite
+/// and positive), errors at or below that policy (only matches
+/// within tolerance are bound), a confidence that is exactly
+/// `clamp(1 - 0.5 * area_rel_error / area_rel_tol - 0.5 *
+/// centroid_error_m / centroid_tol_m, 0, 1)` over the recorded
+/// errors (serde round-trips `f64` exactly, so equality is the
+/// right check), a missing margin exactly when one candidate was
+/// considered, and a recorded margin at or above the ambiguity
+/// score gap (closer candidates are refused as ambiguous) and at
+/// most `area_rel_tol + 0.01`. A legacy record with no tolerance
+/// keeps rendering its recorded figures under the universal
+/// ranges above; without the policy its confidence and
+/// margin/candidate relation cannot be recomputed, so they are
+/// not guarded beyond those ranges. A recorded binding breaking
+/// these invariants — a hand-edited or corrupted results file —
+/// renders its row UNAVAILABLE with a warning tone and no figures
+/// as fact, and the summary minimum confidence, which derives
+/// from every binding, renders UNAVAILABLE likewise, while
+/// unaffected binding rows still render; no NaN/Inf is ever
+/// rendered as a number. Deliberately not guarded: the kernel
+/// face id's value and a blank surface-group name (neither is
+/// bounded by the producer), the recorded order (rows are sorted
+/// for display), duplicate kernel face ids or surface groups
+/// beyond the existing ambiguous-association warning row, and
+/// anything needing the mesh or CAD topology, which this
+/// formatter is not given (group existence, the node count
+/// against the mesh node set, and an upper bound on candidates
+/// considered).
 pub fn face_binding_rows(bindings: Option<&[FaceMeshBinding]>) -> Vec<DisplayRow> {
     let Some(bindings) = bindings else {
         return vec![row(
@@ -3418,8 +3462,84 @@ pub fn face_binding_rows(bindings: Option<&[FaceMeshBinding]>) -> Vec<DisplayRow
             .cmp(&b.kernel_face_id)
             .then_with(|| a.surface_group.cmp(&b.surface_group))
     });
-    // Minimum finite confidence; ties keep the first binding in
-    // sorted order (smallest kernel face id, then surface group).
+    // One mapping records one tolerance policy on every binding;
+    // a list mixing policies (or a recorded policy with a legacy
+    // none) was not produced as one mapping, and no binding in it
+    // can be singled out as the grafted one.
+    // Field-wise equality that also treats two NaN fields as the
+    // same recorded policy: a single binding, or several with
+    // identically non-finite policies, is inconsistent on its
+    // own terms, not for disagreeing with itself.
+    let same_policy = |a: &FaceMeshBinding, b: &FaceMeshBinding| match (a.tolerance, b.tolerance) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            let same = |u: f64, v: f64| u == v || (u.is_nan() && v.is_nan());
+            same(x.area_rel_tol, y.area_rel_tol)
+                && same(x.centroid_tol_m, y.centroid_tol_m)
+                && same(x.ambiguity_score_gap, y.ambiguity_score_gap)
+        }
+        _ => false,
+    };
+    let policy_uniform = sorted
+        .iter()
+        .all(|binding| same_policy(binding, sorted[0]));
+    // The producer invariants from the doc comment. A negative
+    // zero is sign-negative and never recorded: the errors are an
+    // absolute ratio and a distance, and the confidence is a
+    // clamped subtraction that yields +0 at the tolerance limit.
+    let binding_consistent = |binding: &FaceMeshBinding| {
+        let universal = binding.node_count > 0
+            && binding.area_rel_error.is_finite()
+            && !binding.area_rel_error.is_sign_negative()
+            && binding.area_rel_error < 1.0
+            && binding.centroid_error_m.is_finite()
+            && !binding.centroid_error_m.is_sign_negative()
+            && binding.confidence.is_finite()
+            && !binding.confidence.is_sign_negative()
+            && binding.confidence <= 1.0
+            && binding.candidates_considered >= 1
+            && binding.score_margin.is_none_or(|margin| {
+                binding.candidates_considered >= 2
+                    && margin.is_finite()
+                    && margin > 0.0
+                    && margin <= 1.01
+            });
+        if !universal {
+            return false;
+        }
+        match binding.tolerance {
+            None => true,
+            Some(tol) => {
+                let policy_valid = tol.area_rel_tol.is_finite()
+                    && tol.area_rel_tol > 0.0
+                    && tol.area_rel_tol <= 1.0
+                    && tol.centroid_tol_m.is_finite()
+                    && tol.centroid_tol_m > 0.0
+                    && tol.ambiguity_score_gap.is_finite()
+                    && tol.ambiguity_score_gap > 0.0
+                    && tol.ambiguity_score_gap <= 1.0;
+                if !policy_valid {
+                    return false;
+                }
+                let normalized = 0.5 * (binding.area_rel_error / tol.area_rel_tol)
+                    + 0.5 * (binding.centroid_error_m / tol.centroid_tol_m);
+                let confidence = (1.0 - normalized).clamp(0.0, 1.0);
+                binding.area_rel_error <= tol.area_rel_tol
+                    && binding.centroid_error_m <= tol.centroid_tol_m
+                    && binding.confidence == confidence
+                    && (binding.candidates_considered == 1) == binding.score_margin.is_none()
+                    && binding.score_margin.is_none_or(|margin| {
+                        margin >= tol.ambiguity_score_gap && margin <= tol.area_rel_tol + 0.01
+                    })
+            }
+        }
+    };
+    let all_consistent = policy_uniform && sorted.iter().all(|binding| binding_consistent(binding));
+    // Minimum confidence; ties keep the first binding in sorted
+    // order (smallest kernel face id, then surface group). Only
+    // shown when every binding is consistent: the minimum derives
+    // from all of them, so one inconsistent confidence falsifies
+    // it even when the rest are sound.
     let mut min_confidence: Option<&FaceMeshBinding> = None;
     for binding in &sorted {
         if binding.confidence.is_finite()
@@ -3428,8 +3548,8 @@ pub fn face_binding_rows(bindings: Option<&[FaceMeshBinding]>) -> Vec<DisplayRow
             min_confidence = Some(binding);
         }
     }
-    let mut rows = vec![match min_confidence {
-        Some(min) => row(
+    let mut rows = vec![match (all_consistent, min_confidence) {
+        (true, Some(min)) => row(
             "Face bindings",
             format!(
                 "{} binding(s); minimum confidence {:.3} on kernel face {}{}",
@@ -3448,13 +3568,13 @@ pub fn face_binding_rows(bindings: Option<&[FaceMeshBinding]>) -> Vec<DisplayRow
                 RowTone::Neutral
             },
         ),
-        None => row(
+        _ => row(
             "Face bindings",
-            format!(
-                "{} binding(s); minimum confidence unavailable \
-                 (non-finite value recorded on every binding)",
-                sorted.len()
-            ),
+            "UNAVAILABLE — recorded face bindings are inconsistent \
+             (a binding breaks the producer invariants for its node \
+             count, errors, confidence, candidates, score margin or \
+             tolerance policy, or the bindings do not share one \
+             tolerance policy); no minimum confidence is shown as fact.",
             RowTone::Warning,
         ),
     }];
@@ -3525,9 +3645,34 @@ pub fn face_binding_rows(bindings: Option<&[FaceMeshBinding]>) -> Vec<DisplayRow
         }
     };
     for binding in &sorted {
+        if !policy_uniform || !binding_consistent(binding) {
+            rows.push(row(
+                format!(
+                    "Face F{} → {}",
+                    binding.kernel_face_id, binding.surface_group
+                ),
+                if policy_uniform {
+                    "UNAVAILABLE — recorded binding is inconsistent \
+                     (its node count is zero, an error, confidence, \
+                     score margin or tolerance value is non-finite or \
+                     outside its producer range, its errors exceed \
+                     the recorded tolerance, its confidence does not \
+                     follow from its recorded errors and tolerance, \
+                     or its candidates and score margin do not \
+                     agree); no figures are shown as fact."
+                } else {
+                    "UNAVAILABLE — recorded bindings do not share one \
+                     tolerance policy, so this binding was not \
+                     produced as part of one mapping with the rest; \
+                     no figures are shown as fact."
+                },
+                RowTone::Warning,
+            ));
+            continue;
+        }
         let score_margin = match binding.score_margin {
             Some(margin) => decimal(margin),
-            None if binding.candidates_considered <= 1 => {
+            None if binding.candidates_considered == 1 => {
                 "unavailable (single candidate within tolerance)".to_string()
             }
             None => "unavailable (none recorded)".to_string(),
@@ -3541,19 +3686,7 @@ pub fn face_binding_rows(bindings: Option<&[FaceMeshBinding]>) -> Vec<DisplayRow
             ),
             None => "tolerance unavailable (legacy record)".to_string(),
         };
-        let non_finite = !binding.area_rel_error.is_finite()
-            || !binding.centroid_error_m.is_finite()
-            || !binding.confidence.is_finite()
-            || binding
-                .score_margin
-                .is_some_and(|margin| !margin.is_finite())
-            || binding.tolerance.is_some_and(|tol| {
-                !tol.area_rel_tol.is_finite()
-                    || !tol.centroid_tol_m.is_finite()
-                    || !tol.ambiguity_score_gap.is_finite()
-            });
-        let tone = if non_finite
-            || binding.confidence < 0.5
+        let tone = if binding.confidence < 0.5
             || duplicate_faces.contains(&binding.kernel_face_id)
             || duplicate_groups.contains(binding.surface_group.as_str())
         {
@@ -9632,19 +9765,29 @@ mod tests {
         assert_eq!(verdict.tone, RowTone::Neutral);
     }
 
+    // Producer-consistent binding under the tolerance policy
+    // (area rel tol 0.05, centroid tol 0.001 m, ambiguity gap
+    // 0.05): the confidence is the producer's exact
+    // `clamp(1 - 0.5 * area_rel_error / 0.05 - 0.5 *
+    // centroid_error_m / 0.001, 0, 1)`, so callers pick errors
+    // and get the confidence the producer would record. The
+    // margin 0.055 is at/above the 0.05 gap and at/below
+    // 0.05 + 0.01, with 3 candidates considered.
     fn face_binding(
         kernel_face_id: usize,
         surface_group: &str,
-        confidence: f64,
+        area_rel_error: f64,
+        centroid_error_m: f64,
     ) -> FaceMeshBinding {
+        let normalized = 0.5 * (area_rel_error / 0.05) + 0.5 * (centroid_error_m / 0.001);
         FaceMeshBinding {
             kernel_face_id,
             surface_group: surface_group.to_string(),
             node_count: 42,
-            area_rel_error: 0.0125,
-            centroid_error_m: 0.000_25,
-            confidence,
-            score_margin: Some(0.125),
+            area_rel_error,
+            centroid_error_m,
+            confidence: (1.0 - normalized).clamp(0.0, 1.0),
+            score_margin: Some(0.055),
             candidates_considered: 3,
             tolerance: Some(blackbird_structures::FaceAssociationTolerance {
                 area_rel_tol: 0.05,
@@ -9689,22 +9832,25 @@ mod tests {
 
     #[test]
     fn face_binding_sorted_rows_and_min_confidence_summary() {
-        // Hand-computed: area error 0.0125 = 1.25%, centroid error
-        // 0.00025 m = 0.2500 mm, tolerance 0.05 = 5.00% / 0.001 m =
-        // 1.0000 mm. Input is out of order; rows sort by kernel face
-        // id, and the minimum confidence is face 7's 0.420, below
-        // the 0.500 display-only warning threshold.
+        // Hand-computed producer confidences under the helper
+        // policy: face 7 errors 0.03 / 0.0006 m give
+        // 1 - 0.5*0.6 - 0.5*0.6 = 0.400, face 3 errors
+        // 0.005 / 0.0001 m give 1 - 0.5*0.1 - 0.5*0.1 = 0.900,
+        // face 5 errors 0.0125 / 0.00025 m give 0.750. Input is
+        // out of order; rows sort by kernel face id, and the
+        // minimum confidence is face 7's 0.400, below the 0.500
+        // display-only warning threshold.
         let bindings = vec![
-            face_binding(7, "face_7", 0.42),
-            face_binding(3, "face_3", 0.9),
-            face_binding(5, "face_5", 0.75),
+            face_binding(7, "face_7", 0.03, 0.000_6),
+            face_binding(3, "face_3", 0.005, 0.000_1),
+            face_binding(5, "face_5", 0.0125, 0.000_25),
         ];
         let rows = face_binding_rows(Some(&bindings));
         assert_eq!(rows.len(), 4, "{rows:?}");
         assert_eq!(rows[0].label, "Face bindings");
         assert_eq!(
             rows[0].value,
-            "3 binding(s); minimum confidence 0.420 on kernel face 7 — \
+            "3 binding(s); minimum confidence 0.400 on kernel face 7 — \
              below the 0.500 display-only warning threshold"
         );
         assert_eq!(rows[0].tone, RowTone::Warning);
@@ -9715,9 +9861,9 @@ mod tests {
         );
         assert_eq!(
             rows[1].value,
-            "42 nodes, area rel error 1.25%, centroid error 0.2500 mm \
-             (2.500e-4 m), confidence 0.900, 3 candidate(s) considered, \
-             score margin 0.125, tolerance area rel tol 5.00%, centroid \
+            "42 nodes, area rel error 0.50%, centroid error 0.1000 mm \
+             (1.000e-4 m), confidence 0.900, 3 candidate(s) considered, \
+             score margin 0.055, tolerance area rel tol 5.00%, centroid \
              tol 1.0000 mm (1.000e-3 m), ambiguity score gap 0.050"
         );
         assert_eq!(rows[1].tone, RowTone::Neutral);
@@ -9735,7 +9881,8 @@ mod tests {
 
     #[test]
     fn face_binding_nonfinite_fields_render_unavailable_never_nan_inf() {
-        let mut binding = face_binding(3, "face_3", f64::NAN);
+        let mut binding = face_binding(3, "face_3", 0.0125, 0.000_25);
+        binding.confidence = f64::NAN;
         binding.area_rel_error = f64::NAN;
         binding.centroid_error_m = f64::INFINITY;
         binding.score_margin = Some(f64::NEG_INFINITY);
@@ -9746,23 +9893,19 @@ mod tests {
         });
         let rows = face_binding_rows(Some(&[binding]));
         assert_eq!(rows.len(), 2, "{rows:?}");
-        // No finite confidence exists, so no minimum is invented.
-        assert_eq!(
-            rows[0].value,
-            "1 binding(s); minimum confidence unavailable (non-finite \
-             value recorded on every binding)"
+        // The summary minimum and the binding row both render
+        // UNAVAILABLE; no figure from the corrupt binding is
+        // shown as fact.
+        assert!(
+            rows[0].value.starts_with("UNAVAILABLE — recorded face bindings"),
+            "{rows:?}"
         );
         assert_eq!(rows[0].tone, RowTone::Warning);
-        assert_eq!(
-            rows[1].value,
-            "42 nodes, area rel error unavailable (non-finite value \
-             recorded), centroid error unavailable (non-finite value \
-             recorded), confidence unavailable (non-finite value \
-             recorded), 3 candidate(s) considered, score margin \
-             unavailable (non-finite value recorded), tolerance area \
-             rel tol unavailable (non-finite value recorded), centroid \
-             tol unavailable (non-finite value recorded), ambiguity \
-             score gap unavailable (non-finite value recorded)"
+        assert!(
+            rows[1]
+                .value
+                .starts_with("UNAVAILABLE — recorded binding is inconsistent"),
+            "{rows:?}"
         );
         assert_eq!(rows[1].tone, RowTone::Warning);
         let joined = rows
@@ -9779,9 +9922,9 @@ mod tests {
         // Kernel face 3 is bound twice and surface group face_a is
         // claimed by two faces; both duplicates are named.
         let bindings = vec![
-            face_binding(5, "face_a", 0.85),
-            face_binding(3, "face_b", 0.8),
-            face_binding(3, "face_a", 0.9),
+            face_binding(5, "face_a", 0.0075, 0.000_15),
+            face_binding(3, "face_b", 0.01, 0.000_2),
+            face_binding(3, "face_a", 0.005, 0.000_1),
         ];
         let rows = face_binding_rows(Some(&bindings));
         assert_eq!(rows.len(), 5, "{rows:?}");
@@ -9809,11 +9952,11 @@ mod tests {
         // margin may say so; face 5 considered four, so its missing
         // margin is only "none recorded". Neither carries a
         // tolerance record (legacy).
-        let mut single = face_binding(3, "face_3", 0.9);
+        let mut single = face_binding(3, "face_3", 0.005, 0.000_1);
         single.score_margin = None;
         single.candidates_considered = 1;
         single.tolerance = None;
-        let mut legacy = face_binding(5, "face_5", 0.8);
+        let mut legacy = face_binding(5, "face_5", 0.01, 0.000_2);
         legacy.score_margin = None;
         legacy.candidates_considered = 4;
         legacy.tolerance = None;
@@ -9840,6 +9983,291 @@ mod tests {
             !rows[2].value.contains("single candidate"),
             "single-candidate reason must not be claimed for 4 candidates: {rows:?}"
         );
+    }
+
+    #[test]
+    fn face_binding_inconsistent_binding_unavailable_sibling_still_renders() {
+        // Face 5's confidence 0.990 does not follow from its
+        // recorded errors (0.0125 / 0.00025 m under the helper
+        // policy give 0.750), so its row and the summary minimum
+        // render UNAVAILABLE, while face 3's sound row renders
+        // exactly as before.
+        let sound = face_binding(3, "face_3", 0.005, 0.000_1);
+        let mut tampered = face_binding(5, "face_5", 0.0125, 0.000_25);
+        tampered.confidence = 0.99;
+        let rows = face_binding_rows(Some(&[tampered, sound]));
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(
+            rows[0].value.starts_with("UNAVAILABLE — recorded face bindings"),
+            "{rows:?}"
+        );
+        assert_eq!(rows[0].tone, RowTone::Warning);
+        assert_eq!(
+            rows[1].value,
+            "42 nodes, area rel error 0.50%, centroid error 0.1000 mm \
+             (1.000e-4 m), confidence 0.900, 3 candidate(s) considered, \
+             score margin 0.055, tolerance area rel tol 5.00%, centroid \
+             tol 1.0000 mm (1.000e-3 m), ambiguity score gap 0.050"
+        );
+        assert_eq!(rows[1].tone, RowTone::Neutral);
+        assert_eq!(rows[2].label, "Face F5 → face_5");
+        assert!(
+            rows[2]
+                .value
+                .starts_with("UNAVAILABLE — recorded binding is inconsistent"),
+            "{rows:?}"
+        );
+        assert!(
+            !rows[2].value.contains("0.990"),
+            "tampered figure must not be shown as fact: {rows:?}"
+        );
+        assert_eq!(rows[2].tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn face_binding_producer_range_violations_render_unavailable() {
+        // Each mutation breaks one producer invariant of an
+        // otherwise sound binding; every one renders the summary
+        // and the binding row UNAVAILABLE with a warning tone.
+        type Mutation = Box<dyn Fn(&mut FaceMeshBinding)>;
+        let mutations: Vec<(&str, Mutation)> = vec![
+            ("zero node count", Box::new(|b| b.node_count = 0)),
+            (
+                "negative area error",
+                Box::new(|b| b.area_rel_error = -0.01),
+            ),
+            (
+                "negative-zero area error",
+                Box::new(|b| b.area_rel_error = -0.0),
+            ),
+            (
+                "area error at 1",
+                Box::new(|b| b.area_rel_error = 1.0),
+            ),
+            (
+                "area error above tolerance",
+                Box::new(|b| {
+                    b.area_rel_error = 0.06;
+                    b.confidence = 0.275;
+                }),
+            ),
+            (
+                "negative centroid error",
+                Box::new(|b| b.centroid_error_m = -0.000_1),
+            ),
+            (
+                "centroid error above tolerance",
+                Box::new(|b| {
+                    b.centroid_error_m = 0.002;
+                    b.confidence = -0.125;
+                }),
+            ),
+            (
+                "confidence above 1",
+                Box::new(|b| b.confidence = 1.5),
+            ),
+            (
+                "confidence below 0",
+                Box::new(|b| b.confidence = -0.1),
+            ),
+            (
+                "zero candidates",
+                Box::new(|b| b.candidates_considered = 0),
+            ),
+            (
+                "margin beside a single candidate",
+                Box::new(|b| b.candidates_considered = 1),
+            ),
+            (
+                "missing margin beside three candidates",
+                Box::new(|b| b.score_margin = None),
+            ),
+            (
+                "margin below ambiguity gap",
+                Box::new(|b| b.score_margin = Some(0.04)),
+            ),
+            (
+                "margin above area tolerance plus 0.01",
+                Box::new(|b| b.score_margin = Some(0.125)),
+            ),
+            (
+                "zero margin",
+                Box::new(|b| b.score_margin = Some(0.0)),
+            ),
+            (
+                "area tolerance zero",
+                Box::new(|b| b.tolerance.as_mut().unwrap().area_rel_tol = 0.0),
+            ),
+            (
+                "area tolerance above 1",
+                Box::new(|b| b.tolerance.as_mut().unwrap().area_rel_tol = 1.5),
+            ),
+            (
+                "centroid tolerance zero",
+                Box::new(|b| b.tolerance.as_mut().unwrap().centroid_tol_m = 0.0),
+            ),
+            (
+                "centroid tolerance negative",
+                Box::new(|b| b.tolerance.as_mut().unwrap().centroid_tol_m = -0.001),
+            ),
+            (
+                "ambiguity gap zero",
+                Box::new(|b| b.tolerance.as_mut().unwrap().ambiguity_score_gap = 0.0),
+            ),
+            (
+                "ambiguity gap above 1",
+                Box::new(|b| b.tolerance.as_mut().unwrap().ambiguity_score_gap = 1.5),
+            ),
+        ];
+        for (name, mutate) in mutations {
+            let mut binding = face_binding(3, "face_3", 0.0125, 0.000_25);
+            mutate(&mut binding);
+            let rows = face_binding_rows(Some(&[binding]));
+            assert_eq!(rows.len(), 2, "{name}: {rows:?}");
+            assert!(
+                rows[0].value.starts_with("UNAVAILABLE — recorded face bindings"),
+                "{name}: {rows:?}"
+            );
+            assert_eq!(rows[0].tone, RowTone::Warning, "{name}");
+            assert!(
+                rows[1]
+                    .value
+                    .starts_with("UNAVAILABLE — recorded binding is inconsistent"),
+                "{name}: {rows:?}"
+            );
+            assert_eq!(rows[1].tone, RowTone::Warning, "{name}");
+        }
+    }
+
+    #[test]
+    fn face_binding_legacy_universal_ranges_still_guarded() {
+        // Without a tolerance the exact confidence cannot be
+        // recomputed, but the universal ranges still apply: a
+        // legacy-shaped record with a confidence above 1, an
+        // impossible margin, or the serde-default candidate
+        // count of 0 renders UNAVAILABLE, never as fact and
+        // never as a single candidate.
+        let mut over_confident = face_binding(3, "face_3", 0.005, 0.000_1);
+        over_confident.tolerance = None;
+        over_confident.confidence = 1.5;
+        let mut impossible_margin = face_binding(3, "face_3", 0.005, 0.000_1);
+        impossible_margin.tolerance = None;
+        impossible_margin.score_margin = Some(2.0);
+        let legacy_default = FaceMeshBinding {
+            kernel_face_id: 3,
+            surface_group: "face_3".to_string(),
+            node_count: 42,
+            area_rel_error: 0.0,
+            centroid_error_m: 0.0,
+            confidence: 0.0,
+            score_margin: None,
+            candidates_considered: 0,
+            tolerance: None,
+        };
+        for binding in [over_confident, impossible_margin, legacy_default] {
+            let rows = face_binding_rows(Some(&[binding]));
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(
+                rows[0].value.starts_with("UNAVAILABLE — recorded face bindings"),
+                "{rows:?}"
+            );
+            assert!(
+                rows[1]
+                    .value
+                    .starts_with("UNAVAILABLE — recorded binding is inconsistent"),
+                "{rows:?}"
+            );
+            assert!(
+                !rows[1].value.contains("single candidate"),
+                "defaulted zero candidates is not a single candidate: {rows:?}"
+            );
+            assert_eq!(rows[1].tone, RowTone::Warning);
+        }
+    }
+
+    #[test]
+    fn face_binding_mixed_tolerance_policies_render_unavailable() {
+        // One mapping records one policy on every binding: two
+        // different policies, and a policy beside a legacy none,
+        // both render every binding row and the summary
+        // UNAVAILABLE, since no single binding can be singled
+        // out as the grafted one.
+        let sound = face_binding(3, "face_3", 0.005, 0.000_1);
+        let mut other_policy = face_binding(5, "face_5", 0.0125, 0.000_25);
+        other_policy.tolerance = Some(blackbird_structures::FaceAssociationTolerance {
+            area_rel_tol: 0.1,
+            centroid_tol_m: 0.002,
+            ambiguity_score_gap: 0.05,
+        });
+        // Keep the second binding consistent under its own
+        // policy: 1 - 0.5*(0.0125/0.1) - 0.5*(0.00025/0.002).
+        other_policy.confidence = 0.875;
+        let mut legacy = face_binding(5, "face_5", 0.01, 0.000_2);
+        legacy.score_margin = None;
+        legacy.candidates_considered = 4;
+        legacy.tolerance = None;
+        for bindings in [vec![sound.clone(), other_policy], vec![sound, legacy]] {
+            let rows = face_binding_rows(Some(&bindings));
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            assert!(
+                rows[0].value.starts_with("UNAVAILABLE — recorded face bindings"),
+                "{rows:?}"
+            );
+            assert_eq!(rows[0].tone, RowTone::Warning);
+            for binding_row in &rows[1..] {
+                assert!(
+                    binding_row
+                        .value
+                        .starts_with("UNAVAILABLE — recorded bindings do not share"),
+                    "{rows:?}"
+                );
+                assert_eq!(binding_row.tone, RowTone::Warning);
+            }
+        }
+    }
+
+    #[test]
+    fn face_binding_at_tolerance_limit_and_single_candidate_render() {
+        // Boundary-valid: errors exactly at the tolerance limit
+        // give confidence exactly 0, and a margin exactly at the
+        // ambiguity gap is accepted (only closer is refused).
+        let mut at_limit = face_binding(3, "face_3", 0.05, 0.001);
+        at_limit.score_margin = Some(0.05);
+        at_limit.candidates_considered = 2;
+        let rows = face_binding_rows(Some(&[at_limit]));
+        assert_eq!(
+            rows[0].value,
+            "1 binding(s); minimum confidence 0.000 on kernel face 3 — \
+             below the 0.500 display-only warning threshold"
+        );
+        assert_eq!(
+            rows[1].value,
+            "42 nodes, area rel error 5.00%, centroid error 1.0000 mm \
+             (1.000e-3 m), confidence 0.000, 2 candidate(s) considered, \
+             score margin 0.050, tolerance area rel tol 5.00%, centroid \
+             tol 1.0000 mm (1.000e-3 m), ambiguity score gap 0.050"
+        );
+        assert_eq!(rows[1].tone, RowTone::Warning);
+
+        // A current-producer single candidate: margin absent,
+        // tolerance recorded, perfect match confidence 1.
+        let mut single = face_binding(3, "face_3", 0.0, 0.0);
+        single.score_margin = None;
+        single.candidates_considered = 1;
+        let rows = face_binding_rows(Some(&[single]));
+        assert_eq!(
+            rows[0].value,
+            "1 binding(s); minimum confidence 1.000 on kernel face 3"
+        );
+        assert_eq!(rows[0].tone, RowTone::Neutral);
+        assert!(
+            rows[1].value.contains(
+                "1 candidate(s) considered, score margin unavailable \
+                 (single candidate within tolerance), tolerance area rel tol 5.00%"
+            ),
+            "{rows:?}"
+        );
+        assert_eq!(rows[1].tone, RowTone::Neutral);
     }
 
     fn run_receipt() -> StructReceipt {
