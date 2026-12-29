@@ -30,10 +30,10 @@ use blackbird_structures::assemble::ConstraintPreset;
 use blackbird_structures::mesh_provenance::CadFaceAssociation;
 use blackbird_structures::workflow::{AnalysisProvenance, EquilibriumReport};
 use blackbird_structures::{
-    AveragingPolicy, ConvergenceReport, ConvergenceStatus, FaceMeshBinding, FailureReport,
-    LabelledStressPeak, MeshQualityReport, MeshStudyLevelResult, MeshStudyReport, PeakStressGrowth,
-    PeakStressGrowthAssessment, SingularRegion, StressSingularitySummary, StructMesh,
-    StructReceipt, StructResults, StructScene, MESH_PROVENANCE_SCHEMA,
+    AveragingPolicy, ConvergenceReport, ConvergenceStatus, ElementKind, FaceMeshBinding,
+    FailureReport, LabelledStressPeak, MeshQualityReport, MeshStudyLevelResult, MeshStudyReport,
+    PeakStressGrowth, PeakStressGrowthAssessment, SingularRegion, StressSingularitySummary,
+    StructMesh, StructReceipt, StructResults, StructScene, MESH_PROVENANCE_SCHEMA,
     MESH_QUALITY_DEGENERATE_MEASURE_EPS,
 };
 
@@ -248,11 +248,14 @@ pub fn equilibrium_rows(report: Option<&EquilibriumReport>) -> Vec<DisplayRow> {
 /// Provenance rows: what produced the result. `None` is UNVERIFIED.
 /// A required hash (document/results/solver-scene) recorded blank or
 /// whitespace-only identifies nothing, so it renders UNAVAILABLE
-/// with a warning tone, never as a blank neutral fact; likewise a
-/// recorded mesh global size that is non-finite or non-positive is
-/// not a size and renders UNAVAILABLE in the mesh row (the recorded
-/// node/element counts, which are integers and carry no such
-/// suspicion, still render as recorded).
+/// with a warning tone, never as a blank neutral fact; the same
+/// holds for an optional hash (body/engineering-setup) recorded as
+/// `Some(blank)` — a hash was claimed but identifies nothing —
+/// while `None` (nothing recorded) keeps its existing text and
+/// tone. Likewise a recorded mesh global size that is non-finite
+/// or non-positive is not a size and renders UNAVAILABLE in the
+/// mesh row (the recorded node/element counts, which are integers
+/// and carry no such suspicion, still render as recorded).
 pub fn provenance_rows(provenance: Option<&AnalysisProvenance>) -> Vec<DisplayRow> {
     let Some(p) = provenance else {
         return vec![row(
@@ -273,23 +276,31 @@ pub fn provenance_rows(provenance: Option<&AnalysisProvenance>) -> Vec<DisplayRo
             row(label, short_hash(hash), RowTone::Neutral)
         }
     };
+    // Optional hash: `None` is nothing recorded and keeps its
+    // existing text/tone; `Some(blank)` claims a hash that
+    // identifies nothing, so it is UNAVAILABLE with a warning,
+    // like a blank required hash above.
+    let optional_hash_row = |label: &str, hash: Option<&str>, none_text: &str| match hash {
+        Some(hash) if hash.trim().is_empty() => row(
+            label,
+            "UNAVAILABLE — recorded hash is blank; identity/freshness \
+             cannot be checked from it.",
+            RowTone::Warning,
+        ),
+        Some(hash) => row(label, short_hash(hash), RowTone::Neutral),
+        None => row(label, none_text.to_string(), RowTone::Neutral),
+    };
     let mut rows = vec![
         hash_row("Document hash", &p.document_hash),
-        row(
+        optional_hash_row(
             "Body hash",
-            p.body_hash
-                .as_deref()
-                .map(short_hash)
-                .unwrap_or_else(|| "none reported by kernel".into()),
-            RowTone::Neutral,
+            p.body_hash.as_deref(),
+            "none reported by kernel",
         ),
-        row(
+        optional_hash_row(
             "Setup hash",
-            p.engineering_setup_hash
-                .as_deref()
-                .map(short_hash)
-                .unwrap_or_else(|| "unavailable (serialisation failed at run time)".into()),
-            RowTone::Neutral,
+            p.engineering_setup_hash.as_deref(),
+            "unavailable (serialisation failed at run time)",
         ),
         hash_row("Results hash", &p.results_hash),
         hash_row("Solver scene hash", &p.solver_scene_hash),
@@ -394,6 +405,31 @@ fn identity_text(value: Option<&str>) -> String {
 /// `Unavailable` says so explicitly and is never relabelled with a
 /// guessed face, and boundary elements are summarised by count, not
 /// listed one by one.
+///
+/// The producer (`mesh_provenance::MeshProvenance::from_mesh`)
+/// refuses a blank supplied identity string and an empty mesh, and
+/// derives every count from the mesh itself: kind counts cover only
+/// kinds present (non-blank known kind names, counts at least 1,
+/// summing to the element total), physical groups are unique by
+/// name with at least one element each and no more boundary than
+/// total elements, group element counts plus the untagged count
+/// sum to the element total, node/element set names are unique
+/// (map keys), and boundary elements are exactly the Tri3/Quad4
+/// elements (unique ids, count matching the tri3+quad4 kind
+/// counts, each naming a recorded physical group or none, with
+/// per-group boundary counts summing to at most the boundary
+/// total). A recorded record breaking those invariants — a
+/// hand-edited or corrupted file — renders each affected row
+/// UNAVAILABLE with a warning tone and no counts as fact, while
+/// unaffected rows still render. Two producer non-guarantees are
+/// deliberately not guarded: a physical group name may be blank
+/// (an element tagged `Some("")` forms such a group), and a named
+/// set's count may exceed the node/element total or its name be
+/// blank (set membership is not re-derived here). When the kind
+/// counts themselves are inconsistent the boundary row is also
+/// UNAVAILABLE, since its count cannot be reconciled against
+/// them. Sums are saturating so hand-edited huge counts cannot
+/// overflow.
 pub fn mesh_provenance_rows(
     provenance: Option<&blackbird_structures::mesh_provenance::MeshProvenance>,
 ) -> Vec<DisplayRow> {
@@ -406,14 +442,75 @@ pub fn mesh_provenance_rows(
             RowTone::Warning,
         )];
     };
-    let kinds = if p.element_counts_by_kind.is_empty() {
-        "no elements by kind reported".to_string()
-    } else {
-        p.element_counts_by_kind
+    let kinds_valid = !p.element_counts_by_kind.is_empty()
+        && p.element_counts_by_kind.iter().all(|(kind, count)| {
+            *count > 0
+                && matches!(
+                    kind.as_str(),
+                    "bar2" | "beam2" | "tri3" | "quad4" | "tet4" | "hex8"
+                )
+        })
+        && p.element_counts_by_kind
+            .values()
+            .fold(0_usize, |sum, count| sum.saturating_add(*count))
+            == p.element_count;
+    let group_names: BTreeSet<&str> = p
+        .physical_groups
+        .iter()
+        .map(|group| group.name.as_str())
+        .collect();
+    let groups_reconcile = p
+        .physical_groups
+        .iter()
+        .fold(0_usize, |sum, group| {
+            sum.saturating_add(group.element_count)
+        })
+        .saturating_add(p.untagged_element_count)
+        == p.element_count;
+    let groups_valid = groups_reconcile
+        && group_names.len() == p.physical_groups.len()
+        && p.physical_groups.iter().all(|group| {
+            group.element_count > 0 && group.boundary_element_count <= group.element_count
+        });
+    let duplicate_set_names =
+        |sets: &[blackbird_structures::mesh_provenance::NamedSetProvenance]| {
+            let mut seen = BTreeSet::new();
+            sets.iter().any(|set| !seen.insert(set.name.as_str()))
+        };
+    let boundary_kind_count = ["tri3", "quad4"].iter().fold(0_usize, |sum, kind| {
+        sum.saturating_add(p.element_counts_by_kind.get(*kind).copied().unwrap_or(0))
+    });
+    let group_boundary_sum = p.physical_groups.iter().fold(0_usize, |sum, group| {
+        sum.saturating_add(group.boundary_element_count)
+    });
+    let mut boundary_ids = BTreeSet::new();
+    let boundary_valid = kinds_valid
+        && !p
+            .boundary_elements
             .iter()
-            .map(|(kind, count)| format!("{kind}: {count}"))
-            .collect::<Vec<_>>()
-            .join(", ")
+            .any(|boundary| !boundary_ids.insert(boundary.element_id))
+        && p.boundary_elements
+            .iter()
+            .all(|boundary| matches!(boundary.kind, ElementKind::Tri3 | ElementKind::Quad4))
+        && p.boundary_elements.len() == boundary_kind_count
+        && group_boundary_sum <= p.boundary_elements.len()
+        && p.boundary_elements
+            .iter()
+            .all(|boundary| match &boundary.physical_group {
+                None => true,
+                Some(name) => group_names.contains(name.as_str()),
+            });
+    // A supplied-but-blank identity identifies nothing (the
+    // producer refuses it); `None` is nothing recorded and keeps
+    // its existing text and tone.
+    let identity_row = |label: &str, value: Option<&str>| match value {
+        Some(value) if value.trim().is_empty() => row(
+            label,
+            "UNAVAILABLE — recorded identity is blank; it identifies \
+             nothing and is not assumed.",
+            RowTone::Warning,
+        ),
+        _ => row(label, identity_text(value), RowTone::Neutral),
     };
     let named_sets = |sets: &[blackbird_structures::mesh_provenance::NamedSetProvenance]| {
         if sets.is_empty() {
@@ -442,116 +539,213 @@ pub fn mesh_provenance_rows(
                 RowTone::Warning
             },
         ),
+        identity_row("Source part", p.source_part_id.as_deref()),
+        identity_row("Geometry revision", p.geometry_revision.as_deref()),
+        match p.geometry_hash.as_deref() {
+            Some(hash) if hash.trim().is_empty() => row(
+                "Geometry hash",
+                "UNAVAILABLE — recorded hash is blank; identity/freshness \
+                 cannot be checked from it.",
+                RowTone::Warning,
+            ),
+            Some(hash) => row("Geometry hash", display_hash(hash), RowTone::Neutral),
+            None => row(
+                "Geometry hash",
+                "UNAVAILABLE — not recorded; not invented",
+                RowTone::Neutral,
+            ),
+        },
+        identity_row("Mesh revision", p.mesh_revision.as_deref()),
+        if p.mesh_hash.trim().is_empty() {
+            row(
+                "Mesh hash",
+                "UNAVAILABLE — recorded hash is blank; identity/freshness \
+                 cannot be checked from it.",
+                RowTone::Warning,
+            )
+        } else {
+            row("Mesh hash", display_hash(&p.mesh_hash), RowTone::Neutral)
+        },
+        if p.node_count == 0 || p.element_count == 0 {
+            row(
+                "Mesh",
+                "UNAVAILABLE — recorded node or element count is zero; \
+                 the producer refuses provenance for an empty mesh, so \
+                 this record is inconsistent and its counts are not \
+                 shown as fact.",
+                RowTone::Warning,
+            )
+        } else {
+            row(
+                "Mesh",
+                format!("{} nodes, {} elements", p.node_count, p.element_count),
+                RowTone::Neutral,
+            )
+        },
+        if kinds_valid {
+            row(
+                "Elements by kind",
+                p.element_counts_by_kind
+                    .iter()
+                    .map(|(kind, count)| format!("{kind}: {count}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                RowTone::Neutral,
+            )
+        } else {
+            row(
+                "Elements by kind",
+                "UNAVAILABLE — recorded element counts by kind do not \
+                 reconcile with the recorded element total (the kind \
+                 map is empty, a kind count is zero, a kind name is \
+                 blank or not a known element kind, or the kind \
+                 counts do not sum to the element total); inconsistent \
+                 record, kind breakdown not shown.",
+                RowTone::Warning,
+            )
+        },
+        if groups_valid {
+            row(
+                "Physical groups",
+                if p.physical_groups.is_empty() {
+                    "none recorded — no element traces to a physical group or CAD face".to_string()
+                } else {
+                    format!("{} recorded", p.physical_groups.len())
+                },
+                if p.physical_groups.is_empty() && p.element_count > 0 {
+                    RowTone::Warning
+                } else {
+                    RowTone::Neutral
+                },
+            )
+        } else {
+            row(
+                "Physical groups",
+                "UNAVAILABLE — recorded physical groups are inconsistent \
+                 (duplicate group names, a group with no elements, a \
+                 group with more boundary than total elements, or \
+                 group element counts plus the untagged count not \
+                 summing to the element total); per-group counts not \
+                 shown as fact.",
+                RowTone::Warning,
+            )
+        },
+    ];
+    if groups_valid {
+        for group in &p.physical_groups {
+            let (cad_face, tone) = match group.cad_face {
+                CadFaceAssociation::Known { kernel_face_id } => (
+                    format!("CAD face Known, kernel face id {kernel_face_id}"),
+                    RowTone::Neutral,
+                ),
+                CadFaceAssociation::Unavailable => (
+                    "CAD-face association UNAVAILABLE — not recorded, never \
+                     relabelled or guessed"
+                        .to_string(),
+                    RowTone::Warning,
+                ),
+            };
+            rows.push(row(
+                format!("Physical group · {}", group.name),
+                format!(
+                    "{} elements, {} boundary elements, {cad_face}",
+                    group.element_count, group.boundary_element_count
+                ),
+                tone,
+            ));
+        }
+    } else if !p.physical_groups.is_empty() {
+        rows.push(row(
+            "Physical group details",
+            "UNAVAILABLE — per-group element/boundary counts and \
+             CAD-face associations are not shown; the recorded \
+             physical groups are inconsistent (see above).",
+            RowTone::Warning,
+        ));
+    }
+    // The untagged share is shown only when it reconciles with
+    // the group counts and element total; a group inconsistency
+    // that still reconciles (e.g. duplicate names) does not by
+    // itself make the untagged count impossible.
+    rows.push(if groups_reconcile {
         row(
-            "Source part",
-            identity_text(p.source_part_id.as_deref()),
-            RowTone::Neutral,
-        ),
-        row(
-            "Geometry revision",
-            identity_text(p.geometry_revision.as_deref()),
-            RowTone::Neutral,
-        ),
-        row(
-            "Geometry hash",
-            p.geometry_hash
-                .as_deref()
-                .map(display_hash)
-                .unwrap_or_else(|| "UNAVAILABLE — not recorded; not invented".to_string()),
-            RowTone::Neutral,
-        ),
-        row(
-            "Mesh revision",
-            identity_text(p.mesh_revision.as_deref()),
-            RowTone::Neutral,
-        ),
-        row("Mesh hash", display_hash(&p.mesh_hash), RowTone::Neutral),
-        row(
-            "Mesh",
-            format!("{} nodes, {} elements", p.node_count, p.element_count),
-            RowTone::Neutral,
-        ),
-        row("Elements by kind", kinds, RowTone::Neutral),
-        row(
-            "Physical groups",
-            if p.physical_groups.is_empty() {
-                "none recorded — no element traces to a physical group or CAD face".to_string()
+            "Untagged elements",
+            format!(
+                "{} of {} elements carry no physical tag; they trace to no \
+                 group and no CAD face",
+                p.untagged_element_count, p.element_count
+            ),
+            if p.untagged_element_count > 0 {
+                RowTone::Warning
             } else {
-                format!("{} recorded", p.physical_groups.len())
+                RowTone::Ok
             },
-            if p.physical_groups.is_empty() && p.element_count > 0 {
+        )
+    } else {
+        row(
+            "Untagged elements",
+            "UNAVAILABLE — recorded untagged count does not reconcile \
+             with the recorded physical-group counts and element \
+             total; inconsistent record, untagged share not shown.",
+            RowTone::Warning,
+        )
+    });
+    for (label, sets) in [
+        ("Node sets", &p.node_sets),
+        ("Element sets", &p.element_sets),
+    ] {
+        rows.push(if duplicate_set_names(sets) {
+            row(
+                label,
+                "UNAVAILABLE — recorded set names are duplicated; the \
+                 producer records each set once, so this record is \
+                 inconsistent and its set counts are not shown.",
+                RowTone::Warning,
+            )
+        } else {
+            row(label, named_sets(sets), RowTone::Neutral)
+        });
+    }
+    if boundary_valid {
+        let boundary_known = p
+            .boundary_elements
+            .iter()
+            .filter(|b| matches!(b.cad_face, CadFaceAssociation::Known { .. }))
+            .count();
+        let boundary_unavailable = p.boundary_elements.len() - boundary_known;
+        rows.push(row(
+            "Boundary elements",
+            if p.boundary_elements.is_empty() {
+                "0 boundary elements recorded; none trace to a CAD face".to_string()
+            } else {
+                format!(
+                    "{} boundary elements: {boundary_known} trace to a Known CAD \
+                     face, {boundary_unavailable} with CAD-face association \
+                     UNAVAILABLE (not relabelled or guessed); individual \
+                     boundary elements not listed",
+                    p.boundary_elements.len()
+                )
+            },
+            if boundary_unavailable > 0 {
                 RowTone::Warning
             } else {
                 RowTone::Neutral
             },
-        ),
-    ];
-    for group in &p.physical_groups {
-        let (cad_face, tone) = match group.cad_face {
-            CadFaceAssociation::Known { kernel_face_id } => (
-                format!("CAD face Known, kernel face id {kernel_face_id}"),
-                RowTone::Neutral,
-            ),
-            CadFaceAssociation::Unavailable => (
-                "CAD-face association UNAVAILABLE — not recorded, never \
-                 relabelled or guessed"
-                    .to_string(),
-                RowTone::Warning,
-            ),
-        };
+        ));
+    } else {
         rows.push(row(
-            format!("Physical group · {}", group.name),
-            format!(
-                "{} elements, {} boundary elements, {cad_face}",
-                group.element_count, group.boundary_element_count
-            ),
-            tone,
+            "Boundary elements",
+            "UNAVAILABLE — recorded boundary elements are inconsistent \
+             (duplicate element ids, a boundary element that is not \
+             Tri3/Quad4, a boundary count not matching the recorded \
+             tri3+quad4 kind counts or kind counts that are \
+             themselves inconsistent, per-group boundary counts \
+             exceeding the boundary total, or a boundary element \
+             naming a physical group that is not recorded); \
+             boundary trace not shown as fact.",
+            RowTone::Warning,
         ));
     }
-    rows.push(row(
-        "Untagged elements",
-        format!(
-            "{} of {} elements carry no physical tag; they trace to no \
-             group and no CAD face",
-            p.untagged_element_count, p.element_count
-        ),
-        if p.untagged_element_count > 0 {
-            RowTone::Warning
-        } else {
-            RowTone::Ok
-        },
-    ));
-    rows.push(row("Node sets", named_sets(&p.node_sets), RowTone::Neutral));
-    rows.push(row(
-        "Element sets",
-        named_sets(&p.element_sets),
-        RowTone::Neutral,
-    ));
-    let boundary_known = p
-        .boundary_elements
-        .iter()
-        .filter(|b| matches!(b.cad_face, CadFaceAssociation::Known { .. }))
-        .count();
-    let boundary_unavailable = p.boundary_elements.len() - boundary_known;
-    rows.push(row(
-        "Boundary elements",
-        if p.boundary_elements.is_empty() {
-            "0 boundary elements recorded; none trace to a CAD face".to_string()
-        } else {
-            format!(
-                "{} boundary elements: {boundary_known} trace to a Known CAD \
-                 face, {boundary_unavailable} with CAD-face association \
-                 UNAVAILABLE (not relabelled or guessed); individual \
-                 boundary elements not listed",
-                p.boundary_elements.len()
-            )
-        },
-        if boundary_unavailable > 0 {
-            RowTone::Warning
-        } else {
-            RowTone::Neutral
-        },
-    ));
     rows
 }
 
@@ -3788,6 +3982,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn provenance_blank_optional_hashes_render_unavailable() {
+        let by_label = |rows: &[DisplayRow], label: &str| {
+            rows.iter()
+                .find(|r| r.label == label)
+                .unwrap_or_else(|| panic!("no {label} row in {rows:?}"))
+                .clone()
+        };
+        // Nothing recorded (`None` in the fixture) keeps its
+        // existing text and tone; a valid recorded hash renders
+        // shortened and neutral, exactly as before the guard.
+        let rows = provenance_rows(Some(&naming_provenance()));
+        assert_eq!(
+            by_label(&rows, "Body hash").value,
+            "none reported by kernel"
+        );
+        assert_eq!(by_label(&rows, "Body hash").tone, RowTone::Neutral);
+        assert_eq!(
+            by_label(&rows, "Setup hash").value,
+            "unavailable (serialisation failed at run time)"
+        );
+        assert_eq!(by_label(&rows, "Setup hash").tone, RowTone::Neutral);
+        let mut p = naming_provenance();
+        p.body_hash = Some("e".repeat(64));
+        p.engineering_setup_hash = Some("f".repeat(64));
+        let rows = provenance_rows(Some(&p));
+        assert_eq!(by_label(&rows, "Body hash").value, "eeeeeeeeeeeeeeee…");
+        assert_eq!(by_label(&rows, "Body hash").tone, RowTone::Neutral);
+        assert_eq!(by_label(&rows, "Setup hash").value, "ffffffffffffffff…");
+        assert_eq!(by_label(&rows, "Setup hash").tone, RowTone::Neutral);
+
+        // Recorded-but-blank optional hashes identify nothing:
+        // UNAVAILABLE with a warning, never a blank neutral fact;
+        // the other optional hash row is untouched.
+        for (label, blank) in [("Body hash", ""), ("Setup hash", "  \t")] {
+            let mut p = naming_provenance();
+            match label {
+                "Body hash" => p.body_hash = Some(blank.into()),
+                _ => p.engineering_setup_hash = Some(blank.into()),
+            }
+            let rows = provenance_rows(Some(&p));
+            let hash = by_label(&rows, label);
+            assert_eq!(hash.tone, RowTone::Warning, "{label}: {rows:?}");
+            assert!(hash.value.starts_with("UNAVAILABLE"), "{label}: {rows:?}");
+            assert_eq!(by_label(&rows, "Document hash").tone, RowTone::Neutral);
+        }
+    }
+
     fn full_quality_report() -> MeshQualityReport {
         MeshQualityReport {
             node_count: 1234,
@@ -6251,12 +6493,17 @@ mod tests {
 
     #[test]
     fn mesh_provenance_missing_identity_and_empty_collections_are_explicit() {
+        // Producer-consistent empty collections: no physical
+        // groups (every element untagged) and no boundary
+        // elements (no Tri3/Quad4 kinds). An empty kind map
+        // beside 10 elements would be an inconsistent record,
+        // covered by the guard tests below.
         let mut p = mesh_provenance_fixture();
         p.source_part_id = None;
         p.geometry_hash = None;
-        p.element_counts_by_kind.clear();
+        p.element_counts_by_kind = [("tet4".to_string(), 10)].into_iter().collect();
         p.physical_groups.clear();
-        p.untagged_element_count = 0;
+        p.untagged_element_count = 10;
         p.node_sets.clear();
         p.boundary_elements.clear();
         let rows = mesh_provenance_rows(Some(&p));
@@ -6268,10 +6515,10 @@ mod tests {
         for needle in [
             "Source part=UNAVAILABLE — not recorded; not invented",
             "Geometry hash=UNAVAILABLE — not recorded; not invented",
-            "Elements by kind=no elements by kind reported",
+            "Elements by kind=tet4: 10",
             "Physical groups=none recorded — no element traces to a \
              physical group or CAD face",
-            "Untagged elements=0 of 10 elements carry no physical tag",
+            "Untagged elements=10 of 10 elements carry no physical tag",
             "Node sets=none recorded",
             "Boundary elements=0 boundary elements recorded; none trace \
              to a CAD face",
@@ -6282,7 +6529,349 @@ mod tests {
             .iter()
             .find(|r| r.label == "Untagged elements")
             .unwrap();
-        assert_eq!(untagged.tone, RowTone::Ok);
+        assert_eq!(untagged.tone, RowTone::Warning);
+    }
+
+    fn mesh_provenance_row(rows: &[DisplayRow], label: &str) -> DisplayRow {
+        rows.iter()
+            .find(|r| r.label == label)
+            .unwrap_or_else(|| panic!("no {label} row in {rows:?}"))
+            .clone()
+    }
+
+    #[test]
+    fn mesh_provenance_blank_identity_and_empty_mesh_render_unavailable() {
+        // Valid record renders exactly as before the guards.
+        let rows = mesh_provenance_rows(Some(&mesh_provenance_fixture()));
+        assert_eq!(
+            mesh_provenance_row(&rows, "Mesh").value,
+            "8 nodes, 10 elements"
+        );
+        assert_eq!(mesh_provenance_row(&rows, "Mesh").tone, RowTone::Neutral);
+
+        // Supplied-but-blank identity fields: the producer refuses
+        // them, so each renders UNAVAILABLE with a warning while
+        // unaffected rows still render.
+        for label in [
+            "Source part",
+            "Geometry revision",
+            "Geometry hash",
+            "Mesh revision",
+            "Mesh hash",
+        ] {
+            let mut p = mesh_provenance_fixture();
+            match label {
+                "Source part" => p.source_part_id = Some("  ".to_string()),
+                "Geometry revision" => p.geometry_revision = Some(String::new()),
+                "Geometry hash" => p.geometry_hash = Some("\t".to_string()),
+                "Mesh revision" => p.mesh_revision = Some(" ".to_string()),
+                _ => p.mesh_hash = "   ".to_string(),
+            }
+            let rows = mesh_provenance_rows(Some(&p));
+            let row = mesh_provenance_row(&rows, label);
+            assert_eq!(row.tone, RowTone::Warning, "{label}: {rows:?}");
+            assert!(row.value.starts_with("UNAVAILABLE"), "{label}: {rows:?}");
+            assert_eq!(mesh_provenance_row(&rows, "Mesh").tone, RowTone::Neutral);
+        }
+
+        // Zero node/element counts: provenance for an empty mesh
+        // is refused by the producer, so the counts never render
+        // as fact.
+        for zero_nodes in [true, false] {
+            let mut p = mesh_provenance_fixture();
+            if zero_nodes {
+                p.node_count = 0;
+            } else {
+                p.element_count = 0;
+            }
+            let rows = mesh_provenance_rows(Some(&p));
+            let mesh = mesh_provenance_row(&rows, "Mesh");
+            assert_eq!(mesh.tone, RowTone::Warning, "{rows:?}");
+            assert!(mesh.value.starts_with("UNAVAILABLE"), "{rows:?}");
+            assert!(!mesh.value.contains("0 nodes"), "{rows:?}");
+            assert_eq!(
+                mesh_provenance_row(&rows, "Source part").value,
+                "bracket",
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_provenance_inconsistent_kind_counts_render_unavailable() {
+        let assert_unavailable = |p: &blackbird_structures::mesh_provenance::MeshProvenance,
+                                  why: &str| {
+            let rows = mesh_provenance_rows(Some(p));
+            let kinds = mesh_provenance_row(&rows, "Elements by kind");
+            assert_eq!(kinds.tone, RowTone::Warning, "{why}: {rows:?}");
+            assert!(kinds.value.starts_with("UNAVAILABLE"), "{why}: {rows:?}");
+            // The boundary count cannot be reconciled against
+            // inconsistent kind counts, so it is UNAVAILABLE too.
+            let boundary = mesh_provenance_row(&rows, "Boundary elements");
+            assert_eq!(boundary.tone, RowTone::Warning, "{why}: {rows:?}");
+            assert!(boundary.value.starts_with("UNAVAILABLE"), "{why}: {rows:?}");
+            assert_eq!(
+                mesh_provenance_row(&rows, "Mesh").tone,
+                RowTone::Neutral,
+                "{why}: {rows:?}"
+            );
+        };
+
+        let mut p = mesh_provenance_fixture();
+        p.element_counts_by_kind.clear();
+        assert_unavailable(&p, "empty kind map beside 10 elements");
+
+        let mut p = mesh_provenance_fixture();
+        p.element_counts_by_kind = [("tet4".to_string(), 0), ("tri3".to_string(), 10)]
+            .into_iter()
+            .collect();
+        assert_unavailable(&p, "zero kind count");
+
+        let mut p = mesh_provenance_fixture();
+        p.element_counts_by_kind = [("pyramid5".to_string(), 6), ("tri3".to_string(), 4)]
+            .into_iter()
+            .collect();
+        assert_unavailable(&p, "unknown kind name");
+
+        let mut p = mesh_provenance_fixture();
+        p.element_counts_by_kind = [("".to_string(), 6), ("tri3".to_string(), 4)]
+            .into_iter()
+            .collect();
+        assert_unavailable(&p, "blank kind name");
+
+        let mut p = mesh_provenance_fixture();
+        p.element_counts_by_kind = [("tet4".to_string(), 5), ("tri3".to_string(), 4)]
+            .into_iter()
+            .collect();
+        assert_unavailable(&p, "kind counts do not sum to element total");
+
+        // Hand-edited huge counts saturate instead of overflowing.
+        let mut p = mesh_provenance_fixture();
+        p.element_counts_by_kind = [
+            ("tet4".to_string(), usize::MAX),
+            ("tri3".to_string(), usize::MAX),
+        ]
+        .into_iter()
+        .collect();
+        assert_unavailable(&p, "huge kind counts");
+    }
+
+    #[test]
+    fn mesh_provenance_inconsistent_physical_groups_render_unavailable() {
+        let assert_groups_unavailable =
+            |p: &blackbird_structures::mesh_provenance::MeshProvenance, why: &str| {
+                let rows = mesh_provenance_rows(Some(p));
+                let summary = mesh_provenance_row(&rows, "Physical groups");
+                assert_eq!(summary.tone, RowTone::Warning, "{why}: {rows:?}");
+                assert!(summary.value.starts_with("UNAVAILABLE"), "{why}: {rows:?}");
+                // Per-group counts never render as fact: no
+                // per-group rows, one UNAVAILABLE details row.
+                assert!(
+                    !rows.iter().any(|r| r.label.starts_with("Physical group ·")),
+                    "{why}: {rows:?}"
+                );
+                let details = mesh_provenance_row(&rows, "Physical group details");
+                assert_eq!(details.tone, RowTone::Warning, "{why}: {rows:?}");
+                assert!(details.value.starts_with("UNAVAILABLE"), "{why}: {rows:?}");
+                rows
+            };
+
+        // Duplicate group names (counts still reconcile, so the
+        // untagged share still renders).
+        let mut p = mesh_provenance_fixture();
+        p.physical_groups[1].name = "fixed".to_string();
+        for boundary in &mut p.boundary_elements {
+            if boundary.physical_group.as_deref() == Some("load") {
+                boundary.physical_group = Some("fixed".to_string());
+            }
+        }
+        let rows = assert_groups_unavailable(&p, "duplicate group names");
+        assert!(
+            mesh_provenance_row(&rows, "Untagged elements")
+                .value
+                .starts_with("6 of 10"),
+            "{rows:?}"
+        );
+
+        // A group with no elements (untagged adjusted so the
+        // counts still reconcile).
+        let mut p = mesh_provenance_fixture();
+        p.physical_groups[1].element_count = 0;
+        p.physical_groups[1].boundary_element_count = 0;
+        p.untagged_element_count = 8;
+        assert_groups_unavailable(&p, "group with no elements");
+
+        // More boundary than total elements in a group.
+        let mut p = mesh_provenance_fixture();
+        p.physical_groups[0].boundary_element_count = 3;
+        assert_groups_unavailable(&p, "boundary count above element count");
+
+        // Group counts plus untagged do not sum to the element
+        // total: the untagged share is impossible and renders
+        // UNAVAILABLE too, never "X of Y" as fact.
+        let mut p = mesh_provenance_fixture();
+        p.untagged_element_count = 5;
+        let rows = assert_groups_unavailable(&p, "group/untagged sum mismatch");
+        let untagged = mesh_provenance_row(&rows, "Untagged elements");
+        assert_eq!(untagged.tone, RowTone::Warning, "{rows:?}");
+        assert!(untagged.value.starts_with("UNAVAILABLE"), "{rows:?}");
+
+        let mut p = mesh_provenance_fixture();
+        p.untagged_element_count = 11;
+        let rows = assert_groups_unavailable(&p, "untagged above element total");
+        let untagged = mesh_provenance_row(&rows, "Untagged elements");
+        assert!(untagged.value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(!untagged.value.contains("11 of 10"), "{rows:?}");
+
+        // Hand-edited huge group counts saturate, never overflow.
+        let mut p = mesh_provenance_fixture();
+        p.physical_groups[0].element_count = usize::MAX;
+        assert_groups_unavailable(&p, "huge group count");
+
+        // A blank group name alone is producer-possible (an
+        // element tagged `Some("")`) and still renders.
+        let mut p = mesh_provenance_fixture();
+        p.physical_groups[0].name = String::new();
+        for boundary in &mut p.boundary_elements {
+            if boundary.physical_group.as_deref() == Some("fixed") {
+                boundary.physical_group = Some(String::new());
+            }
+        }
+        let rows = mesh_provenance_rows(Some(&p));
+        assert_eq!(
+            mesh_provenance_row(&rows, "Physical groups").value,
+            "2 recorded",
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.label == "Physical group · "),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn mesh_provenance_duplicate_set_names_render_unavailable() {
+        use blackbird_structures::mesh_provenance::NamedSetProvenance;
+
+        let mut p = mesh_provenance_fixture();
+        p.node_sets.push(NamedSetProvenance {
+            name: "fixed_nodes".to_string(),
+            count: 1,
+        });
+        let rows = mesh_provenance_rows(Some(&p));
+        let node_sets = mesh_provenance_row(&rows, "Node sets");
+        assert_eq!(node_sets.tone, RowTone::Warning, "{rows:?}");
+        assert!(node_sets.value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert_eq!(
+            mesh_provenance_row(&rows, "Element sets").value,
+            "none recorded",
+            "{rows:?}"
+        );
+
+        let mut p = mesh_provenance_fixture();
+        p.element_sets = vec![
+            NamedSetProvenance {
+                name: "skin".to_string(),
+                count: 2,
+            },
+            NamedSetProvenance {
+                name: "skin".to_string(),
+                count: 3,
+            },
+        ];
+        let rows = mesh_provenance_rows(Some(&p));
+        let element_sets = mesh_provenance_row(&rows, "Element sets");
+        assert_eq!(element_sets.tone, RowTone::Warning, "{rows:?}");
+        assert!(element_sets.value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert_eq!(
+            mesh_provenance_row(&rows, "Node sets").value,
+            "fixed_nodes: 3",
+            "{rows:?}"
+        );
+
+        // Blank set names and counts above the node/element
+        // totals are not producer-guaranteed away, so they still
+        // render as recorded.
+        let mut p = mesh_provenance_fixture();
+        p.node_sets = vec![NamedSetProvenance {
+            name: String::new(),
+            count: 999,
+        }];
+        p.element_sets = vec![NamedSetProvenance {
+            name: "skin".to_string(),
+            count: 999,
+        }];
+        let rows = mesh_provenance_rows(Some(&p));
+        assert_eq!(
+            mesh_provenance_row(&rows, "Node sets").value,
+            ": 999",
+            "{rows:?}"
+        );
+        assert_eq!(
+            mesh_provenance_row(&rows, "Node sets").tone,
+            RowTone::Neutral,
+            "{rows:?}"
+        );
+        assert_eq!(
+            mesh_provenance_row(&rows, "Element sets").value,
+            "skin: 999",
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn mesh_provenance_inconsistent_boundary_elements_render_unavailable() {
+        let assert_boundary_unavailable =
+            |p: &blackbird_structures::mesh_provenance::MeshProvenance, why: &str| {
+                let rows = mesh_provenance_rows(Some(p));
+                let boundary = mesh_provenance_row(&rows, "Boundary elements");
+                assert_eq!(boundary.tone, RowTone::Warning, "{why}: {rows:?}");
+                assert!(boundary.value.starts_with("UNAVAILABLE"), "{why}: {rows:?}");
+                rows
+            };
+
+        // Duplicate boundary element ids.
+        let mut p = mesh_provenance_fixture();
+        p.boundary_elements[1].element_id = 1;
+        assert_boundary_unavailable(&p, "duplicate boundary element ids");
+
+        // A boundary element that is not Tri3/Quad4.
+        let mut p = mesh_provenance_fixture();
+        p.boundary_elements[0].kind = blackbird_structures::ElementKind::Tet4;
+        assert_boundary_unavailable(&p, "non-boundary kind recorded as boundary");
+
+        // Boundary count not matching the tri3+quad4 kind counts
+        // (group boundary count adjusted so only this check
+        // fires; the kind row itself still renders).
+        let mut p = mesh_provenance_fixture();
+        p.boundary_elements.pop();
+        p.physical_groups[1].boundary_element_count = 1;
+        let rows = assert_boundary_unavailable(&p, "boundary count vs kind counts");
+        assert_eq!(
+            mesh_provenance_row(&rows, "Elements by kind").value,
+            "tet4: 6, tri3: 4",
+            "{rows:?}"
+        );
+
+        // Per-group boundary counts exceeding the boundary total
+        // (group/untagged counts adjusted so the groups
+        // themselves still reconcile).
+        let mut p = mesh_provenance_fixture();
+        p.physical_groups[0].element_count = 3;
+        p.physical_groups[0].boundary_element_count = 3;
+        p.untagged_element_count = 5;
+        let rows = assert_boundary_unavailable(&p, "group boundary sum above total");
+        assert_eq!(
+            mesh_provenance_row(&rows, "Physical groups").value,
+            "2 recorded",
+            "{rows:?}"
+        );
+
+        // A boundary element naming a physical group that is
+        // not recorded.
+        let mut p = mesh_provenance_fixture();
+        p.boundary_elements[0].physical_group = Some("ghost".to_string());
+        assert_boundary_unavailable(&p, "boundary element in unrecorded group");
     }
 
     fn peak_level(
