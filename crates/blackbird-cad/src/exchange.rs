@@ -294,27 +294,30 @@ pub struct LoadRecovery {
     pub note: String,
 }
 
-/// Loads validated JSON. A corrupt primary is refused by name unless
-/// `allow_backup` is true and a valid `.bak` exists, in which case recovery is
-/// reported explicitly (`recovered_from_backup = true`). Corrupt JSON never
-/// silently loads as an empty document.
+/// Loads validated JSON. A corrupt or missing primary is refused by name
+/// unless `allow_backup` is true and a valid `.bak` exists, in which case
+/// recovery is reported explicitly (`recovered_from_backup = true`). The
+/// missing case matters because `atomic_write_bytes` renames the primary to
+/// `.bak` before renaming the synced `.tmp` into place: an interrupted save
+/// can leave the last valid document only in `.bak`. Corrupt JSON never
+/// silently loads as an empty document, and a backup is never substituted
+/// without `allow_backup`.
 pub fn load_json_with_recovery<T: for<'de> Deserialize<'de>>(
     path: &Path,
     allow_backup: bool,
 ) -> Result<(T, LoadRecovery), ExchangeError> {
-    let primary = fs::read_to_string(path).map_err(|source| {
-        if source.kind() == std::io::ErrorKind::NotFound {
-            ExchangeError::Corrupt {
-                path: path.display().to_string(),
-                reason: "file does not exist".into(),
-            }
-        } else {
-            ExchangeError::Io {
+    let primary = match fs::read_to_string(path) {
+        Ok(primary) => primary,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return recover_from_backup(path, allow_backup, "file does not exist", "missing");
+        }
+        Err(source) => {
+            return Err(ExchangeError::Io {
                 path: path.display().to_string(),
                 source,
-            }
+            });
         }
-    })?;
+    };
     match serde_json::from_str::<T>(&primary) {
         Ok(value) => Ok((
             value,
@@ -325,39 +328,55 @@ pub fn load_json_with_recovery<T: for<'de> Deserialize<'de>>(
             },
         )),
         Err(primary_err) => {
-            let bak = temp_path(path, "bak");
-            if !allow_backup || !bak.exists() {
-                return Err(ExchangeError::Corrupt {
-                    path: path.display().to_string(),
-                    reason: format!("{primary_err}; no backup recovery requested or available"),
-                });
-            }
-            let backup = fs::read_to_string(&bak).map_err(|source| ExchangeError::Io {
-                path: bak.display().to_string(),
-                source,
-            })?;
-            let value: T = serde_json::from_str(&backup).map_err(|backup_err| {
-                ExchangeError::Unrecoverable {
-                    path: path.display().to_string(),
-                    reason: format!(
-                        "primary: {primary_err}; backup '{}': {backup_err}",
-                        bak.display()
-                    ),
-                }
-            })?;
-            Ok((
-                value,
-                LoadRecovery {
-                    path: path.display().to_string(),
-                    recovered_from_backup: true,
-                    note: format!(
-                        "primary was corrupt ({primary_err}); recovered from '{}'",
-                        bak.display()
-                    ),
-                },
-            ))
+            recover_from_backup(path, allow_backup, &primary_err.to_string(), "corrupt")
         }
     }
+}
+
+/// Shared explicit recovery for a corrupt or missing primary. Without
+/// `allow_backup` (or with no `.bak`) the primary failure is reported as
+/// `Corrupt`, exactly as a strict load would; a corrupt backup on top of a
+/// failed primary is `Unrecoverable`, naming both failures.
+fn recover_from_backup<T: for<'de> Deserialize<'de>>(
+    path: &Path,
+    allow_backup: bool,
+    primary_err: &str,
+    primary_state: &str,
+) -> Result<(T, LoadRecovery), ExchangeError> {
+    let bak = temp_path(path, "bak");
+    if !allow_backup || !bak.exists() {
+        return Err(ExchangeError::Corrupt {
+            path: path.display().to_string(),
+            reason: if primary_state == "missing" {
+                primary_err.to_string()
+            } else {
+                format!("{primary_err}; no backup recovery requested or available")
+            },
+        });
+    }
+    let backup = fs::read_to_string(&bak).map_err(|source| ExchangeError::Io {
+        path: bak.display().to_string(),
+        source,
+    })?;
+    let value: T =
+        serde_json::from_str(&backup).map_err(|backup_err| ExchangeError::Unrecoverable {
+            path: path.display().to_string(),
+            reason: format!(
+                "primary: {primary_err}; backup '{}': {backup_err}",
+                bak.display()
+            ),
+        })?;
+    Ok((
+        value,
+        LoadRecovery {
+            path: path.display().to_string(),
+            recovered_from_backup: true,
+            note: format!(
+                "primary was {primary_state} ({primary_err}); recovered from '{}'",
+                bak.display()
+            ),
+        },
+    ))
 }
 
 /// Saves JSON atomically, leaving the previous valid file as `.bak`.
@@ -434,6 +453,43 @@ mod tests {
         assert!(rec.recovered_from_backup);
         assert!(rec.note.contains("recovered"));
         // Corrupt both -> unrecoverable by name.
+        fs::write(dir.join("doc.json.bak"), b"also broken").unwrap();
+        assert!(matches!(
+            load_json_with_recovery::<Doc>(&path, true),
+            Err(ExchangeError::Unrecoverable { .. })
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_primary_recovers_from_backup_only_when_allowed() {
+        // `atomic_write_bytes` renames the primary to `.bak` before renaming
+        // the synced `.tmp` into place, so an interrupted save can leave no
+        // primary at all with the last valid document only in `.bak`.
+        // Recovery must reach that backup; without `allow_backup` the
+        // missing primary is still refused, never silently substituted.
+        let dir = temp_dir("missing_primary");
+        let path = dir.join("doc.json");
+        let v1 = Doc {
+            name: "one".into(),
+            value: 1.0,
+        };
+        let v2 = Doc {
+            name: "two".into(),
+            value: 2.0,
+        };
+        save_json_atomic(&path, &v1).unwrap();
+        save_json_atomic(&path, &v2).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            load_json_with_recovery::<Doc>(&path, false),
+            Err(ExchangeError::Corrupt { .. })
+        ));
+        let (loaded, rec) = load_json_with_recovery::<Doc>(&path, true).unwrap();
+        assert_eq!(loaded, v1);
+        assert!(rec.recovered_from_backup);
+        assert!(rec.note.contains("missing"), "note: {}", rec.note);
+        // Missing primary and corrupt backup -> unrecoverable by name.
         fs::write(dir.join("doc.json.bak"), b"also broken").unwrap();
         assert!(matches!(
             load_json_with_recovery::<Doc>(&path, true),
