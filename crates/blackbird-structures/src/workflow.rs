@@ -391,7 +391,20 @@ pub struct EquilibriumReport {
 }
 
 fn vec_mag(v: [f64; 3]) -> f64 {
-    (v[0].powi(2) + v[1].powi(2) + v[2].powi(2)).sqrt()
+    // Squaring a component above ~1.34e154 overflows to inf, which
+    // would make the scale and tolerance inf and normalise any finite
+    // residual to 0 — a false PASS on a gross imbalance (PLAN_55_60
+    // §7.1). Above 1e150 (squares <= 1e300, sum finite below it) use
+    // the overflow-safe hypot chain instead; below it the naive form
+    // is kept bit-exact so previously stored reports still recompute
+    // identically on load. Underflow at the tiny end cannot false-pass:
+    // a residual magnitude that underflows (< ~1e-154) is far inside
+    // the floored 1e-6 absolute tolerance.
+    if v.iter().any(|c| c.abs() > 1.0e150) {
+        v[0].hypot(v[1]).hypot(v[2])
+    } else {
+        (v[0].powi(2) + v[1].powi(2) + v[2].powi(2)).sqrt()
+    }
 }
 
 impl EquilibriumReport {
@@ -4066,6 +4079,57 @@ mod tests {
     }
 
     #[test]
+    fn equilibrium_huge_resultants_do_not_overflow_into_a_false_pass() {
+        // Hand-computed: applied 1.4e154 N on x is cancelled on x but
+        // leaves a 1.3e154 N transverse residual — a 1.3/1.4 = 0.929
+        // relative imbalance, grossly outside the 1e-6 tolerance. The
+        // naive sqrt(sum of squares) magnitude squares 1.4e154 to inf,
+        // making the scale and tolerance inf and the normalised
+        // residual 0, so this used to PASS. It must FAIL, with a
+        // finite tolerance of 1e-6 * 1.4e154 = 1.4e148 N.
+        let report = EquilibriumReport::new(
+            [1.4e154, 0.0, 0.0],
+            [-1.4e154, 1.3e154, 0.0],
+            [0.0; 3],
+            [0.0; 3],
+        );
+        assert!(!report.passed && !report.force_passed, "{report:?}");
+        assert!(report.force_tolerance_n.is_finite(), "{report:?}");
+        assert!(
+            (report.normalised_force_residual - 1.3 / 1.4).abs() < 1e-12,
+            "{report:?}"
+        );
+        assert!(matches!(
+            report.check().unwrap_err(),
+            WorkflowError::NotInEquilibrium { .. }
+        ));
+        // The same overflow on the moment side must not pass either:
+        // applied moment 1.4e154 N*m, transverse residual 1.3e154 N*m.
+        let report = EquilibriumReport::new(
+            [0.0; 3],
+            [0.0; 3],
+            [1.4e154, 0.0, 0.0],
+            [-1.4e154, 1.3e154, 0.0],
+        );
+        assert!(!report.passed && !report.moment_passed, "{report:?}");
+        assert!(report.moment_tolerance_nm.is_finite(), "{report:?}");
+        assert!(matches!(
+            report.check().unwrap_err(),
+            WorkflowError::NotInMomentEquilibrium { .. }
+        ));
+        // A genuinely balanced huge resultant still passes: exact
+        // cancellation leaves a zero residual at any scale.
+        let report = EquilibriumReport::new(
+            [1.4e154, 0.0, 0.0],
+            [-1.4e154, 0.0, 0.0],
+            [0.0; 3],
+            [0.0; 3],
+        );
+        assert!(report.passed, "{report:?}");
+        assert_eq!(report.normalised_force_residual, 0.0);
+    }
+
+    #[test]
     fn equilibrium_normalisation_is_scale_aware_with_unit_floor() {
         // Large load: 1 N residual on 2e6 N applied normalises to 5e-7,
         // inside the 1e-6 relative tolerance (absolute tolerance 2 N).
@@ -4100,6 +4164,24 @@ mod tests {
         assert!(report.passed);
         assert_eq!(report.moment_tolerance_nm, 1.0e-2);
         assert!((report.normalised_moment_residual - 5.0e-7).abs() < 1e-15);
+        // Boundary (PLAN_55_60 §7.1): on 1e6 N applied the tolerance is
+        // exactly 1 N; a residual of exactly 1 N passes (<=), and
+        // 1.000001 N — just outside — fails.
+        let report = EquilibriumReport::new(
+            [1.0e6, 0.0, 0.0],
+            [-1.0e6 + 1.0, 0.0, 0.0],
+            [0.0; 3],
+            [0.0; 3],
+        );
+        assert!(report.passed, "{report:?}");
+        assert_eq!(report.normalised_force_residual, EQUILIBRIUM_REL_TOL);
+        let report = EquilibriumReport::new(
+            [1.0e6, 0.0, 0.0],
+            [-1.0e6 + 1.000001, 0.0, 0.0],
+            [0.0; 3],
+            [0.0; 3],
+        );
+        assert!(!report.passed && !report.force_passed, "{report:?}");
     }
 
     fn sample_provenance() -> AnalysisProvenance {
