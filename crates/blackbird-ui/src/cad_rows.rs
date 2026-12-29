@@ -1204,10 +1204,15 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
         ),
     });
     rows.push(match (q.min_line_length_m, q.max_line_length_m) {
-        // A missing, non-finite, or impossible (negative, or max below
-        // min) length is never rendered as a number: it is
-        // UNAVAILABLE, exactly like a legacy report written before
-        // line lengths were recorded.
+        // Lengths are magnitudes, so a recorded minimum/maximum
+        // renders only with measured elements behind it and
+        // 0 <= min <= max; the mean must additionally lie in
+        // [min, max] to render, else it is filtered to
+        // "unavailable", as in the neighbouring quality rows.
+        // Anything else recorded (partial, non-finite, negative, or
+        // max below min statistics, measured elements with no
+        // lengths, or lengths with no measured elements) is
+        // inconsistent and never rendered as a number.
         (Some(min_len), Some(max_len))
             if q.line_element_count > 0
                 && min_len.is_finite()
@@ -1229,7 +1234,7 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
                         .map(|id| format!(" on element {id}"))
                         .unwrap_or_else(|| ", element id unavailable".to_string()),
                     q.mean_line_length_m
-                        .filter(|mean| mean.is_finite() && *mean >= 0.0)
+                        .filter(|mean| { mean.is_finite() && *mean >= min_len && *mean <= max_len })
                         .map(|mean| format!("{mean:.4e} m"))
                         .unwrap_or_else(|| "unavailable".to_string()),
                     q.line_element_count,
@@ -1246,12 +1251,23 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
                 },
             )
         }
-        _ => row(
+        // Nothing recorded at all: the existing neutral text,
+        // exactly like a legacy report written before line lengths
+        // were recorded.
+        (None, None) if q.mean_line_length_m.is_none() && q.line_element_count == 0 => row(
             "Line elements (Bar2/Beam2)",
             "UNAVAILABLE — no Bar2/Beam2 line elements measured for length \
              (none present, all excluded as malformed/non-finite, or a \
              legacy report written before it was recorded); not assumed good.",
             RowTone::Neutral,
+        ),
+        _ => row(
+            "Line elements (Bar2/Beam2)",
+            "UNAVAILABLE — recorded Bar2/Beam2 line-length statistics are \
+             incomplete, non-finite, or inconsistent (partial lengths, a \
+             negative length, max below min, measured elements with no \
+             lengths, or lengths with no measured elements); not assumed good.",
+            RowTone::Warning,
         ),
     });
     rows.push(
@@ -1312,9 +1328,11 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
         },
     );
     rows.push(match q.tet4_jacobian_det_min {
-        // A non-finite or unmeasured minimum is never rendered as a
-        // number: it is UNAVAILABLE, exactly like a legacy report
-        // written before the metric existed.
+        // A recorded minimum renders only when finite with measured
+        // elements behind it; a non-finite minimum, a minimum with
+        // no measured elements, or measured elements with no
+        // minimum recorded are inconsistent and never rendered as a
+        // number.
         Some(min_det) if min_det.is_finite() && q.tet4_jacobian_det_measured_count > 0 => row(
             "Tet4 Jacobian determinant",
             format!(
@@ -1339,7 +1357,24 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
                 RowTone::Neutral
             },
         ),
-        _ => row(
+        Some(_) => row(
+            "Tet4 Jacobian determinant",
+            "UNAVAILABLE — recorded Tet4 Jacobian determinant minimum is \
+             non-finite or has no measured elements behind it; \
+             inconsistent report, not assumed good.",
+            RowTone::Warning,
+        ),
+        // No minimum but measured elements recorded: the producer
+        // records a minimum whenever it measures an element, so
+        // this is inconsistent, not the nothing-measured case.
+        None if q.tet4_jacobian_det_measured_count > 0 => row(
+            "Tet4 Jacobian determinant",
+            "UNAVAILABLE — Tet4 elements were measured for Jacobian \
+             determinant but no minimum is recorded; inconsistent \
+             report, not assumed good.",
+            RowTone::Warning,
+        ),
+        None => row(
             "Tet4 Jacobian determinant",
             "UNAVAILABLE — no Tet4 elements measured for Jacobian \
              determinant (none present, all excluded as \
@@ -1349,9 +1384,11 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
         ),
     });
     rows.push(match q.hex8_jacobian_det_min {
-        // A non-finite or unmeasured minimum is never rendered as a
-        // number: it is UNAVAILABLE, exactly like a legacy report
-        // written before the metric existed.
+        // A recorded minimum renders only when finite with measured
+        // elements behind it; a non-finite minimum, a minimum with
+        // no measured elements, or measured elements with no
+        // minimum recorded are inconsistent and never rendered as a
+        // number.
         Some(min_det) if min_det.is_finite() && q.hex8_jacobian_det_measured_count > 0 => row(
             "Hex8 Jacobian determinant (sampled)",
             format!(
@@ -1378,7 +1415,24 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
                 RowTone::Neutral
             },
         ),
-        _ => row(
+        Some(_) => row(
+            "Hex8 Jacobian determinant (sampled)",
+            "UNAVAILABLE — recorded Hex8 Jacobian determinant minimum is \
+             non-finite or has no measured elements behind it; \
+             inconsistent report, not assumed good.",
+            RowTone::Warning,
+        ),
+        // No minimum but measured elements recorded: the producer
+        // records a minimum whenever it measures an element, so
+        // this is inconsistent, not the nothing-measured case.
+        None if q.hex8_jacobian_det_measured_count > 0 => row(
+            "Hex8 Jacobian determinant (sampled)",
+            "UNAVAILABLE — Hex8 elements were measured for Jacobian \
+             determinant but no minimum is recorded; inconsistent \
+             report, not assumed good.",
+            RowTone::Warning,
+        ),
+        None => row(
             "Hex8 Jacobian determinant (sampled)",
             "UNAVAILABLE — no Hex8 elements measured for Jacobian \
              determinant (none present, all excluded as \
@@ -3870,9 +3924,11 @@ mod tests {
         );
         assert_eq!(rows[11].tone, RowTone::Warning);
 
-        // Non-finite min/max are never rendered: UNAVAILABLE instead,
-        // and no NaN/inf text anywhere in the rows. A zero measured
-        // count with stale length fields is likewise UNAVAILABLE.
+        // Non-finite min/max are never rendered: UNAVAILABLE with a
+        // warning tone instead (recorded but inconsistent), and no
+        // NaN/inf text anywhere in the rows. A zero measured count
+        // with stale length fields, or a partial min/max pair, is
+        // likewise UNAVAILABLE with a warning tone.
         for mutate in [
             (|q: &mut MeshQualityReport| q.min_line_length_m = Some(f64::NAN))
                 as fn(&mut MeshQualityReport),
@@ -3884,7 +3940,7 @@ mod tests {
             mutate(&mut bad);
             let rows = mesh_quality_rows(Some(&bad));
             assert!(rows[11].value.contains("UNAVAILABLE"), "{rows:?}");
-            assert_eq!(rows[11].tone, RowTone::Neutral);
+            assert_eq!(rows[11].tone, RowTone::Warning, "{rows:?}");
             let joined = rows
                 .iter()
                 .map(|r| format!("{}={}", r.label, r.value))
@@ -3950,9 +4006,12 @@ mod tests {
         assert_eq!(rows[14].tone, RowTone::Neutral);
         assert!(!rows[14].value.contains("WARNING"), "{rows:?}");
 
-        // Non-finite, missing, or unmeasured (zero count with stale
-        // fields) minima are never rendered: UNAVAILABLE instead,
-        // and no NaN/inf text anywhere in the rows.
+        // Non-finite, missing-with-measured-count, or unmeasured
+        // (zero count with stale fields) minima are never rendered:
+        // UNAVAILABLE with a warning tone instead (recorded but
+        // inconsistent; per-row tones are pinned in
+        // mesh_quality_jacobian_det_states), and no NaN/inf text
+        // anywhere in the rows.
         for mutate in [
             (|q: &mut MeshQualityReport| q.tet4_jacobian_det_min = Some(f64::NAN))
                 as fn(&mut MeshQualityReport),
@@ -3970,6 +4029,246 @@ mod tests {
                 "{rows:?}"
             );
             let joined = rows
+                .iter()
+                .map(|r| format!("{}={}", r.label, r.value))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !joined.contains("NaN") && !joined.contains("inf"),
+                "{joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_quality_line_element_length_states() {
+        fn find_row(report: &MeshQualityReport) -> DisplayRow {
+            mesh_quality_rows(Some(report))
+                .into_iter()
+                .find(|r| r.label == "Line elements (Bar2/Beam2)")
+                .unwrap_or_else(|| panic!("Line elements (Bar2/Beam2) row present"))
+        }
+
+        // Valid statistics render min/max/mean with both element
+        // ids and the measured count, neutrally; a mean exactly at
+        // either bound of [min, max] still renders.
+        let row = find_row(&full_quality_report());
+        assert!(
+            row.value.contains(
+                "min 5.0000e-1 m on element 19, max 5.0000e0 m on element 23, \
+                 mean 2.7500e0 m (24 Bar2/Beam2 elements measured"
+            ),
+            "{row:?}"
+        );
+        assert_eq!(row.tone, RowTone::Neutral);
+        for (mean, rendered) in [(0.5, "mean 5.0000e-1 m"), (5.0, "mean 5.0000e0 m")] {
+            let mut at_bound = full_quality_report();
+            at_bound.mean_line_length_m = Some(mean);
+            let row = find_row(&at_bound);
+            assert!(row.value.contains(rendered), "{row:?}");
+            assert_eq!(row.tone, RowTone::Neutral, "{row:?}");
+        }
+
+        // A mean that is non-finite, negative, or outside
+        // [min, max] is filtered to "unavailable"; the measured
+        // min/max still show, neutrally for a positive minimum.
+        for mean in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.25, 5.5] {
+            let mut bad_mean = full_quality_report();
+            bad_mean.mean_line_length_m = Some(mean);
+            let row = find_row(&bad_mean);
+            assert!(
+                row.value.contains(
+                    "min 5.0000e-1 m on element 19, max 5.0000e0 m on element 23, \
+                     mean unavailable"
+                ),
+                "{row:?}"
+            );
+            assert_eq!(row.tone, RowTone::Neutral, "{row:?}");
+            assert!(
+                !row.value.contains("NaN") && !row.value.contains("inf"),
+                "{row:?}"
+            );
+        }
+
+        // Nothing recorded (legacy/default report, or lengths and
+        // count all cleared): the existing UNAVAILABLE text with a
+        // neutral tone, never assumed good.
+        let mut none = full_quality_report();
+        none.min_line_length_m = None;
+        none.max_line_length_m = None;
+        none.mean_line_length_m = None;
+        none.line_element_count = 0;
+        for report in [MeshQualityReport::default(), none] {
+            let row = find_row(&report);
+            assert_eq!(
+                row.value,
+                "UNAVAILABLE — no Bar2/Beam2 line elements measured for length \
+                 (none present, all excluded as malformed/non-finite, or a \
+                 legacy report written before it was recorded); not assumed good."
+            );
+            assert_eq!(row.tone, RowTone::Neutral, "{row:?}");
+        }
+
+        // Recorded but inconsistent statistics are never rendered:
+        // UNAVAILABLE with a warning tone, and no NaN/inf text
+        // anywhere in the rows.
+        for mutate in [
+            (|q: &mut MeshQualityReport| q.min_line_length_m = Some(f64::NAN))
+                as fn(&mut MeshQualityReport),
+            |q: &mut MeshQualityReport| q.max_line_length_m = Some(f64::INFINITY),
+            |q: &mut MeshQualityReport| q.min_line_length_m = Some(f64::NEG_INFINITY),
+            // Lengths are magnitudes: a negative minimum (or a
+            // maximum below the minimum) cannot be measured.
+            |q: &mut MeshQualityReport| q.min_line_length_m = Some(-0.5),
+            |q: &mut MeshQualityReport| q.max_line_length_m = Some(0.25),
+            // Partial statistics: only one of min/max, or only a mean.
+            |q: &mut MeshQualityReport| q.max_line_length_m = None,
+            |q: &mut MeshQualityReport| q.min_line_length_m = None,
+            |q: &mut MeshQualityReport| {
+                q.min_line_length_m = None;
+                q.max_line_length_m = None;
+            },
+            // Measured elements with no lengths recorded.
+            |q: &mut MeshQualityReport| {
+                q.min_line_length_m = None;
+                q.max_line_length_m = None;
+                q.mean_line_length_m = None;
+            },
+            // Lengths recorded with no measured elements.
+            |q: &mut MeshQualityReport| q.line_element_count = 0,
+            |q: &mut MeshQualityReport| {
+                q.line_element_count = 0;
+                q.min_line_length_m = None;
+                q.max_line_length_m = None;
+            },
+        ] {
+            let mut bad = full_quality_report();
+            mutate(&mut bad);
+            let row = find_row(&bad);
+            assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+            assert_eq!(row.tone, RowTone::Warning, "{row:?}");
+            let joined = mesh_quality_rows(Some(&bad))
+                .iter()
+                .map(|r| format!("{}={}", r.label, r.value))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !joined.contains("NaN") && !joined.contains("inf"),
+                "{joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_quality_jacobian_det_states() {
+        fn find_row(report: &MeshQualityReport, label: &str) -> DisplayRow {
+            mesh_quality_rows(Some(report))
+                .into_iter()
+                .find(|r| r.label == label)
+                .unwrap_or_else(|| panic!("{label} row present"))
+        }
+
+        // Valid minima render with the worst element and measured
+        // count, neutrally above the degenerate eps.
+        let report = full_quality_report();
+        let row = find_row(&report, "Tet4 Jacobian determinant");
+        assert!(
+            row.value
+                .contains("min 1.2345e-6 m^3 on element 7 (500 Tet4 elements measured"),
+            "{row:?}"
+        );
+        assert_eq!(row.tone, RowTone::Neutral);
+        let row = find_row(&report, "Hex8 Jacobian determinant (sampled)");
+        assert!(
+            row.value
+                .contains("min 1.2345e-2 on element 11 (120 Hex8 elements measured"),
+            "{row:?}"
+        );
+        assert_eq!(row.tone, RowTone::Neutral);
+
+        // Nothing recorded (legacy/default report, or minimum and
+        // count both cleared): the existing UNAVAILABLE text with a
+        // neutral tone, never assumed good.
+        let mut none = full_quality_report();
+        none.tet4_jacobian_det_min = None;
+        none.tet4_jacobian_det_measured_count = 0;
+        none.hex8_jacobian_det_min = None;
+        none.hex8_jacobian_det_measured_count = 0;
+        for report in [MeshQualityReport::default(), none] {
+            let row = find_row(&report, "Tet4 Jacobian determinant");
+            assert_eq!(
+                row.value,
+                "UNAVAILABLE — no Tet4 elements measured for Jacobian \
+                 determinant (none present, all excluded as \
+                 malformed/non-finite, or a legacy report written before \
+                 it was recorded); not assumed good."
+            );
+            assert_eq!(row.tone, RowTone::Neutral, "{row:?}");
+            let row = find_row(&report, "Hex8 Jacobian determinant (sampled)");
+            assert_eq!(
+                row.value,
+                "UNAVAILABLE — no Hex8 elements measured for Jacobian \
+                 determinant (none present, all excluded as \
+                 malformed/non-finite, or a legacy report written before \
+                 it was recorded); not assumed good."
+            );
+            assert_eq!(row.tone, RowTone::Neutral, "{row:?}");
+        }
+
+        // Recorded but inconsistent statistics are never rendered:
+        // a non-finite minimum, a minimum with no measured
+        // elements behind it, or measured elements with no minimum
+        // recorded are UNAVAILABLE with a warning tone, and no
+        // NaN/inf text anywhere in the rows.
+        for (mutate, label) in [
+            (
+                (|q: &mut MeshQualityReport| q.tet4_jacobian_det_min = Some(f64::NAN))
+                    as fn(&mut MeshQualityReport),
+                "Tet4 Jacobian determinant",
+            ),
+            (
+                |q: &mut MeshQualityReport| q.tet4_jacobian_det_min = Some(f64::INFINITY),
+                "Tet4 Jacobian determinant",
+            ),
+            (
+                |q: &mut MeshQualityReport| q.tet4_jacobian_det_min = Some(f64::NEG_INFINITY),
+                "Tet4 Jacobian determinant",
+            ),
+            (
+                |q: &mut MeshQualityReport| q.tet4_jacobian_det_measured_count = 0,
+                "Tet4 Jacobian determinant",
+            ),
+            (
+                |q: &mut MeshQualityReport| q.tet4_jacobian_det_min = None,
+                "Tet4 Jacobian determinant",
+            ),
+            (
+                |q: &mut MeshQualityReport| q.hex8_jacobian_det_min = Some(f64::NAN),
+                "Hex8 Jacobian determinant (sampled)",
+            ),
+            (
+                |q: &mut MeshQualityReport| q.hex8_jacobian_det_min = Some(f64::INFINITY),
+                "Hex8 Jacobian determinant (sampled)",
+            ),
+            (
+                |q: &mut MeshQualityReport| q.hex8_jacobian_det_min = Some(f64::NEG_INFINITY),
+                "Hex8 Jacobian determinant (sampled)",
+            ),
+            (
+                |q: &mut MeshQualityReport| q.hex8_jacobian_det_measured_count = 0,
+                "Hex8 Jacobian determinant (sampled)",
+            ),
+            (
+                |q: &mut MeshQualityReport| q.hex8_jacobian_det_min = None,
+                "Hex8 Jacobian determinant (sampled)",
+            ),
+        ] {
+            let mut bad = full_quality_report();
+            mutate(&mut bad);
+            let row = find_row(&bad, label);
+            assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+            assert_eq!(row.tone, RowTone::Warning, "{row:?}");
+            let joined = mesh_quality_rows(Some(&bad))
                 .iter()
                 .map(|r| format!("{}={}", r.label, r.value))
                 .collect::<Vec<_>>()
