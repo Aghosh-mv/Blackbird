@@ -49,6 +49,39 @@ use crate::sketch_view::SketchViewState;
 use crate::styled_plot::{styled_line_plot, StyledPlotConfig};
 use crate::ui_kit::{self, BadgeTone};
 
+
+/// Materials library directory for CAD-panel jobs. The library lives at
+/// the repository/install root as `materials/` (same default as the rest
+/// of the GUI and the CLI), NOT `data/materials`. Resolve it from the
+/// working directory and the executable location, walking up ancestors,
+/// so launching the GUI from a subdirectory still finds it; fall back to
+/// the plain `materials` default when no ancestor contains one.
+fn default_materials_dir() -> PathBuf {
+    let mut starts: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        starts.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            starts.push(dir.to_path_buf());
+        }
+    }
+    starts.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    resolve_materials_dir(&starts)
+}
+
+fn resolve_materials_dir(starts: &[PathBuf]) -> PathBuf {
+    for start in starts {
+        for ancestor in start.ancestors() {
+            let candidate = ancestor.join("materials");
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("materials")
+}
+
 /// Active tab inside the CAD/CAE Bracket Workbench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CadPanelTab {
@@ -1370,7 +1403,7 @@ impl CadPanelState {
         self.submit_job(PendingJob::Analysis {
             snapshot,
             doc: self.doc.clone(),
-            materials_dir: Some(PathBuf::from("data/materials")),
+            materials_dir: Some(default_materials_dir()),
         })
     }
 
@@ -1397,7 +1430,7 @@ impl CadPanelState {
             snapshot,
             doc: self.doc.clone(),
             config: self.mesh_study_cfg.clone(),
-            materials_dir: Some(PathBuf::from("data/materials")),
+            materials_dir: Some(default_materials_dir()),
         })
     }
 
@@ -3037,6 +3070,27 @@ mod tests {
         panel
     }
 
+
+    #[test]
+    fn materials_dir_resolves_repo_materials_not_data_materials() {
+        let root = std::env::temp_dir().join(format!(
+            "bb-materials-resolve-{}",
+            std::process::id()
+        ));
+        let nested = root.join("crates/blackbird-ui");
+        std::fs::create_dir_all(root.join("materials")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        let resolved = resolve_materials_dir(&[nested]);
+        assert_eq!(resolved, root.join("materials"));
+        assert!(!resolved.ends_with("data/materials"));
+        // No ancestor library: plain GUI/CLI default, never data/materials.
+        assert_eq!(
+            resolve_materials_dir(&[PathBuf::from("/nonexistent-bb-start")]),
+            PathBuf::from("materials")
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     fn assign_face(panel: &mut CadPanelState, name: &str, kernel_id: &str) {
         panel.selection.select(TopologyEntityKind::Face, kernel_id, false);
         panel.selection.assign_name(name).unwrap();
@@ -3188,6 +3242,8 @@ mod tests {
     #[test]
     fn install_exact_report_rebinds_anchors_and_selection_status() {
         let mut panel = CadPanelState::new();
+        // Isolate the synthetic anchors below from the preview anchors.
+        panel.doc.topological_names.anchors.clear();
         // Anchors: support matches synthetic face 7 (area edited in
         // tolerance), load matches no face in the report.
         let anchor = |name: &str, area_m2: f64, centroid_m: [f64; 3]| FaceAnchor {
@@ -3645,7 +3701,12 @@ mod tests {
         assert!(panel.selection.named_selections.is_empty());
 
         assign_face(&mut panel, "FixedSupport_01", "real_face_id");
-        // Load reference still missing: fail-closed, not silently skipped.
+        // Load reference resolves via its persisted preview anchor even
+        // with no UI selection: bindings survive save/reopen.
+        assert!(panel.run_preflight().is_empty());
+        // With the anchor gone too, the reference is missing: fail-closed,
+        // not silently skipped.
+        panel.doc.topological_names.anchors.remove("LoadFace_01");
         let issues = panel.run_preflight();
         assert!(
             issues.iter().any(|i| i.contains("LoadFace_01") && i.contains("does not exist")),
@@ -3773,6 +3834,7 @@ mod tests {
 
         // Wrong kind via persisted anchors: name anchored only as an edge.
         let mut panel = CadPanelState::new();
+        panel.doc.topological_names.anchors.remove("FixedSupport_01");
         panel.doc.topological_names.edge_anchors.insert(
             "FixedSupport_01".into(),
             blackbird_cad::document::EdgeAnchor {
@@ -3895,10 +3957,11 @@ mod tests {
 
     #[test]
     fn preflight_failure_prevents_both_job_creations() {
-        // Default preview panel: references exist in the setup but no named
-        // selection or anchor resolves them — both jobs must refuse before
-        // any background job is created.
+        // Preview panel with its persisted anchors removed: references
+        // exist in the setup but no named selection or anchor resolves
+        // them — both jobs must refuse before any background job is created.
         let mut panel = CadPanelState::new();
+        panel.doc.topological_names.anchors.clear();
         let err = panel.start_analysis_job().unwrap_err();
         assert!(err.contains("Preflight blocked analysis"), "{err}");
         assert!(panel.active_job.is_none());

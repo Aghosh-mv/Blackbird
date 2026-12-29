@@ -43,7 +43,9 @@
 
 use std::path::{Path, PathBuf};
 
-use blackbird_cad::document::{CadDocument, CadOperation, DocumentError, NameResolution};
+use blackbird_cad::document::{
+    CadDocument, CadOperation, DocumentError, NameResolution, TopologyFace,
+};
 use blackbird_cad::document_kernel::{
     AnalysisBinding, AnalysisRecord, EngineeringModel, ExactRecomputeReport, MeshSettings,
     StructuralSetup, SurfaceLoadKind, ENGINEERING_SCHEMA_VERSION,
@@ -1434,6 +1436,47 @@ pub fn build_l_bracket_document_preview(
         )?;
     }
 
+    // Persist geometrically truthful anchors for the two named faces.
+    // The preview is a parametric extrusion, so both faces are exact
+    // rectangles known from `params` alone: FixedSupport_01 is the outer
+    // wall face at x = 0 (wall_height x base_width, normal -X) and
+    // LoadFace_01 is the distal base face at x = base_length_m
+    // (base_thickness x base_width, normal +X) — the same faces the
+    // exact-kernel path anchors in `build_l_bracket_document`. Each
+    // rectangle borders four faces (the two profile neighbours plus the
+    // front/back L-profile faces). These are real geometry signatures
+    // for resolution/rebinding, not fabricated viewport selections;
+    // without them the names above would be lost on save/reopen.
+    let half_width = params.base_width_m * 0.5;
+    doc.topological_names.anchor_face(
+        "FixedSupport_01",
+        &TopologyFace {
+            rebuild_id: String::new(),
+            known_name: None,
+            area_m2: params.wall_height_m * params.base_width_m,
+            centroid_m: [0.0, params.wall_height_m * 0.5, half_width],
+            normal: [-1.0, 0.0, 0.0],
+            adjacent_faces: 4,
+            feature_id: Some(base.clone()),
+        },
+    )?;
+    doc.topological_names.anchor_face(
+        "LoadFace_01",
+        &TopologyFace {
+            rebuild_id: String::new(),
+            known_name: None,
+            area_m2: params.base_thickness_m * params.base_width_m,
+            centroid_m: [
+                params.base_length_m,
+                params.base_thickness_m * 0.5,
+                half_width,
+            ],
+            normal: [1.0, 0.0, 0.0],
+            adjacent_faces: 4,
+            feature_id: Some(base),
+        },
+    )?;
+
     doc.set_engineering_model(EngineeringModel {
         schema_version: ENGINEERING_SCHEMA_VERSION.into(),
         material: Some(params.material.clone()),
@@ -2701,10 +2744,24 @@ mod tests {
         assert_eq!(st.fixed_face_names, vec!["FixedSupport_01".to_string()]);
         assert_eq!(st.force_face_name.as_deref(), Some("LoadFace_01"));
 
+        // Preview anchors persist through save/reopen unchanged.
+        let anchors = &model.document.topological_names.anchors;
+        assert_eq!(anchors.len(), 2);
+        let fixed = &anchors["FixedSupport_01"];
+        assert_eq!(fixed.centroid_m[0], 0.0);
+        assert_eq!(fixed.normal, [-1.0, 0.0, 0.0]);
+        let load = &anchors["LoadFace_01"];
+        assert_eq!(load.centroid_m[0], LBracketParams::default().base_length_m);
+        assert_eq!(load.normal, [1.0, 0.0, 0.0]);
+
         let json = serde_json::to_string_pretty(&model.document).unwrap();
         let reloaded = CadDocument::load_json(&json).unwrap();
         assert_eq!(reloaded.parts[0].features.len(), 3);
         assert_eq!(reloaded.engineering, model.document.engineering);
+        assert_eq!(
+            reloaded.topological_names.anchors,
+            model.document.topological_names.anchors
+        );
     }
 
     fn synthetic_cube_fixture() -> (StepVolumeMesh, ExactRecomputeReport) {
