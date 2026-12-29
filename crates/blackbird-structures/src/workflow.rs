@@ -1208,21 +1208,41 @@ impl WorkflowResults {
                     "provenance mesh/load counts do not match the stored scene".to_string(),
                 ));
             }
-            if p.material.name != self.scene.material
-                || (!receipt.material_name.is_empty() && p.material.name != receipt.material_name)
-                || !p.material.density_kg_m3.is_finite()
-                || [
+            // The sole producer solves only with a material record that
+            // passed `validate_for_linear_static_workflow`: isotropic
+            // elastic and strength blocks are both present (so all four
+            // optional properties are recorded, never `None`), density
+            // and modulus are finite and positive, Poisson's ratio is in
+            // (-1, 0.5), and ultimate is at least yield. A provenance
+            // material outside that shape was not the material solved
+            // with, whatever its name claims.
+            let material_complete = matches!(
+                (
                     p.material.youngs_modulus_pa,
                     p.material.poisson_ratio,
                     p.material.yield_strength_pa,
                     p.material.ultimate_strength_pa,
-                ]
-                .into_iter()
-                .flatten()
-                .any(|v| !v.is_finite())
+                ),
+                (Some(e), Some(nu), Some(yield_pa), Some(ultimate_pa))
+                    if e.is_finite()
+                        && e > 0.0
+                        && nu.is_finite()
+                        && nu > -1.0
+                        && nu < 0.5
+                        && yield_pa.is_finite()
+                        && yield_pa > 0.0
+                        && ultimate_pa.is_finite()
+                        && ultimate_pa >= yield_pa
+            );
+            if p.material.name != self.scene.material
+                || (!receipt.material_name.is_empty() && p.material.name != receipt.material_name)
+                || !p.material.density_kg_m3.is_finite()
+                || p.material.density_kg_m3 <= 0.0
+                || !material_complete
             {
                 return Err(invalid(
-                    "provenance material does not match the embedded scene/receipt material"
+                    "provenance material does not match the embedded scene/receipt material, \
+                     or its recorded properties are incomplete/impossible for a solved run"
                         .to_string(),
                 ));
             }
@@ -1235,12 +1255,106 @@ impl WorkflowResults {
                     )));
                 }
             }
-            if p.document_hash.is_empty() {
+            // Provenance identity fields the producer writes as
+            // constants or validated invariants (PLAN_55_60 §7.2): the
+            // units string is fixed, mesh settings passed
+            // `MeshSettings::validate` (finite positive sizes, global
+            // within [min, max], family `tet4`), at least one fixed
+            // face and one load face resolved by name, the document and
+            // setup hashes are SHA-256 lower-hex, no timestamp is
+            // fabricated, and the only warning ever recorded is the
+            // mesh-provenance-unavailable one (which accompanies a
+            // missing mesh-provenance record, never a present one).
+            // Editing any of these into a false provenance refuses by
+            // name instead of loading as verified. Deliberately not
+            // pinned: a missing mesh-provenance record with no warning
+            // (genuine pre-mesh-provenance files), the face names
+            // themselves (face_bindings carry no persistent names to
+            // bind them against), and `body_hash` shape (kernel-defined).
+            // A future producer writing different units/family/warnings
+            // or a real timestamp needs a schema bump, not a silent pass.
+            let is_sha256_hex = |hash: &str| {
+                hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            if !is_sha256_hex(&p.document_hash) {
+                return Err(invalid(format!(
+                    "provenance document_hash '{}' is not a SHA-256 hash; freshness \
+                     cannot be established",
+                    p.document_hash
+                )));
+            }
+            if let Some(setup_hash) = &p.engineering_setup_hash {
+                if !is_sha256_hex(setup_hash) {
+                    return Err(invalid(format!(
+                        "provenance engineering_setup_hash '{setup_hash}' is not a \
+                         SHA-256 hash"
+                    )));
+                }
+            }
+            if p.part_id.trim().is_empty() {
                 return Err(invalid(
-                    "provenance document_hash is empty; freshness cannot be \
-                     established"
+                    "provenance part_id is blank; the solved part cannot be established"
                         .to_string(),
                 ));
+            }
+            if p.units != "SI (m, N, Pa, N*m)" {
+                return Err(invalid(format!(
+                    "provenance units '{}' are not the SI units this workflow solves in",
+                    p.units
+                )));
+            }
+            let mesh_sizes_valid = p.mesh_global_size_m.is_finite()
+                && p.mesh_global_size_m > 0.0
+                && [p.mesh_min_size_m, p.mesh_max_size_m]
+                    .into_iter()
+                    .flatten()
+                    .all(|size| size.is_finite() && size > 0.0)
+                && p.mesh_min_size_m
+                    .is_none_or(|min| min <= p.mesh_global_size_m)
+                && p.mesh_max_size_m
+                    .is_none_or(|max| p.mesh_global_size_m <= max);
+            if !mesh_sizes_valid || p.mesh_element_family != "tet4" {
+                return Err(invalid(format!(
+                    "provenance mesh settings (global {} m, min {:?} m, max {:?} m, \
+                     family '{}') are not settings this workflow meshes with",
+                    p.mesh_global_size_m, p.mesh_min_size_m, p.mesh_max_size_m,
+                    p.mesh_element_family
+                )));
+            }
+            for (field, names) in [
+                ("fixed_face_names", &p.fixed_face_names),
+                ("load_face_names", &p.load_face_names),
+            ] {
+                if names.is_empty() || names.iter().any(|name| name.trim().is_empty()) {
+                    return Err(invalid(format!(
+                        "provenance {field} {names:?} does not name the faces this \
+                         workflow resolved; a saved run always has at least one \
+                         fixed face and one load face"
+                    )));
+                }
+            }
+            if p.recorded_at_unix_seconds.is_some() {
+                return Err(invalid(
+                    "provenance recorded_at_unix_seconds is set; this workflow uses \
+                     no clock source and never fabricates a run timestamp"
+                        .to_string(),
+                ));
+            }
+            let warnings_valid = p.warnings.len() <= 1
+                && p.warnings.iter().all(|warning| {
+                    warning
+                        .strip_prefix("mesh_provenance_unavailable: ")
+                        .is_some_and(|reason| !reason.trim().is_empty())
+                })
+                && (p.warnings.is_empty() || self.mesh_provenance.is_none());
+            if !warnings_valid {
+                return Err(invalid(format!(
+                    "provenance warnings {:?} are not warnings this workflow records",
+                    p.warnings
+                )));
             }
         }
         if let Some(mesh_provenance) = &self.mesh_provenance {
@@ -4709,6 +4823,118 @@ mod tests {
                 "mesh-provenance-without-provenance",
                 &(|v: &mut serde_json::Value| {
                     v.as_object_mut().unwrap().remove("provenance");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            // Provenance-identity binding (PLAN_55_60 §7.2): fields the
+            // sole producer writes as constants or validated invariants
+            // (units, mesh sizes/family, fixed/load face lists, complete
+            // material properties, SHA-256 hash shapes, no fabricated
+            // timestamp, only the mesh-provenance-unavailable warning)
+            // must not be editable into a false provenance that still
+            // loads as verified.
+            (
+                "provenance-units-imperial",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["units"] = serde_json::json!("imperial (in, lbf, psi)");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-mesh-global-size-negative",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["mesh_global_size_m"] = serde_json::json!(-0.5);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-mesh-sizes-inverted",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["mesh_min_size_m"] = serde_json::json!(2.0);
+                    v["provenance"]["mesh_max_size_m"] = serde_json::json!(1.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-mesh-family-hex8",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["mesh_element_family"] = serde_json::json!("hex8");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-fixed-faces-emptied",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["fixed_face_names"] = serde_json::json!([]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-load-faces-emptied",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["load_face_names"] = serde_json::json!([]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-fixed-face-blank",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["fixed_face_names"] = serde_json::json!(["  "]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-material-modulus-removed",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["material"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("youngs_modulus_pa");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-material-poisson-singular",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["material"]["poisson_ratio"] = serde_json::json!(0.5);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-material-density-negative",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["material"]["density_kg_m3"] = serde_json::json!(-2810.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-material-ultimate-below-yield",
+                &(|v: &mut serde_json::Value| {
+                    let yield_pa = v["provenance"]["material"]["yield_strength_pa"]
+                        .as_f64()
+                        .unwrap();
+                    v["provenance"]["material"]["ultimate_strength_pa"] =
+                        serde_json::json!(yield_pa / 2.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-document-hash-not-a-hash",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["document_hash"] = serde_json::json!("doc-hash");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-setup-hash-not-a-hash",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["engineering_setup_hash"] = serde_json::json!("setup-hash");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-part-id-blank",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["part_id"] = serde_json::json!("");
+                    v["mesh_provenance"]["source_part_id"] = serde_json::json!("");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-recorded-at-invented",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["recorded_at_unix_seconds"] = serde_json::json!(1_700_000_000);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-warning-invented",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["warnings"] = serde_json::json!(["solver diverged"]);
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
             // Face-bindings binding: the top-level face_bindings block
