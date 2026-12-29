@@ -752,23 +752,55 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
             RowTone::Warning,
         )];
     };
-    let kinds = if q.element_counts_by_kind.is_empty() {
-        "no elements by kind reported".to_string()
-    } else {
-        q.element_counts_by_kind
+    // The producer increments exactly one element_counts_by_kind
+    // entry per element, under a non-blank snake-case kind name and
+    // only ever upward from zero, so every recorded kind count is
+    // at least 1 and the kind counts sum to the element total (an
+    // empty map reconciles only with zero elements). A breakdown
+    // that does not reconcile is inconsistent and is never rendered
+    // as fact; the node/element totals are stated only as recorded.
+    // Counts are integers, so no NaN/Inf can appear here.
+    let kind_count_sum = q
+        .element_counts_by_kind
+        .values()
+        .fold(0_usize, |sum, count| sum.saturating_add(*count));
+    let kinds_reconcile = kind_count_sum == q.element_count
+        && q.element_counts_by_kind
             .iter()
-            .map(|(kind, count)| format!("{kind}: {count}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut rows = vec![row(
-        "Mesh",
-        format!(
-            "{} nodes, {} elements ({kinds})",
-            q.node_count, q.element_count
-        ),
-        RowTone::Neutral,
-    )];
+            .all(|(kind, count)| *count > 0 && !kind.trim().is_empty());
+    let mut rows = vec![if kinds_reconcile {
+        let kinds = if q.element_counts_by_kind.is_empty() {
+            "no elements by kind reported".to_string()
+        } else {
+            q.element_counts_by_kind
+                .iter()
+                .map(|(kind, count)| format!("{kind}: {count}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        row(
+            "Mesh",
+            format!(
+                "{} nodes, {} elements ({kinds})",
+                q.node_count, q.element_count
+            ),
+            RowTone::Neutral,
+        )
+    } else {
+        row(
+            "Mesh",
+            format!(
+                "UNAVAILABLE — recorded element counts by kind do not \
+                 reconcile with the recorded element total ({} nodes, {} \
+                 elements recorded; a kind count is zero, a kind name is \
+                 blank, or the kind counts do not sum to the element \
+                 total); inconsistent report, kind breakdown not shown, \
+                 not assumed good.",
+                q.node_count, q.element_count
+            ),
+            RowTone::Warning,
+        )
+    }];
     rows.push(match q.characteristic_size_m {
         // The producer sets h only from a positive total volume over
         // a positive volume-element count, so a recorded h that is
@@ -1441,21 +1473,46 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
             RowTone::Neutral,
         ),
     });
-    let health_tone = if q.inverted_count > 0 || q.nonfinite_count > 0 || q.malformed_count > 0 {
-        RowTone::Error
-    } else if q.degenerate_count > 0 {
-        RowTone::Warning
+    // Each health count increments at most once per element in the
+    // producer, so each is at most the element total; they may
+    // overlap on the same element (an inverted element can also be
+    // degenerate), so their sum is deliberately not guarded. A
+    // count above the total is inconsistent and the health figures
+    // are never rendered as fact.
+    if q.degenerate_count > q.element_count
+        || q.inverted_count > q.element_count
+        || q.nonfinite_count > q.element_count
+        || q.malformed_count > q.element_count
+    {
+        rows.push(row(
+            "Element health",
+            format!(
+                "UNAVAILABLE — a recorded element-health count exceeds \
+                 the recorded element total ({} elements recorded); \
+                 inconsistent report, health counts not shown, not \
+                 assumed healthy.",
+                q.element_count
+            ),
+            RowTone::Warning,
+        ));
     } else {
-        RowTone::Ok
-    };
-    rows.push(row(
-        "Element health",
-        format!(
-            "{} degenerate, {} inverted, {} nonfinite, {} malformed",
-            q.degenerate_count, q.inverted_count, q.nonfinite_count, q.malformed_count
-        ),
-        health_tone,
-    ));
+        let health_tone = if q.inverted_count > 0 || q.nonfinite_count > 0 || q.malformed_count > 0
+        {
+            RowTone::Error
+        } else if q.degenerate_count > 0 {
+            RowTone::Warning
+        } else {
+            RowTone::Ok
+        };
+        rows.push(row(
+            "Element health",
+            format!(
+                "{} degenerate, {} inverted, {} nonfinite, {} malformed",
+                q.degenerate_count, q.inverted_count, q.nonfinite_count, q.malformed_count
+            ),
+            health_tone,
+        ));
+    }
     // Per-group detail reconciles only when the named-group counts
     // plus the blank-tag count equal the tagged total, as every
     // report the structures code produces guarantees. A mismatch
@@ -1508,26 +1565,45 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
             q.blank_physical_tag_count
         ));
     }
-    rows.push(row(
-        "Physical groups",
-        format!(
-            "{} of {} elements tagged, {} untagged; {} node sets, {} element sets; {}",
-            q.physical_tagged_element_count,
-            q.element_count,
-            q.untagged_element_count,
-            q.node_set_count,
-            q.element_set_count,
-            group_detail
-        ),
-        if (q.element_count > 0 && q.physical_tagged_element_count == 0)
-            || q.blank_physical_tag_count > 0
-            || !group_detail_recorded
-        {
-            RowTone::Warning
-        } else {
-            RowTone::Neutral
-        },
-    ));
+    // The producer increments exactly one of the tagged/untagged
+    // counts per element, so the two sum to the element total. A
+    // mismatch is inconsistent: the tagged/untagged figures (and
+    // the per-group detail built on them) are never rendered as
+    // fact, so the whole row is UNAVAILABLE.
+    if q.physical_tagged_element_count
+        .saturating_add(q.untagged_element_count)
+        != q.element_count
+    {
+        rows.push(row(
+            "Physical groups",
+            "UNAVAILABLE — recorded tagged and untagged element counts \
+             do not reconcile with the recorded element total; \
+             inconsistent report, physical-group figures not shown, \
+             not assumed tagged or untagged.",
+            RowTone::Warning,
+        ));
+    } else {
+        rows.push(row(
+            "Physical groups",
+            format!(
+                "{} of {} elements tagged, {} untagged; {} node sets, {} element sets; {}",
+                q.physical_tagged_element_count,
+                q.element_count,
+                q.untagged_element_count,
+                q.node_set_count,
+                q.element_set_count,
+                group_detail
+            ),
+            if (q.element_count > 0 && q.physical_tagged_element_count == 0)
+                || q.blank_physical_tag_count > 0
+                || !group_detail_recorded
+            {
+                RowTone::Warning
+            } else {
+                RowTone::Neutral
+            },
+        ));
+    }
     // Unreferenced nodes: a recorded count above 0 always warns. A
     // recorded 0 is shown as the recorded value only when the
     // per-group detail reconciles (evidence this report carries the
@@ -4468,6 +4544,152 @@ mod tests {
             !row.value.contains("NaN") && !row.value.contains("inf"),
             "{row:?}"
         );
+        assert_eq!(row.tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn mesh_quality_mesh_health_and_physical_group_count_states() {
+        fn find_row(report: &MeshQualityReport, label: &str) -> DisplayRow {
+            mesh_quality_rows(Some(report))
+                .into_iter()
+                .find(|r| r.label == label)
+                .unwrap_or_else(|| panic!("{label} row present"))
+        }
+
+        // Valid full report: the three rows render exactly as
+        // recorded (also pinned by the exact-rows test above), and
+        // an empty kind map with zero elements is valid, not a
+        // mismatch.
+        let row = find_row(&full_quality_report(), "Mesh");
+        assert_eq!(row.value, "1234 nodes, 567 elements (tet4: 500, tri3: 67)");
+        assert_eq!(row.tone, RowTone::Neutral);
+        let row = find_row(&full_quality_report(), "Element health");
+        assert_eq!(
+            row.value,
+            "2 degenerate, 1 inverted, 0 nonfinite, 1 malformed"
+        );
+        assert_eq!(row.tone, RowTone::Error);
+        let row = find_row(&full_quality_report(), "Physical groups");
+        assert_eq!(
+            row.value,
+            "67 of 567 elements tagged, 500 untagged; 2 node sets, \
+             3 element sets; per-group counts: fixed: 20, load: 47"
+        );
+        assert_eq!(row.tone, RowTone::Neutral);
+        let row = find_row(&MeshQualityReport::default(), "Mesh");
+        assert_eq!(
+            row.value,
+            "0 nodes, 0 elements (no elements by kind reported)"
+        );
+        assert_eq!(row.tone, RowTone::Neutral);
+
+        // Kind counts not summing to the element total, in either
+        // direction: the breakdown is UNAVAILABLE, never rendered
+        // as fact, while the totals are stated only as recorded.
+        for tet4_count in [499_usize, 501] {
+            let mut bad = full_quality_report();
+            bad.element_counts_by_kind
+                .insert("tet4".to_string(), tet4_count);
+            let row = find_row(&bad, "Mesh");
+            assert!(
+                row.value
+                    .starts_with("UNAVAILABLE — recorded element counts by kind do not reconcile"),
+                "{row:?}"
+            );
+            assert!(row.value.contains("567 elements recorded"), "{row:?}");
+            assert!(row.value.contains("not assumed good"), "{row:?}");
+            assert!(!row.value.contains("tet4:"), "{row:?}");
+            assert_eq!(row.tone, RowTone::Warning);
+        }
+
+        // A zero-count kind cannot come from the producer (entries
+        // only increment), even when the sum still reconciles.
+        let mut zero_kind = full_quality_report();
+        zero_kind
+            .element_counts_by_kind
+            .insert("hex8".to_string(), 0);
+        let row = find_row(&zero_kind, "Mesh");
+        assert!(row.value.starts_with("UNAVAILABLE"), "{row:?}");
+        assert!(!row.value.contains("hex8"), "{row:?}");
+        assert_eq!(row.tone, RowTone::Warning);
+
+        // A blank or whitespace-only kind name likewise, even when
+        // the sum reconciles.
+        for blank_name in ["", "  "] {
+            let mut blank_kind = full_quality_report();
+            blank_kind.element_counts_by_kind = [
+                ("tet4".to_string(), 500_usize),
+                (blank_name.to_string(), 67),
+            ]
+            .into_iter()
+            .collect();
+            let row = find_row(&blank_kind, "Mesh");
+            assert!(row.value.starts_with("UNAVAILABLE"), "{row:?}");
+            assert!(!row.value.contains("tet4:"), "{row:?}");
+            assert_eq!(row.tone, RowTone::Warning);
+        }
+
+        // Each health count above the element total is
+        // inconsistent: UNAVAILABLE, never assumed healthy, and the
+        // recorded figures are not rendered.
+        for field in 0..4 {
+            let mut bad = full_quality_report();
+            match field {
+                0 => bad.degenerate_count = bad.element_count + 1,
+                1 => bad.inverted_count = bad.element_count + 1,
+                2 => bad.nonfinite_count = bad.element_count + 1,
+                _ => bad.malformed_count = bad.element_count + 1,
+            }
+            let row = find_row(&bad, "Element health");
+            assert!(
+                row.value
+                    .starts_with("UNAVAILABLE — a recorded element-health count exceeds"),
+                "{row:?}"
+            );
+            assert!(row.value.contains("not assumed healthy"), "{row:?}");
+            assert!(!row.value.contains("568"), "{row:?}");
+            assert_eq!(row.tone, RowTone::Warning);
+        }
+
+        // Boundary: every health count equal to the element total
+        // is valid — the counts may overlap on the same elements,
+        // so their sum is not guarded.
+        let mut boundary = full_quality_report();
+        boundary.degenerate_count = boundary.element_count;
+        boundary.inverted_count = boundary.element_count;
+        boundary.nonfinite_count = boundary.element_count;
+        boundary.malformed_count = boundary.element_count;
+        let row = find_row(&boundary, "Element health");
+        assert_eq!(
+            row.value,
+            "567 degenerate, 567 inverted, 567 nonfinite, 567 malformed"
+        );
+        assert_eq!(row.tone, RowTone::Error);
+
+        // Tagged plus untagged not equalling the element total, in
+        // either direction: the whole row is UNAVAILABLE and no
+        // tagged/untagged or per-group figure renders as fact.
+        for untagged_count in [499_usize, 501] {
+            let mut bad = full_quality_report();
+            bad.untagged_element_count = untagged_count;
+            let row = find_row(&bad, "Physical groups");
+            assert!(
+                row.value
+                    .starts_with("UNAVAILABLE — recorded tagged and untagged element counts"),
+                "{row:?}"
+            );
+            assert!(!row.value.contains("67 of 567"), "{row:?}");
+            assert!(!row.value.contains("per-group counts: fixed"), "{row:?}");
+            assert_eq!(row.tone, RowTone::Warning);
+        }
+
+        // Saturating sum: an overflowing tagged count mismatches
+        // rather than wrapping or panicking.
+        let mut overflow = full_quality_report();
+        overflow.physical_tagged_element_count = usize::MAX;
+        overflow.untagged_element_count = 1;
+        let row = find_row(&overflow, "Physical groups");
+        assert!(row.value.starts_with("UNAVAILABLE"), "{row:?}");
         assert_eq!(row.tone, RowTone::Warning);
     }
 
