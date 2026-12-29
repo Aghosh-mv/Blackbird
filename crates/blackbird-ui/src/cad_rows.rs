@@ -869,32 +869,65 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
         ),
     });
     rows.push(match q.hex8_scaled_jacobian_min {
-        // A non-finite or unmeasured minimum is never rendered as a
-        // number: it is UNAVAILABLE, exactly like a legacy report
-        // written before the metric existed.
-        Some(min_sj) if min_sj.is_finite() && q.hex8_scaled_jacobian_measured_count > 0 => row(
+        // Scaled Jacobian lies in [-1, 1], the mean in [min, 1], and
+        // poor elements are a subset of the measured ones; a recorded
+        // minimum/counts outside that cannot describe the measured
+        // elements and are never rendered. A mean outside [min, 1]
+        // (or non-finite) is filtered to "unavailable", as in the
+        // neighbouring quality rows.
+        Some(min_sj)
+            if min_sj.is_finite()
+                && (-1.0..=1.0).contains(&min_sj)
+                && q.hex8_scaled_jacobian_measured_count > 0
+                && q.poor_hex8_scaled_jacobian_count <= q.hex8_scaled_jacobian_measured_count =>
+        {
+            row(
+                "Hex8 scaled Jacobian",
+                format!(
+                    "min {min_sj:.4}{}, mean {} ({} Hex8 elements measured, \
+                     {} below the warn threshold; 1 is a perfect cube, \
+                     negative is inverted)",
+                    q.worst_hex8_scaled_jacobian_element_id
+                        .map(|id| format!(" on element {id}"))
+                        .unwrap_or_else(|| ", element id unavailable".to_string()),
+                    q.hex8_scaled_jacobian_mean
+                        .filter(|mean| { mean.is_finite() && *mean >= min_sj && *mean <= 1.0 })
+                        .map(|mean| format!("{mean:.4}"))
+                        .unwrap_or_else(|| "unavailable".to_string()),
+                    q.hex8_scaled_jacobian_measured_count,
+                    q.poor_hex8_scaled_jacobian_count
+                ),
+                if q.poor_hex8_scaled_jacobian_count > 0 {
+                    RowTone::Warning
+                } else {
+                    RowTone::Neutral
+                },
+            )
+        }
+        Some(_) => row(
             "Hex8 scaled Jacobian",
-            format!(
-                "min {min_sj:.4}{}, mean {} ({} Hex8 elements measured, \
-                 {} below the warn threshold; 1 is a perfect cube, \
-                 negative is inverted)",
-                q.worst_hex8_scaled_jacobian_element_id
-                    .map(|id| format!(" on element {id}"))
-                    .unwrap_or_else(|| ", element id unavailable".to_string()),
-                q.hex8_scaled_jacobian_mean
-                    .filter(|mean| mean.is_finite())
-                    .map(|mean| format!("{mean:.4}"))
-                    .unwrap_or_else(|| "unavailable".to_string()),
-                q.hex8_scaled_jacobian_measured_count,
-                q.poor_hex8_scaled_jacobian_count
-            ),
-            if q.poor_hex8_scaled_jacobian_count > 0 {
-                RowTone::Warning
-            } else {
-                RowTone::Neutral
-            },
+            "UNAVAILABLE — recorded Hex8 scaled Jacobian statistics are \
+             non-finite or inconsistent (minimum outside [-1, 1], no \
+             measured elements behind it, or more poor elements than \
+             measured); not assumed good.",
+            RowTone::Warning,
         ),
-        _ => row(
+        // No minimum but measured/poor counts or a mean recorded:
+        // the producer records a minimum whenever it measures an
+        // element, so this is inconsistent, not nothing-measured.
+        None if q.hex8_scaled_jacobian_measured_count > 0
+            || q.poor_hex8_scaled_jacobian_count > 0
+            || q.hex8_scaled_jacobian_mean.is_some() =>
+        {
+            row(
+                "Hex8 scaled Jacobian",
+                "UNAVAILABLE — Hex8 scaled Jacobian counts or a mean are \
+                 recorded but no minimum is; inconsistent report, not \
+                 assumed good.",
+                RowTone::Warning,
+            )
+        }
+        None => row(
             "Hex8 scaled Jacobian",
             "UNAVAILABLE — no Hex8 elements measured for scaled Jacobian \
              (none present, all excluded as degenerate/non-finite, or a \
@@ -903,31 +936,66 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
         ),
     });
     rows.push(match q.tri_quality_min {
-        // A non-finite or unmeasured minimum is never rendered as a
-        // number: it is UNAVAILABLE, exactly like a legacy report
-        // written before the metric existed.
-        Some(min_q) if min_q.is_finite() && q.tri_quality_measured_count > 0 => row(
+        // Mean-ratio q for a measured (non-degenerate) triangle lies
+        // in (0, 1], the mean in [min, 1], and poor elements are a
+        // subset of the measured ones; a recorded minimum/counts
+        // outside that cannot describe the measured triangles and
+        // are never rendered. A mean outside [min, 1] (or
+        // non-finite) is filtered to "unavailable", as in the
+        // neighbouring quality rows.
+        Some(min_q)
+            if min_q.is_finite()
+                && min_q > 0.0
+                && min_q <= 1.0
+                && q.tri_quality_measured_count > 0
+                && q.poor_tri_quality_count <= q.tri_quality_measured_count =>
+        {
+            row(
+                "Tri3 mean-ratio q",
+                format!(
+                    "min {min_q:.4}{}, mean {} ({} Tri3 elements measured, \
+                     {} below the warn threshold; q = 1 is equilateral)",
+                    q.worst_tri_id
+                        .map(|id| format!(" on element {id}"))
+                        .unwrap_or_else(|| ", element id unavailable".to_string()),
+                    q.tri_quality_mean
+                        .filter(|mean| { mean.is_finite() && *mean >= min_q && *mean <= 1.0 })
+                        .map(|mean| format!("{mean:.4}"))
+                        .unwrap_or_else(|| "unavailable".to_string()),
+                    q.tri_quality_measured_count,
+                    q.poor_tri_quality_count
+                ),
+                if q.poor_tri_quality_count > 0 {
+                    RowTone::Warning
+                } else {
+                    RowTone::Neutral
+                },
+            )
+        }
+        Some(_) => row(
             "Tri3 mean-ratio q",
-            format!(
-                "min {min_q:.4}{}, mean {} ({} Tri3 elements measured, \
-                 {} below the warn threshold; q = 1 is equilateral)",
-                q.worst_tri_id
-                    .map(|id| format!(" on element {id}"))
-                    .unwrap_or_else(|| ", element id unavailable".to_string()),
-                q.tri_quality_mean
-                    .filter(|mean| mean.is_finite())
-                    .map(|mean| format!("{mean:.4}"))
-                    .unwrap_or_else(|| "unavailable".to_string()),
-                q.tri_quality_measured_count,
-                q.poor_tri_quality_count
-            ),
-            if q.poor_tri_quality_count > 0 {
-                RowTone::Warning
-            } else {
-                RowTone::Neutral
-            },
+            "UNAVAILABLE — recorded Tri3 mean-ratio q statistics are \
+             non-finite or inconsistent (minimum outside (0, 1], no \
+             measured elements behind it, or more poor elements than \
+             measured); not assumed good.",
+            RowTone::Warning,
         ),
-        _ => row(
+        // No minimum but measured/poor counts or a mean recorded:
+        // the producer records a minimum whenever it measures a
+        // triangle, so this is inconsistent, not nothing-measured.
+        None if q.tri_quality_measured_count > 0
+            || q.poor_tri_quality_count > 0
+            || q.tri_quality_mean.is_some() =>
+        {
+            row(
+                "Tri3 mean-ratio q",
+                "UNAVAILABLE — Tri3 mean-ratio q counts or a mean are \
+                 recorded but no minimum is; inconsistent report, not \
+                 assumed good.",
+                RowTone::Warning,
+            )
+        }
+        None => row(
             "Tri3 mean-ratio q",
             "UNAVAILABLE — no Tri3 elements measured for mean-ratio q \
              (none present, all excluded as degenerate/non-finite, or a \
@@ -936,32 +1004,65 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
         ),
     });
     rows.push(match q.quad4_scaled_jacobian_min {
-        // A non-finite or unmeasured minimum is never rendered as a
-        // number: it is UNAVAILABLE, exactly like a legacy report
-        // written before the metric existed.
-        Some(min_sj) if min_sj.is_finite() && q.quad4_scaled_jacobian_measured_count > 0 => row(
+        // Scaled Jacobian lies in [-1, 1], the mean in [min, 1], and
+        // poor elements are a subset of the measured ones; a recorded
+        // minimum/counts outside that cannot describe the measured
+        // elements and are never rendered. A mean outside [min, 1]
+        // (or non-finite) is filtered to "unavailable", as in the
+        // neighbouring quality rows.
+        Some(min_sj)
+            if min_sj.is_finite()
+                && (-1.0..=1.0).contains(&min_sj)
+                && q.quad4_scaled_jacobian_measured_count > 0
+                && q.poor_quad4_scaled_jacobian_count <= q.quad4_scaled_jacobian_measured_count =>
+        {
+            row(
+                "Quad4 scaled Jacobian",
+                format!(
+                    "min {min_sj:.4}{}, mean {} ({} Quad4 elements measured, \
+                     {} below the warn threshold; 1 is a perfect square, \
+                     negative is concave)",
+                    q.worst_quad4_scaled_jacobian_element_id
+                        .map(|id| format!(" on element {id}"))
+                        .unwrap_or_else(|| ", element id unavailable".to_string()),
+                    q.quad4_scaled_jacobian_mean
+                        .filter(|mean| { mean.is_finite() && *mean >= min_sj && *mean <= 1.0 })
+                        .map(|mean| format!("{mean:.4}"))
+                        .unwrap_or_else(|| "unavailable".to_string()),
+                    q.quad4_scaled_jacobian_measured_count,
+                    q.poor_quad4_scaled_jacobian_count
+                ),
+                if q.poor_quad4_scaled_jacobian_count > 0 {
+                    RowTone::Warning
+                } else {
+                    RowTone::Neutral
+                },
+            )
+        }
+        Some(_) => row(
             "Quad4 scaled Jacobian",
-            format!(
-                "min {min_sj:.4}{}, mean {} ({} Quad4 elements measured, \
-                 {} below the warn threshold; 1 is a perfect square, \
-                 negative is concave)",
-                q.worst_quad4_scaled_jacobian_element_id
-                    .map(|id| format!(" on element {id}"))
-                    .unwrap_or_else(|| ", element id unavailable".to_string()),
-                q.quad4_scaled_jacobian_mean
-                    .filter(|mean| mean.is_finite())
-                    .map(|mean| format!("{mean:.4}"))
-                    .unwrap_or_else(|| "unavailable".to_string()),
-                q.quad4_scaled_jacobian_measured_count,
-                q.poor_quad4_scaled_jacobian_count
-            ),
-            if q.poor_quad4_scaled_jacobian_count > 0 {
-                RowTone::Warning
-            } else {
-                RowTone::Neutral
-            },
+            "UNAVAILABLE — recorded Quad4 scaled Jacobian statistics are \
+             non-finite or inconsistent (minimum outside [-1, 1], no \
+             measured elements behind it, or more poor elements than \
+             measured); not assumed good.",
+            RowTone::Warning,
         ),
-        _ => row(
+        // No minimum but measured/poor counts or a mean recorded:
+        // the producer records a minimum whenever it measures an
+        // element, so this is inconsistent, not nothing-measured.
+        None if q.quad4_scaled_jacobian_measured_count > 0
+            || q.poor_quad4_scaled_jacobian_count > 0
+            || q.quad4_scaled_jacobian_mean.is_some() =>
+        {
+            row(
+                "Quad4 scaled Jacobian",
+                "UNAVAILABLE — Quad4 scaled Jacobian counts or a mean are \
+                 recorded but no minimum is; inconsistent report, not \
+                 assumed good.",
+                RowTone::Warning,
+            )
+        }
+        None => row(
             "Quad4 scaled Jacobian",
             "UNAVAILABLE — no Quad4 elements measured for scaled Jacobian \
              (none present, all excluded as degenerate/non-finite, or a \
@@ -970,13 +1071,17 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
         ),
     });
     rows.push(match q.tri_skewness_max {
-        // A non-finite, unmeasured, or out-of-range ([0, 1]) maximum
-        // is never rendered as a number: it is UNAVAILABLE, exactly
-        // like a legacy report written before skewness was recorded.
+        // Skewness lies in [0, 1], the mean in [0, max], and poor
+        // elements are a subset of the measured ones; a recorded
+        // maximum/counts outside that cannot describe the measured
+        // triangles and are never rendered. A mean outside [0, max]
+        // (or non-finite) is filtered to "unavailable", as in the
+        // neighbouring quality rows.
         Some(max_skew)
             if max_skew.is_finite()
                 && (0.0..=1.0).contains(&max_skew)
-                && q.tri_skewness_measured_count > 0 =>
+                && q.tri_skewness_measured_count > 0
+                && q.poor_tri_skewness_count <= q.tri_skewness_measured_count =>
         {
             row(
                 "Tri3 skewness",
@@ -987,7 +1092,7 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
                         .map(|id| format!(" on element {id}"))
                         .unwrap_or_else(|| ", element id unavailable".to_string()),
                     q.tri_skewness_mean
-                        .filter(|mean| mean.is_finite() && (0.0..=1.0).contains(mean))
+                        .filter(|mean| { mean.is_finite() && *mean >= 0.0 && *mean <= max_skew })
                         .map(|mean| format!("{mean:.4}"))
                         .unwrap_or_else(|| "unavailable".to_string()),
                     q.tri_skewness_measured_count,
@@ -1000,7 +1105,30 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
                 },
             )
         }
-        _ => row(
+        Some(_) => row(
+            "Tri3 skewness",
+            "UNAVAILABLE — recorded Tri3 skewness statistics are \
+             non-finite or inconsistent (maximum outside [0, 1], no \
+             measured elements behind it, or more poor elements than \
+             measured); not assumed good.",
+            RowTone::Warning,
+        ),
+        // No maximum but measured/poor counts or a mean recorded:
+        // the producer records a maximum whenever it measures a
+        // triangle, so this is inconsistent, not nothing-measured.
+        None if q.tri_skewness_measured_count > 0
+            || q.poor_tri_skewness_count > 0
+            || q.tri_skewness_mean.is_some() =>
+        {
+            row(
+                "Tri3 skewness",
+                "UNAVAILABLE — Tri3 skewness counts or a mean are \
+                 recorded but no maximum is; inconsistent report, not \
+                 assumed good.",
+                RowTone::Warning,
+            )
+        }
+        None => row(
             "Tri3 skewness",
             "UNAVAILABLE — no Tri3 elements measured for skewness \
              (none present, all excluded as degenerate/non-finite, or a \
@@ -1009,10 +1137,17 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
         ),
     });
     rows.push(match q.quad4_skewness_max {
+        // Skewness lies in [0, 1], the mean in [0, max], and poor
+        // elements are a subset of the measured ones; a recorded
+        // maximum/counts outside that cannot describe the measured
+        // elements and are never rendered. A mean outside [0, max]
+        // (or non-finite) is filtered to "unavailable", as in the
+        // neighbouring quality rows.
         Some(max_skew)
             if max_skew.is_finite()
                 && (0.0..=1.0).contains(&max_skew)
-                && q.quad4_skewness_measured_count > 0 =>
+                && q.quad4_skewness_measured_count > 0
+                && q.poor_quad4_skewness_count <= q.quad4_skewness_measured_count =>
         {
             row(
                 "Quad4 skewness",
@@ -1024,7 +1159,7 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
                         .map(|id| format!(" on element {id}"))
                         .unwrap_or_else(|| ", element id unavailable".to_string()),
                     q.quad4_skewness_mean
-                        .filter(|mean| mean.is_finite() && (0.0..=1.0).contains(mean))
+                        .filter(|mean| { mean.is_finite() && *mean >= 0.0 && *mean <= max_skew })
                         .map(|mean| format!("{mean:.4}"))
                         .unwrap_or_else(|| "unavailable".to_string()),
                     q.quad4_skewness_measured_count,
@@ -1037,7 +1172,30 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
                 },
             )
         }
-        _ => row(
+        Some(_) => row(
+            "Quad4 skewness",
+            "UNAVAILABLE — recorded Quad4 skewness statistics are \
+             non-finite or inconsistent (maximum outside [0, 1], no \
+             measured elements behind it, or more poor elements than \
+             measured); not assumed good.",
+            RowTone::Warning,
+        ),
+        // No maximum but measured/poor counts or a mean recorded:
+        // the producer records a maximum whenever it measures an
+        // element, so this is inconsistent, not nothing-measured.
+        None if q.quad4_skewness_measured_count > 0
+            || q.poor_quad4_skewness_count > 0
+            || q.quad4_skewness_mean.is_some() =>
+        {
+            row(
+                "Quad4 skewness",
+                "UNAVAILABLE — Quad4 skewness counts or a mean are \
+                 recorded but no maximum is; inconsistent report, not \
+                 assumed good.",
+                RowTone::Warning,
+            )
+        }
+        None => row(
             "Quad4 skewness",
             "UNAVAILABLE — no Quad4 elements measured for skewness \
              (none present, all excluded as degenerate/non-finite, or a \
@@ -4398,6 +4556,381 @@ mod tests {
                 !row.value.contains("NaN") && !row.value.contains("inf"),
                 "{row:?}"
             );
+        }
+    }
+
+    #[test]
+    fn mesh_quality_hex8_tri3_quad4_skewness_states() {
+        fn find_row(report: &MeshQualityReport, label: &str) -> DisplayRow {
+            mesh_quality_rows(Some(report))
+                .into_iter()
+                .find(|r| r.label == label)
+                .unwrap_or_else(|| panic!("{label} row present"))
+        }
+        type Mutate = fn(&mut MeshQualityReport);
+
+        // Valid boundary values still render: scaled Jacobian at
+        // -1/1, Tri3 q at 1, skewness at 0/1.
+        for (label, mutate, needle) in [
+            (
+                "Hex8 scaled Jacobian",
+                (|q: &mut MeshQualityReport| {
+                    q.hex8_scaled_jacobian_min = Some(-1.0);
+                    q.hex8_scaled_jacobian_mean = Some(-1.0);
+                }) as Mutate,
+                "min -1.0000 on element 11, mean -1.0000",
+            ),
+            (
+                "Tri3 mean-ratio q",
+                (|q: &mut MeshQualityReport| {
+                    q.tri_quality_min = Some(1.0);
+                    q.tri_quality_mean = Some(1.0);
+                    q.poor_tri_quality_count = 0;
+                }) as Mutate,
+                "min 1.0000 on element 13, mean 1.0000",
+            ),
+            (
+                "Quad4 scaled Jacobian",
+                (|q: &mut MeshQualityReport| {
+                    q.quad4_scaled_jacobian_min = Some(-1.0);
+                    q.quad4_scaled_jacobian_mean = Some(0.0);
+                }) as Mutate,
+                "min -1.0000 on element 17, mean 0.0000",
+            ),
+            (
+                "Tri3 skewness",
+                (|q: &mut MeshQualityReport| {
+                    q.tri_skewness_max = Some(0.0);
+                    q.tri_skewness_mean = Some(0.0);
+                    q.poor_tri_skewness_count = 0;
+                }) as Mutate,
+                "max 0.0000 on element 21, mean 0.0000",
+            ),
+            (
+                "Quad4 skewness",
+                (|q: &mut MeshQualityReport| {
+                    q.quad4_skewness_max = Some(1.0);
+                    q.quad4_skewness_mean = Some(1.0);
+                }) as Mutate,
+                "max 1.0000 on element 25, mean 1.0000",
+            ),
+        ] {
+            let mut valid = full_quality_report();
+            mutate(&mut valid);
+            let row = find_row(&valid, label);
+            assert!(row.value.contains(needle), "{row:?}");
+            assert_eq!(row.tone, RowTone::Neutral, "{row:?}");
+        }
+
+        // Nothing recorded is the existing neutral unavailable text.
+        for (label, mutate, expected) in [
+            (
+                "Hex8 scaled Jacobian",
+                (|q: &mut MeshQualityReport| {
+                    q.hex8_scaled_jacobian_min = None;
+                    q.hex8_scaled_jacobian_mean = None;
+                    q.hex8_scaled_jacobian_measured_count = 0;
+                    q.poor_hex8_scaled_jacobian_count = 0;
+                }) as Mutate,
+                "UNAVAILABLE — no Hex8 elements measured for scaled Jacobian \
+                 (none present, all excluded as degenerate/non-finite, or a \
+                 legacy report written before it was recorded); not assumed good.",
+            ),
+            (
+                "Tri3 mean-ratio q",
+                (|q: &mut MeshQualityReport| {
+                    q.tri_quality_min = None;
+                    q.tri_quality_mean = None;
+                    q.tri_quality_measured_count = 0;
+                    q.poor_tri_quality_count = 0;
+                }) as Mutate,
+                "UNAVAILABLE — no Tri3 elements measured for mean-ratio q \
+                 (none present, all excluded as degenerate/non-finite, or a \
+                 legacy report written before it was recorded); not assumed good.",
+            ),
+            (
+                "Quad4 scaled Jacobian",
+                (|q: &mut MeshQualityReport| {
+                    q.quad4_scaled_jacobian_min = None;
+                    q.quad4_scaled_jacobian_mean = None;
+                    q.quad4_scaled_jacobian_measured_count = 0;
+                    q.poor_quad4_scaled_jacobian_count = 0;
+                }) as Mutate,
+                "UNAVAILABLE — no Quad4 elements measured for scaled Jacobian \
+                 (none present, all excluded as degenerate/non-finite, or a \
+                 legacy report written before it was recorded); not assumed good.",
+            ),
+            (
+                "Tri3 skewness",
+                (|q: &mut MeshQualityReport| {
+                    q.tri_skewness_max = None;
+                    q.tri_skewness_mean = None;
+                    q.tri_skewness_measured_count = 0;
+                    q.poor_tri_skewness_count = 0;
+                }) as Mutate,
+                "UNAVAILABLE — no Tri3 elements measured for skewness \
+                 (none present, all excluded as degenerate/non-finite, or a \
+                 legacy report written before it was recorded); not assumed good.",
+            ),
+            (
+                "Quad4 skewness",
+                (|q: &mut MeshQualityReport| {
+                    q.quad4_skewness_max = None;
+                    q.quad4_skewness_mean = None;
+                    q.quad4_skewness_measured_count = 0;
+                    q.poor_quad4_skewness_count = 0;
+                }) as Mutate,
+                "UNAVAILABLE — no Quad4 elements measured for skewness \
+                 (none present, all excluded as degenerate/non-finite, or a \
+                 legacy report written before it was recorded); not assumed good.",
+            ),
+        ] {
+            let mut none = full_quality_report();
+            mutate(&mut none);
+            let row = find_row(&none, label);
+            assert_eq!(row.value, expected, "{row:?}");
+            assert_eq!(row.tone, RowTone::Neutral, "{row:?}");
+        }
+
+        // A minimum/maximum outside its mathematical range, recorded
+        // with no measured elements, more poor elements than
+        // measured, or counts/a mean recorded with no minimum/maximum
+        // are never rendered: UNAVAILABLE with a warning tone, and no
+        // NaN/inf text anywhere in the rows.
+        let invalid: Vec<(&str, Vec<Mutate>)> = vec![
+            (
+                "Hex8 scaled Jacobian",
+                vec![
+                    |q| q.hex8_scaled_jacobian_min = Some(f64::NAN),
+                    |q| q.hex8_scaled_jacobian_min = Some(f64::INFINITY),
+                    |q| q.hex8_scaled_jacobian_min = Some(1.5),
+                    |q| q.hex8_scaled_jacobian_min = Some(-1.5),
+                    |q| q.hex8_scaled_jacobian_measured_count = 0,
+                    |q| {
+                        q.poor_hex8_scaled_jacobian_count =
+                            q.hex8_scaled_jacobian_measured_count + 1;
+                    },
+                    // Measured elements recorded but no minimum.
+                    |q| q.hex8_scaled_jacobian_min = None,
+                    // Only a mean recorded.
+                    |q| {
+                        q.hex8_scaled_jacobian_min = None;
+                        q.hex8_scaled_jacobian_measured_count = 0;
+                        q.poor_hex8_scaled_jacobian_count = 0;
+                    },
+                    // Only a poor count recorded.
+                    |q| {
+                        q.hex8_scaled_jacobian_min = None;
+                        q.hex8_scaled_jacobian_mean = None;
+                        q.hex8_scaled_jacobian_measured_count = 0;
+                        q.poor_hex8_scaled_jacobian_count = 1;
+                    },
+                ],
+            ),
+            (
+                "Tri3 mean-ratio q",
+                vec![
+                    |q| q.tri_quality_min = Some(f64::NAN),
+                    |q| q.tri_quality_min = Some(f64::INFINITY),
+                    |q| q.tri_quality_min = Some(1.5),
+                    |q| q.tri_quality_min = Some(0.0),
+                    |q| q.tri_quality_min = Some(-0.5),
+                    |q| q.tri_quality_measured_count = 0,
+                    |q| q.poor_tri_quality_count = q.tri_quality_measured_count + 1,
+                    |q| q.tri_quality_min = None,
+                    |q| {
+                        q.tri_quality_min = None;
+                        q.tri_quality_measured_count = 0;
+                        q.poor_tri_quality_count = 0;
+                    },
+                    |q| {
+                        q.tri_quality_min = None;
+                        q.tri_quality_mean = None;
+                        q.tri_quality_measured_count = 0;
+                        q.poor_tri_quality_count = 1;
+                    },
+                ],
+            ),
+            (
+                "Quad4 scaled Jacobian",
+                vec![
+                    |q| q.quad4_scaled_jacobian_min = Some(f64::NAN),
+                    |q| q.quad4_scaled_jacobian_min = Some(f64::INFINITY),
+                    |q| q.quad4_scaled_jacobian_min = Some(1.5),
+                    |q| q.quad4_scaled_jacobian_min = Some(-1.5),
+                    |q| q.quad4_scaled_jacobian_measured_count = 0,
+                    |q| {
+                        q.poor_quad4_scaled_jacobian_count =
+                            q.quad4_scaled_jacobian_measured_count + 1;
+                    },
+                    |q| q.quad4_scaled_jacobian_min = None,
+                    |q| {
+                        q.quad4_scaled_jacobian_min = None;
+                        q.quad4_scaled_jacobian_measured_count = 0;
+                        q.poor_quad4_scaled_jacobian_count = 0;
+                    },
+                    |q| {
+                        q.quad4_scaled_jacobian_min = None;
+                        q.quad4_scaled_jacobian_mean = None;
+                        q.quad4_scaled_jacobian_measured_count = 0;
+                        q.poor_quad4_scaled_jacobian_count = 1;
+                    },
+                ],
+            ),
+            (
+                "Tri3 skewness",
+                vec![
+                    |q| q.tri_skewness_max = Some(f64::NAN),
+                    |q| q.tri_skewness_max = Some(f64::INFINITY),
+                    |q| q.tri_skewness_max = Some(1.5),
+                    |q| q.tri_skewness_max = Some(-0.1),
+                    |q| q.tri_skewness_measured_count = 0,
+                    |q| q.poor_tri_skewness_count = q.tri_skewness_measured_count + 1,
+                    // Measured elements recorded but no maximum.
+                    |q| q.tri_skewness_max = None,
+                    // Only a mean recorded.
+                    |q| {
+                        q.tri_skewness_max = None;
+                        q.tri_skewness_measured_count = 0;
+                        q.poor_tri_skewness_count = 0;
+                    },
+                    // Only a poor count recorded.
+                    |q| {
+                        q.tri_skewness_max = None;
+                        q.tri_skewness_mean = None;
+                        q.tri_skewness_measured_count = 0;
+                        q.poor_tri_skewness_count = 1;
+                    },
+                ],
+            ),
+            (
+                "Quad4 skewness",
+                vec![
+                    |q| q.quad4_skewness_max = Some(f64::NAN),
+                    |q| q.quad4_skewness_max = Some(f64::INFINITY),
+                    |q| q.quad4_skewness_max = Some(1.5),
+                    |q| q.quad4_skewness_max = Some(-0.1),
+                    |q| q.quad4_skewness_measured_count = 0,
+                    |q| {
+                        q.poor_quad4_skewness_count = q.quad4_skewness_measured_count + 1;
+                    },
+                    |q| q.quad4_skewness_max = None,
+                    |q| {
+                        q.quad4_skewness_max = None;
+                        q.quad4_skewness_measured_count = 0;
+                        q.poor_quad4_skewness_count = 0;
+                    },
+                    |q| {
+                        q.quad4_skewness_max = None;
+                        q.quad4_skewness_mean = None;
+                        q.quad4_skewness_measured_count = 0;
+                        q.poor_quad4_skewness_count = 1;
+                    },
+                ],
+            ),
+        ];
+        for (label, mutations) in invalid {
+            for mutate in mutations {
+                let mut bad = full_quality_report();
+                mutate(&mut bad);
+                let row = find_row(&bad, label);
+                assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+                assert_eq!(row.tone, RowTone::Warning, "{row:?}");
+                let joined = mesh_quality_rows(Some(&bad))
+                    .iter()
+                    .map(|r| format!("{}={}", r.label, r.value))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    !joined.contains("NaN") && !joined.contains("inf"),
+                    "{joined}"
+                );
+            }
+        }
+
+        // A mean that is non-finite or inconsistent with the
+        // minimum/maximum (below the min, above 1, or above the
+        // skewness max / below 0) is filtered to "unavailable"; the
+        // measured minimum/maximum still shows.
+        let bad_means: Vec<(&str, &str, Vec<Mutate>)> = vec![
+            (
+                "Hex8 scaled Jacobian",
+                "min 0.4321 on element 11, mean unavailable",
+                vec![
+                    |q| q.hex8_scaled_jacobian_mean = Some(f64::NAN),
+                    |q| q.hex8_scaled_jacobian_mean = Some(f64::INFINITY),
+                    |q| q.hex8_scaled_jacobian_mean = Some(0.4),
+                    |q| q.hex8_scaled_jacobian_mean = Some(1.5),
+                ],
+            ),
+            (
+                "Tri3 mean-ratio q",
+                "min 0.3456 on element 13, mean unavailable",
+                vec![
+                    |q| {
+                        q.tri_quality_mean = Some(f64::NAN);
+                        q.poor_tri_quality_count = 0;
+                    },
+                    |q| {
+                        q.tri_quality_mean = Some(0.3);
+                        q.poor_tri_quality_count = 0;
+                    },
+                    |q| {
+                        q.tri_quality_mean = Some(1.5);
+                        q.poor_tri_quality_count = 0;
+                    },
+                ],
+            ),
+            (
+                "Quad4 scaled Jacobian",
+                "min 0.5678 on element 17, mean unavailable",
+                vec![
+                    |q| q.quad4_scaled_jacobian_mean = Some(f64::NAN),
+                    |q| q.quad4_scaled_jacobian_mean = Some(0.5),
+                    |q| q.quad4_scaled_jacobian_mean = Some(1.5),
+                ],
+            ),
+            (
+                "Tri3 skewness",
+                "max 0.9123 on element 21, mean unavailable",
+                vec![
+                    |q| {
+                        q.tri_skewness_mean = Some(f64::NAN);
+                        q.poor_tri_skewness_count = 0;
+                    },
+                    |q| {
+                        q.tri_skewness_mean = Some(-0.1);
+                        q.poor_tri_skewness_count = 0;
+                    },
+                    // Above the recorded max, though within [0, 1].
+                    |q| {
+                        q.tri_skewness_mean = Some(0.95);
+                        q.poor_tri_skewness_count = 0;
+                    },
+                ],
+            ),
+            (
+                "Quad4 skewness",
+                "max 0.3456 on element 25, mean unavailable",
+                vec![
+                    |q| q.quad4_skewness_mean = Some(f64::INFINITY),
+                    |q| q.quad4_skewness_mean = Some(-0.1),
+                    |q| q.quad4_skewness_mean = Some(0.5),
+                ],
+            ),
+        ];
+        for (label, needle, mutations) in bad_means {
+            for mutate in mutations {
+                let mut bad_mean = full_quality_report();
+                mutate(&mut bad_mean);
+                let row = find_row(&bad_mean, label);
+                assert!(row.value.contains(needle), "{row:?}");
+                assert_eq!(row.tone, RowTone::Neutral, "{row:?}");
+                assert!(
+                    !row.value.contains("NaN") && !row.value.contains("inf"),
+                    "{row:?}"
+                );
+            }
         }
     }
 
