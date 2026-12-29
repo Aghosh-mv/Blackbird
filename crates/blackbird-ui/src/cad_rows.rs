@@ -119,7 +119,23 @@ fn short_hash(hash: &str) -> String {
 
 /// Equilibrium rows with an explicit verdict against the scale-aware
 /// tolerance the workflow gated on. `None` (legacy results file) is
-/// UNKNOWN, never passing; non-finite normalised residuals FAIL.
+/// UNKNOWN, never passing.
+///
+/// The producer (`EquilibriumReport::new`) records normalised
+/// residuals as `|residual| / scale` (so never negative; non-finite
+/// only from a non-finite residual, which always fails), tolerances
+/// as `EQUILIBRIUM_REL_TOL * scale` with `scale >= 1` (so positive),
+/// each `*_passed` flag as "residual finite and within tolerance"
+/// (equivalently normalised finite and `<= EQUILIBRIUM_REL_TOL`), and
+/// `passed` as `force_passed && moment_passed`. A recorded report
+/// whose flags contradict those invariants is inconsistent — e.g. a
+/// hand-edited or corrupted results file claiming PASS with a
+/// normalised residual of 1.0 — and renders UNAVAILABLE with a
+/// warning tone and no numbers, never PASS and never NaN/Inf as a
+/// number. A consistent report renders as recorded: PASS, or FAIL
+/// with its numbers (a non-finite normalised residual, which the
+/// producer records only alongside a failing flag, is named
+/// UNAVAILABLE in its row rather than printed).
 pub fn equilibrium_rows(report: Option<&EquilibriumReport>) -> Vec<DisplayRow> {
     let Some(eq) = report else {
         return vec![row(
@@ -128,56 +144,115 @@ pub fn equilibrium_rows(report: Option<&EquilibriumReport>) -> Vec<DisplayRow> {
             RowTone::Warning,
         )];
     };
-    let verdict = |passed: bool, normalised: f64| {
-        if passed && normalised.is_finite() {
-            ("PASS", RowTone::Ok)
-        } else {
-            ("FAIL", RowTone::Error)
-        }
+    let rel_tol = blackbird_structures::workflow::EQUILIBRIUM_REL_TOL;
+    // One quantity is consistent iff its tolerance is positive and
+    // finite and its flag agrees with its normalised residual: a
+    // finite normalised residual is a magnitude ratio, so it is
+    // never negative, and the flag is exactly `normalised <= tol`;
+    // a non-finite normalised residual is recorded only with a
+    // failing flag.
+    let quantity_consistent = |passed: bool, normalised: f64, tolerance: f64| {
+        tolerance.is_finite()
+            && tolerance > 0.0
+            && if normalised.is_finite() {
+                normalised >= 0.0 && passed == (normalised <= rel_tol)
+            } else {
+                !passed
+            }
     };
-    let (force_word, force_tone) = verdict(eq.force_passed, eq.normalised_force_residual);
-    let (moment_word, moment_tone) = verdict(eq.moment_passed, eq.normalised_moment_residual);
-    let overall_passed = eq.passed
-        && eq.normalised_force_residual.is_finite()
-        && eq.normalised_moment_residual.is_finite();
+    let consistent = quantity_consistent(
+        eq.force_passed,
+        eq.normalised_force_residual,
+        eq.force_tolerance_n,
+    ) && quantity_consistent(
+        eq.moment_passed,
+        eq.normalised_moment_residual,
+        eq.moment_tolerance_nm,
+    ) && eq.passed == (eq.force_passed && eq.moment_passed);
+    if !consistent {
+        let unavailable = |label: &str| {
+            row(
+                label,
+                "UNAVAILABLE — recorded equilibrium flags contradict the \
+                 recorded residuals/tolerances (a normalised residual is \
+                 negative or non-finite beside a passing flag, a flag \
+                 disagrees with its normalised residual against the \
+                 tolerance, a tolerance is non-finite or non-positive, \
+                 or the overall flag is not force-and-moment); \
+                 inconsistent report, not assumed passing.",
+                RowTone::Warning,
+            )
+        };
+        return vec![
+            unavailable("Equilibrium"),
+            unavailable("Force residual"),
+            unavailable("Moment residual"),
+        ];
+    }
+    let quantity_row =
+        |label: &str, passed: bool, normalised: f64, tolerance: f64, symbol: &str, unit: &str| {
+            let (word, tone) = if passed {
+                ("PASS", RowTone::Ok)
+            } else {
+                ("FAIL", RowTone::Error)
+            };
+            // Consistent here, so a non-finite normalised residual
+            // carries a failing flag; name it, never print NaN/Inf.
+            let normalised_text = if normalised.is_finite() {
+                format!("{normalised:.3e}")
+            } else {
+                "UNAVAILABLE (non-finite recorded residual)".to_string()
+            };
+            row(
+                label,
+                format!(
+                    "{word} · normalised {normalised_text} (tol {rel_tol:.1e}), \
+                 |{symbol}| tol {tolerance:.3e} {unit}"
+                ),
+                tone,
+            )
+        };
     vec![
         row(
             "Equilibrium",
-            if overall_passed {
+            if eq.passed {
                 "PASS — reactions cancel applied loads within tolerance.".to_string()
             } else {
                 "FAIL — reactions do not cancel applied loads within tolerance.".to_string()
             },
-            if overall_passed {
+            if eq.passed {
                 RowTone::Ok
             } else {
                 RowTone::Error
             },
         ),
-        row(
+        quantity_row(
             "Force residual",
-            format!(
-                "{force_word} · normalised {:.3e} (tol {:.1e}), |ΣF| tol {:.3e} N",
-                eq.normalised_force_residual,
-                blackbird_structures::workflow::EQUILIBRIUM_REL_TOL,
-                eq.force_tolerance_n
-            ),
-            force_tone,
+            eq.force_passed,
+            eq.normalised_force_residual,
+            eq.force_tolerance_n,
+            "ΣF",
+            "N",
         ),
-        row(
+        quantity_row(
             "Moment residual",
-            format!(
-                "{moment_word} · normalised {:.3e} (tol {:.1e}), |ΣM| tol {:.3e} N·m",
-                eq.normalised_moment_residual,
-                blackbird_structures::workflow::EQUILIBRIUM_REL_TOL,
-                eq.moment_tolerance_nm
-            ),
-            moment_tone,
+            eq.moment_passed,
+            eq.normalised_moment_residual,
+            eq.moment_tolerance_nm,
+            "ΣM",
+            "N·m",
         ),
     ]
 }
 
 /// Provenance rows: what produced the result. `None` is UNVERIFIED.
+/// A required hash (document/results/solver-scene) recorded blank or
+/// whitespace-only identifies nothing, so it renders UNAVAILABLE
+/// with a warning tone, never as a blank neutral fact; likewise a
+/// recorded mesh global size that is non-finite or non-positive is
+/// not a size and renders UNAVAILABLE in the mesh row (the recorded
+/// node/element counts, which are integers and carry no such
+/// suspicion, still render as recorded).
 pub fn provenance_rows(provenance: Option<&AnalysisProvenance>) -> Vec<DisplayRow> {
     let Some(p) = provenance else {
         return vec![row(
@@ -186,12 +261,20 @@ pub fn provenance_rows(provenance: Option<&AnalysisProvenance>) -> Vec<DisplayRo
             RowTone::Warning,
         )];
     };
+    let hash_row = |label: &str, hash: &str| {
+        if hash.trim().is_empty() {
+            row(
+                label,
+                "UNAVAILABLE — recorded hash is blank; identity/freshness \
+                 cannot be checked from it.",
+                RowTone::Warning,
+            )
+        } else {
+            row(label, short_hash(hash), RowTone::Neutral)
+        }
+    };
     let mut rows = vec![
-        row(
-            "Document hash",
-            short_hash(&p.document_hash),
-            RowTone::Neutral,
-        ),
+        hash_row("Document hash", &p.document_hash),
         row(
             "Body hash",
             p.body_hash
@@ -208,29 +291,34 @@ pub fn provenance_rows(provenance: Option<&AnalysisProvenance>) -> Vec<DisplayRo
                 .unwrap_or_else(|| "unavailable (serialisation failed at run time)".into()),
             RowTone::Neutral,
         ),
-        row(
-            "Results hash",
-            short_hash(&p.results_hash),
-            RowTone::Neutral,
-        ),
-        row(
-            "Solver scene hash",
-            short_hash(&p.solver_scene_hash),
-            RowTone::Neutral,
-        ),
+        hash_row("Results hash", &p.results_hash),
+        hash_row("Solver scene hash", &p.solver_scene_hash),
         row("Part", p.part_id.clone(), RowTone::Neutral),
         row("Material", p.material.name.clone(), RowTone::Neutral),
-        row(
-            "Mesh",
-            format!(
-                "{} nodes, {} elements ({}, global size {:.4} m)",
-                p.mesh_node_count,
-                p.mesh_element_count,
-                p.mesh_element_family,
-                p.mesh_global_size_m
-            ),
-            RowTone::Neutral,
-        ),
+        if p.mesh_global_size_m.is_finite() && p.mesh_global_size_m > 0.0 {
+            row(
+                "Mesh",
+                format!(
+                    "{} nodes, {} elements ({}, global size {:.4} m)",
+                    p.mesh_node_count,
+                    p.mesh_element_count,
+                    p.mesh_element_family,
+                    p.mesh_global_size_m
+                ),
+                RowTone::Neutral,
+            )
+        } else {
+            row(
+                "Mesh",
+                format!(
+                    "{} nodes, {} elements ({}, global size UNAVAILABLE — \
+                     recorded mesh global size is non-finite or \
+                     non-positive; inconsistent record, size not assumed)",
+                    p.mesh_node_count, p.mesh_element_count, p.mesh_element_family
+                ),
+                RowTone::Warning,
+            )
+        },
         row(
             "Fixed faces",
             if p.fixed_face_names.is_empty() {
@@ -3460,8 +3548,126 @@ mod tests {
         nan.normalised_force_residual = f64::NAN;
         let rows = equilibrium_rows(Some(&nan));
         assert!(
-            rows[0].value.starts_with("FAIL"),
-            "NaN must never render PASS: {rows:?}"
+            rows[0].value.starts_with("UNAVAILABLE"),
+            "NaN beside a passing flag is inconsistent, never PASS: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|r| !r.value.contains("NaN")),
+            "NaN must never print as a number: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn equilibrium_inconsistent_recorded_flags_render_unavailable_never_pass() {
+        let good =
+            EquilibriumReport::new([0.0, -100.0, 0.0], [0.0, 100.0, 0.0], [0.0; 3], [0.0; 3]);
+        // Valid passing report renders exactly as before the guard.
+        let rows = equilibrium_rows(Some(&good));
+        assert_eq!(
+            rows[0].value,
+            "PASS — reactions cancel applied loads within tolerance."
+        );
+        assert_eq!(rows[0].tone, RowTone::Ok);
+        assert_eq!(
+            rows[1].value,
+            "PASS · normalised 0.000e0 (tol 1.0e-6), |ΣF| tol 1.000e-4 N"
+        );
+        assert_eq!(
+            rows[2].value,
+            "PASS · normalised 0.000e0 (tol 1.0e-6), |ΣM| tol 1.000e-4 N·m"
+        );
+
+        let mut cases: Vec<(&str, EquilibriumReport)> = Vec::new();
+        // Passing flags beside a normalised residual far above tol.
+        let mut r = good.clone();
+        r.normalised_force_residual = 1.0;
+        cases.push(("passed=true, normalised=1.0", r));
+        // Negative normalised residual (a magnitude ratio), passing
+        // or failing flag alike.
+        let mut r = good.clone();
+        r.normalised_moment_residual = -1.0e-9;
+        cases.push(("negative normalised, passing flag", r));
+        let mut r = good.clone();
+        r.normalised_force_residual = -0.5;
+        r.force_passed = false;
+        r.passed = false;
+        cases.push(("negative normalised, failing flag", r));
+        // Failing flag beside a within-tolerance normalised residual.
+        let mut r = good.clone();
+        r.force_passed = false;
+        r.passed = false;
+        cases.push(("force_passed=false, normalised=0", r));
+        // Non-finite / non-positive tolerances.
+        for tol in [f64::NAN, f64::INFINITY, 0.0, -1.0e-4] {
+            let mut r = good.clone();
+            r.force_tolerance_n = tol;
+            cases.push(("bad force tolerance", r));
+            let mut r = good.clone();
+            r.moment_tolerance_nm = tol;
+            cases.push(("bad moment tolerance", r));
+        }
+        // Overall flag not force-and-moment, both directions.
+        let mut r = good.clone();
+        r.passed = false;
+        cases.push(("passed=false, both quantities pass", r));
+        let mut r =
+            EquilibriumReport::new([0.0, -100.0, 0.0], [0.0, 90.0, 0.0], [0.0; 3], [0.0; 3]);
+        r.passed = true;
+        cases.push(("passed=true, force fails", r));
+
+        for (name, report) in &cases {
+            let rows = equilibrium_rows(Some(report));
+            assert_eq!(rows.len(), 3, "{name}: {rows:?}");
+            for row in &rows {
+                assert!(
+                    row.value.starts_with("UNAVAILABLE"),
+                    "{name}: inconsistent report must not render a verdict: {rows:?}"
+                );
+                assert_eq!(row.tone, RowTone::Warning, "{name}: {rows:?}");
+                assert!(
+                    !row.value.contains("PASS") && !row.value.contains("NaN"),
+                    "{name}: no PASS/NaN in inconsistent rows: {rows:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equilibrium_consistent_failure_still_renders_fail_with_numbers() {
+        // Genuinely failing but self-consistent: FAIL with numbers.
+        let bad = EquilibriumReport::new([0.0, -100.0, 0.0], [0.0, 90.0, 0.0], [0.0; 3], [0.0; 3]);
+        let rows = equilibrium_rows(Some(&bad));
+        assert_eq!(
+            rows[0].value,
+            "FAIL — reactions do not cancel applied loads within tolerance."
+        );
+        assert_eq!(rows[0].tone, RowTone::Error);
+        assert_eq!(
+            rows[1].value,
+            "FAIL · normalised 1.000e-1 (tol 1.0e-6), |ΣF| tol 1.000e-4 N"
+        );
+        assert_eq!(rows[1].tone, RowTone::Error);
+        assert!(rows[2].value.starts_with("PASS"), "{rows:?}");
+
+        // Producer-consistent non-finite residual: failing flags, so
+        // FAIL, but NaN itself never prints as a number.
+        let nan = EquilibriumReport::new(
+            [0.0, -100.0, 0.0],
+            [f64::NAN, 100.0, 0.0],
+            [0.0; 3],
+            [0.0; 3],
+        );
+        assert!(!nan.passed && !nan.force_passed);
+        let rows = equilibrium_rows(Some(&nan));
+        assert!(rows[0].value.starts_with("FAIL"), "{rows:?}");
+        assert_eq!(rows[1].tone, RowTone::Error);
+        assert!(
+            rows[1].value.starts_with("FAIL · normalised UNAVAILABLE"),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().all(|r| !r.value.contains("NaN")),
+            "NaN must never print as a number: {rows:?}"
         );
     }
 
@@ -3521,6 +3727,64 @@ mod tests {
             "Run warning=coarse mesh",
         ] {
             assert!(joined.contains(needle), "missing {needle} in:\n{joined}");
+        }
+    }
+
+    #[test]
+    fn provenance_bad_global_size_and_blank_hashes_render_unavailable() {
+        // Valid record renders exactly as before the guard.
+        let rows = provenance_rows(Some(&naming_provenance()));
+        let by_label = |rows: &[DisplayRow], label: &str| {
+            rows.iter()
+                .find(|r| r.label == label)
+                .unwrap_or_else(|| panic!("no {label} row in {rows:?}"))
+                .clone()
+        };
+        assert_eq!(by_label(&rows, "Document hash").value, "aaaaaaaaaaaaaaaa…");
+        assert_eq!(by_label(&rows, "Document hash").tone, RowTone::Neutral);
+        assert_eq!(
+            by_label(&rows, "Mesh").value,
+            "8 nodes, 4 elements (tet4, global size 0.0050 m)"
+        );
+        assert_eq!(by_label(&rows, "Mesh").tone, RowTone::Neutral);
+
+        // Non-finite / non-positive global size: size UNAVAILABLE
+        // with a warning; recorded counts still render.
+        for size in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.005] {
+            let mut p = naming_provenance();
+            p.mesh_global_size_m = size;
+            let rows = provenance_rows(Some(&p));
+            let mesh = by_label(&rows, "Mesh");
+            assert_eq!(mesh.tone, RowTone::Warning, "size {size}: {rows:?}");
+            assert!(
+                mesh.value
+                    .contains("8 nodes, 4 elements (tet4, global size UNAVAILABLE"),
+                "size {size}: {rows:?}"
+            );
+            assert!(
+                !mesh.value.contains("NaN") && !mesh.value.contains("inf"),
+                "size {size} must not print as a number: {rows:?}"
+            );
+        }
+
+        // Blank/whitespace required hashes: UNAVAILABLE warning,
+        // never a blank neutral fact; other rows untouched.
+        for (label, blank) in [
+            ("Document hash", ""),
+            ("Results hash", "   "),
+            ("Solver scene hash", "\t\n"),
+        ] {
+            let mut p = naming_provenance();
+            match label {
+                "Document hash" => p.document_hash = blank.into(),
+                "Results hash" => p.results_hash = blank.into(),
+                _ => p.solver_scene_hash = blank.into(),
+            }
+            let rows = provenance_rows(Some(&p));
+            let hash = by_label(&rows, label);
+            assert_eq!(hash.tone, RowTone::Warning, "{label}: {rows:?}");
+            assert!(hash.value.starts_with("UNAVAILABLE"), "{label}: {rows:?}");
+            assert_eq!(by_label(&rows, "Mesh").tone, RowTone::Neutral);
         }
     }
 
