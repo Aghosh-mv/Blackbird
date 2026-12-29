@@ -1399,18 +1399,80 @@ impl WorkflowResults {
         Ok(())
     }
 
-    /// Writes the results file with a trailing newline.
+    /// Writes the results file with a trailing newline, crash-safely
+    /// (PLAN_55_60 §7.3): the new bytes go to a unique sibling temp file
+    /// (`<name>.tmp-<pid>-<n>`, so concurrent saves never share a temp),
+    /// are synced, the previous file is copied to `<name>.bak`, and the
+    /// temp is renamed over `path` — the `blackbird-core` project-save
+    /// pattern. `std::fs::rename` replaces an existing file on both Unix
+    /// and Windows (`MoveFileEx` with `MOVEFILE_REPLACE_EXISTING`), and
+    /// copying rather than moving the previous file to `.bak` means the
+    /// primary is never absent mid-save; even if the rename were to
+    /// fail, the previous primary and its `.bak` copy stay intact. A
+    /// failure at any step removes the temp and returns
+    /// `WorkflowError::Io` naming the file that failed; a crash mid-copy
+    /// can tear the `.bak`, never the primary.
+    ///
+    /// The parent directory is not created (unchanged semantics: the
+    /// workflow creates `out_dir` before saving), so saving into a
+    /// missing directory fails by name. The first save creates no
+    /// `.bak` — there is no previous run to preserve.
+    ///
+    /// `load` deliberately does not auto-recover from `.bak`, unlike
+    /// the CAD exchange loader's explicit `allow_backup`: silently
+    /// substituting the previous run's results could present a stale
+    /// analysis as the current one. The `.bak` is a manual recovery
+    /// artefact — rename it over the primary to restore it.
     pub fn save(&self, path: &Path) -> Result<(), WorkflowError> {
         let mut text = serde_json::to_string_pretty(self).map_err(|e| WorkflowError::Io {
             path: path.display().to_string(),
             source: std::io::Error::other(e),
         })?;
         text.push('\n');
-        std::fs::write(path, text).map_err(|source| WorkflowError::Io {
-            path: path.display().to_string(),
-            source,
-        })
+        write_results_atomic(path, text.as_bytes())
     }
+}
+
+/// Counter making each save's temp name unique within the process; with
+/// the pid it is unique across concurrent savers too.
+static RESULTS_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn results_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "results.json".into());
+    name.push(format!(".{suffix}"));
+    path.with_file_name(name)
+}
+
+/// Atomic write behind [`WorkflowResults::save`]; see its documentation
+/// for the guarantees. Split out so the failure paths stay in one place.
+fn write_results_atomic(path: &Path, bytes: &[u8]) -> Result<(), WorkflowError> {
+    use std::io::Write;
+    let io = |named: &Path, source: std::io::Error| WorkflowError::Io {
+        path: named.display().to_string(),
+        source,
+    };
+    let n = RESULTS_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tmp = results_sibling(path, &format!("tmp-{}-{n}", std::process::id()));
+    let bak = results_sibling(path, "bak");
+    let write_result = (|| -> Result<(), WorkflowError> {
+        {
+            let mut file = std::fs::File::create(&tmp).map_err(|e| io(&tmp, e))?;
+            file.write_all(bytes).map_err(|e| io(&tmp, e))?;
+            file.sync_all().map_err(|e| io(&tmp, e))?;
+        }
+        if path.exists() {
+            std::fs::copy(path, &bak).map_err(|e| io(&bak, e))?;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| io(path, e))?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_result
 }
 
 /// The bracket model used by the integrated workflow and the results view.
@@ -5117,5 +5179,181 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, WorkflowError::Material(_)), "{err}");
         assert!(!out_dir.exists(), "refused seam must not create output");
+    }
+
+    /// Smallest results record that `load` accepts (legacy empty receipt
+    /// binding, empty mesh/results/failure rows), distinguished only by
+    /// scene case name, for save-path tests.
+    fn minimal_results(case_name: &str) -> WorkflowResults {
+        use crate::recover::{LoadPathSummary, StructReceipt, StructResults};
+        WorkflowResults {
+            schema_version: WORKFLOW_RESULTS_SCHEMA.into(),
+            scene: StructScene {
+                schema_version: CURRENT_SCHEMA_VERSION.into(),
+                case_name: case_name.into(),
+                seed: 0,
+                analysis: StructAnalysisKind::default(),
+                material: "Al 7075-T6".into(),
+                bar_area_m2: 1.0e-4,
+                sections: Default::default(),
+                mesh: crate::mesh::StructMesh {
+                    nodes: vec![[0.0, 0.0, 0.0]],
+                    elements: Vec::new(),
+                    node_sets: [("face_1".to_string(), vec![0])].into_iter().collect(),
+                    element_sets: Default::default(),
+                },
+                dirichlet_bcs: Vec::new(),
+                constraint_presets: Vec::new(),
+                point_loads: Vec::new(),
+                beam_loads: Vec::new(),
+                face_pressures: Vec::new(),
+                aero_field: None,
+                gravity_mps2: None,
+                centrifugal: None,
+            },
+            run: StructRunOutput {
+                receipt: StructReceipt {
+                    run_id: "struct-minimal".into(),
+                    scene_hash: String::new(),
+                    material_name: String::new(),
+                    material_hash: String::new(),
+                    input_hash: String::new(),
+                    solver: "truss_linear_static".into(),
+                    solver_version: "test".into(),
+                    seed: 0,
+                    status: "completed".into(),
+                    results_hash: String::new(),
+                    max_displacement_m: 0.0,
+                    max_abs_axial_stress_pa: 0.0,
+                    max_von_mises_pa: 0.0,
+                },
+                results: StructResults {
+                    max_displacement_m: 0.0,
+                    max_abs_axial_stress_pa: 0.0,
+                    max_von_mises_pa: 0.0,
+                    min_safety_factor_yield: None,
+                    reaction_sum_n: [0.0; 3],
+                    applied_load_sum_n: [0.0; 3],
+                    reaction_moment_sum_nm: [0.0; 3],
+                    applied_load_moment_sum_nm: [0.0; 3],
+                    nodal_displacements_m: vec![[0.0, 0.0, 0.0]],
+                    element_stresses: Vec::new(),
+                    load_path: LoadPathSummary {
+                        top_element_ids: Vec::new(),
+                        peak_von_mises_pa: 0.0,
+                        summary:
+                            "peak von Mises 0.000 MPa; primary load path carried by elements []"
+                                .into(),
+                    },
+                },
+            },
+            failure: FailureReport {
+                criterion: FailureCriterion::VonMisesYield,
+                elements: Vec::new(),
+                min_safety_factor: None,
+                all_accepted: None,
+                required_safety_factor: None,
+            },
+            face_bindings: vec![FaceMeshBinding {
+                kernel_face_id: 1,
+                surface_group: "face_1".into(),
+                node_count: 1,
+                area_rel_error: 0.0,
+                centroid_error_m: 0.0,
+                confidence: 1.0,
+                score_margin: None,
+                candidates_considered: 1,
+                tolerance: None,
+            }],
+            equilibrium: None,
+            provenance: None,
+            mesh_provenance: None,
+        }
+    }
+
+    fn dir_entries(dir: &Path) -> BTreeSet<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn save_overwrite_keeps_previous_as_bak_and_loads_new() {
+        let dir = fixture_out_dir("save-atomic");
+        let path = dir.join("results.json");
+        let bak = dir.join("results.json.bak");
+
+        minimal_results("first").save(&path).unwrap();
+        let first_bytes = std::fs::read(&path).unwrap();
+        // Exact format preserved: pretty JSON plus a trailing newline.
+        let mut expected = serde_json::to_string_pretty(&minimal_results("first")).unwrap();
+        expected.push('\n');
+        assert_eq!(first_bytes, expected.as_bytes());
+        // First save has no previous file, so no spurious backup or temp.
+        assert_eq!(dir_entries(&dir), BTreeSet::from(["results.json".into()]));
+
+        minimal_results("second").save(&path).unwrap();
+        // Previous valid results survive byte-for-byte as the backup, the
+        // primary is the new run, and no temp file is left behind.
+        assert_eq!(std::fs::read(&bak).unwrap(), first_bytes);
+        assert_eq!(
+            WorkflowResults::load(&path).unwrap().scene.case_name,
+            "second"
+        );
+        assert_eq!(
+            WorkflowResults::load(&bak).unwrap().scene.case_name,
+            "first"
+        );
+        assert_eq!(
+            dir_entries(&dir),
+            BTreeSet::from(["results.json".into(), "results.json.bak".into()])
+        );
+    }
+
+    #[test]
+    fn save_to_missing_parent_fails_by_name_and_creates_nothing() {
+        let dir = fixture_out_dir("save-missing-parent");
+        let missing = dir.join("no-such-dir");
+        let path = missing.join("results.json");
+        // Parity with the old truncating save: the parent is the caller's
+        // to create (the workflow creates `out_dir` before saving).
+        let err = minimal_results("orphan").save(&path).unwrap_err();
+        match err {
+            WorkflowError::Io { path: named, .. } => {
+                assert!(named.contains("no-such-dir"), "{named}");
+            }
+            other => panic!("expected Io error, got {other}"),
+        }
+        assert!(!missing.exists(), "save must not create the parent");
+        assert!(dir_entries(&dir).is_empty());
+    }
+
+    #[test]
+    fn save_with_blocked_backup_leaves_previous_primary_intact() {
+        let dir = fixture_out_dir("save-blocked-bak");
+        let path = dir.join("results.json");
+        minimal_results("first").save(&path).unwrap();
+        let first_bytes = std::fs::read(&path).unwrap();
+        // A directory where the backup belongs makes the backup step fail;
+        // the save must refuse rather than destroy the only valid copy.
+        std::fs::create_dir(dir.join("results.json.bak")).unwrap();
+        let err = minimal_results("second").save(&path).unwrap_err();
+        match err {
+            WorkflowError::Io { path: named, .. } => {
+                assert!(named.ends_with("results.json.bak"), "{named}");
+            }
+            other => panic!("expected Io error, got {other}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), first_bytes);
+        assert_eq!(
+            WorkflowResults::load(&path).unwrap().scene.case_name,
+            "first"
+        );
+        // No temp residue beside the primary and the blocking directory.
+        assert_eq!(
+            dir_entries(&dir),
+            BTreeSet::from(["results.json".into(), "results.json.bak".into()])
+        );
     }
 }
