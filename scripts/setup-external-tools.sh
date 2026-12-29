@@ -14,7 +14,7 @@
 #
 # The tools are external processes only; no GPL/LGPL code is linked into
 # Blackbird. Pinned versions match the recorded validation runs
-# (gmsh 5.0.0, cadquery-ocp 7.9.3.1). FreeCAD is optional: if `freecadcmd`
+# (gmsh 5.0.0, cadquery-ocp 7.9.3.1.1). FreeCAD is optional: if `freecadcmd`
 # is on PATH it is used first for the bb-geom/1 protocol.
 #
 # Headless Linux note: the gmsh wheel links libGLU.so.1 even for meshing-only
@@ -40,8 +40,8 @@ echo "Installing gmsh==5.0.0"
 "$python" -m pip install --disable-pip-version-check "gmsh==5.0.0"
 
 if [ "${BLACKBIRD_SKIP_OCCT:-0}" != "1" ]; then
-    echo "Installing cadquery-ocp==7.9.3.1 (OpenCASCADE Python bindings)"
-    "$python" -m pip install --disable-pip-version-check "cadquery-ocp==7.9.3.1"
+    echo "Installing cadquery-ocp==7.9.3.1.1 (OpenCASCADE Python bindings)"
+    "$python" -m pip install --disable-pip-version-check "cadquery-ocp==7.9.3.1.1"
 fi
 
 echo "Checking imports"
