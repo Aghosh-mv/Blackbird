@@ -2652,14 +2652,63 @@ fn observed_order(value: Option<f64>) -> String {
     }
 }
 
-/// Mesh-study convergence verdicts exactly as stored in the report
+/// Mesh-study convergence verdicts as stored in the report
 /// (PLAN_12H §10.4/§10.5): the overall status plus each quantity judged
 /// by its own per-quantity status at its own tolerance. The coupled
 /// single-criterion `ConvergenceReport::status` is deliberately never
 /// shown — the displacement report is assessed at the displacement
 /// tolerance, so its coupled status would also fail on a stress change
-/// that is inside the looser stress tolerance (and vice versa). Nothing
-/// is recomputed here; no report renders UNAVAILABLE, never converged.
+/// that is inside the looser stress tolerance (and vice versa). No
+/// report renders UNAVAILABLE, never converged.
+///
+/// The producers (`assess_convergence` over the study levels at each
+/// quantity's own tolerance, then `evaluate_mesh_study_samples`)
+/// guarantee: at least two levels (a synthetic two-level evaluation is
+/// accepted even though a run study's config requires three or more,
+/// and the level count is not capped by the config, so no upper bound
+/// is guarded); a non-blank finest label; a finite positive criterion
+/// copied exactly from the config tolerance for that quantity; a
+/// finest-level change `|finest - previous| / finest * 100` over
+/// finite positive peaks, so never negative and never NaN (positive
+/// infinity is the one non-finite change the producer's own division
+/// can overflow to on an extreme peak ratio, so that figure renders
+/// unavailable but a `NotConverged` verdict beside it is not thereby
+/// falsified); an observed order that is `None` below three levels
+/// and otherwise, when present, finite and positive (no upper bound:
+/// the Richardson `p <= 10` plausibility cap is a different field);
+/// per-quantity `Converged` exactly when the change is at or below
+/// the criterion (`<=`, so equality converges) and the quantity's
+/// sequence is not unsettled (last change growing or reversing sign,
+/// possible only at three or more levels with a non-zero change and
+/// no observed order — a present order proves the last change shrank
+/// without reversing); the same levels, finest label, changes,
+/// observed orders and non-blank note in both convergence reports,
+/// which assess the same samples at the two tolerances, with each
+/// report's coupled `status` the AND of its per-quantity statuses;
+/// and an overall status that is `Converged` exactly when the
+/// displacement status (from the displacement report) and the stress
+/// status (from the stress report) are both `Converged` and the
+/// recorded peak-stress growth classification is not
+/// `GrowingWithoutBoundSuspected`, which forces `NotConverged`
+/// regardless of tolerance. A fresh report always records that
+/// assessment over the same level count, with a growing/settling
+/// label only from three or more levels; a legacy report may record
+/// none, in which case a converged overall verdict renders without
+/// the no-unbounded-growth claim, which the recorded fields cannot
+/// support. A recorded quantity or overall verdict breaking those
+/// invariants renders UNAVAILABLE with a warning tone and no figures
+/// as fact, while unaffected rows still render; a blank or differing
+/// note renders its note rows UNAVAILABLE. Deliberately not guarded:
+/// the report's per-level peaks/counts/labels against the convergence
+/// fields (nothing is recomputed from the level sequence here; the
+/// peak-stress growth rows guard the levels they render), the growth
+/// assessment's internals beyond its classification and level count
+/// (its changes, reason, note and classification against the peaks
+/// are guarded by `peak_stress_growth_rows`), config fields other
+/// than the two tolerances, the Richardson estimates, warnings,
+/// hashes, material and schema fields, and the exact wording of the
+/// finest label and note beyond non-blank and identical across the
+/// two reports.
 pub fn mesh_study_convergence_rows(report: Option<&MeshStudyReport>) -> Vec<DisplayRow> {
     let Some(rep) = report else {
         return vec![row(
@@ -2669,27 +2718,189 @@ pub fn mesh_study_convergence_rows(report: Option<&MeshStudyReport>) -> Vec<Disp
             RowTone::Warning,
         )];
     };
-    let (overall, overall_tone) = match rep.overall_status {
-        ConvergenceStatus::Converged => (
-            "CONVERGED — as recorded at run time: displacement and peak \
-             stress each met their own tolerance and no unbounded \
-             peak-stress growth was suspected."
-                .to_string(),
-            RowTone::Ok,
-        ),
-        ConvergenceStatus::NotConverged => (
-            "NOT CONVERGED — as recorded at run time; do not report these \
-             results as mesh-converged. See the per-quantity verdicts and \
-             peak-stress growth below."
+    let disp = &rep.displacement_convergence;
+    let stress = &rep.stress_convergence;
+    // Both reports assess the same samples, so the level count and
+    // finest label they render must agree.
+    let shared_levels_finest =
+        disp.levels == stress.levels && disp.finest_label == stress.finest_label;
+    // A per-quantity status is `Converged` exactly when its change is
+    // at or below the criterion and its sequence is not unsettled.
+    // Unsettled is possible only at three or more levels with a
+    // non-zero change and no observed order; the same unsettled flag
+    // must explain the quantity's status in both reports (each at
+    // its own criterion), so check both flag values for one that
+    // reproduces every recorded status.
+    let statuses_consistent =
+        |change_percent: f64, order: Option<f64>, judged: &[(f64, ConvergenceStatus)]| {
+            let can_be_unsettled = disp.levels >= 3 && change_percent > 0.0 && order.is_none();
+            [false, true].iter().any(|&unsettled| {
+                (!unsettled || can_be_unsettled)
+                    && judged.iter().all(|&(criterion, status)| {
+                        let derived = if change_percent <= criterion && !unsettled {
+                            ConvergenceStatus::Converged
+                        } else {
+                            ConvergenceStatus::NotConverged
+                        };
+                        status == derived
+                    })
+            })
+        };
+    // The other report's status for this quantity is only a usable
+    // cross-check when that report's criterion is itself the finite
+    // positive tolerance recorded in the config; otherwise that
+    // report's own row carries the inconsistency.
+    let criterion_usable = |report: &ConvergenceReport, config_tol_percent: f64| {
+        report.criterion_percent.is_finite()
+            && report.criterion_percent > 0.0
+            && report.criterion_percent == config_tol_percent
+    };
+    let quantity_valid = |own: &ConvergenceReport,
+                          own_status: ConvergenceStatus,
+                          other: &ConvergenceReport,
+                          other_status: ConvergenceStatus,
+                          change_percent: f64,
+                          other_change_percent: f64,
+                          order: Option<f64>,
+                          other_order: Option<f64>,
+                          config_tol_percent: f64,
+                          other_config_tol_percent: f64| {
+        let mut judged = vec![(own.criterion_percent, own_status)];
+        if criterion_usable(other, other_config_tol_percent) {
+            judged.push((other.criterion_percent, other_status));
+        }
+        shared_levels_finest
+            && own.levels >= 2
+            && !own.finest_label.trim().is_empty()
+            && criterion_usable(own, config_tol_percent)
+            // Never negative, never NaN; positive infinity is the
+            // producer's own overflow on an extreme peak ratio and
+            // is handled by the status check (it exceeds every
+            // finite criterion, so only `NotConverged` survives).
+            && !change_percent.is_nan()
+            && change_percent >= 0.0
+            && change_percent == other_change_percent
+            && order == other_order
+            && order.is_none_or(|p| own.levels >= 3 && p.is_finite() && p > 0.0)
+            && own.status
+                == if own.displacement_status == ConvergenceStatus::Converged
+                    && own.stress_status == ConvergenceStatus::Converged
+                {
+                    ConvergenceStatus::Converged
+                } else {
+                    ConvergenceStatus::NotConverged
+                }
+            && statuses_consistent(change_percent, order, &judged)
+    };
+    let displacement_valid = quantity_valid(
+        disp,
+        disp.displacement_status,
+        stress,
+        stress.displacement_status,
+        disp.displacement_change_percent,
+        stress.displacement_change_percent,
+        disp.observed_order_displacement,
+        stress.observed_order_displacement,
+        rep.config.displacement_tol_percent,
+        rep.config.stress_tol_percent,
+    );
+    let stress_valid = quantity_valid(
+        stress,
+        stress.stress_status,
+        disp,
+        disp.stress_status,
+        stress.stress_change_percent,
+        disp.stress_change_percent,
+        stress.observed_order_stress,
+        disp.observed_order_stress,
+        rep.config.stress_tol_percent,
+        rep.config.displacement_tol_percent,
+    );
+    // A fresh report's growth assessment covers the same levels as
+    // the convergence reports, and only an insufficient-data label
+    // can come from fewer than three of them. A legacy report with
+    // no assessment recorded is not thereby inconsistent.
+    let growth_consistent = rep.peak_stress_growth.as_ref().is_none_or(|growth| {
+        growth.levels == disp.levels
+            && (growth.classification == PeakStressGrowth::InsufficientData || growth.levels >= 3)
+    });
+    let derived_overall_converged = disp.displacement_status == ConvergenceStatus::Converged
+        && stress.stress_status == ConvergenceStatus::Converged
+        && rep.peak_stress_growth.as_ref().is_none_or(|growth| {
+            growth.classification != PeakStressGrowth::GrowingWithoutBoundSuspected
+        });
+    let overall_valid = displacement_valid
+        && stress_valid
+        && growth_consistent
+        && (rep.overall_status == ConvergenceStatus::Converged) == derived_overall_converged;
+    let (overall, overall_tone) = if !overall_valid {
+        (
+            "UNAVAILABLE — recorded mesh-study convergence is inconsistent \
+             (the overall status does not follow from the per-quantity \
+             statuses and the recorded peak-stress growth classification, \
+             a per-quantity record is inconsistent, or the growth \
+             assessment's level count or classification cannot come from \
+             this study); no overall convergence claim is shown as fact. \
+             See the per-quantity verdicts below."
                 .to_string(),
             RowTone::Warning,
-        ),
+        )
+    } else {
+        match rep.overall_status {
+            // The no-unbounded-growth claim is derivable only when
+            // the growth assessment was recorded; a legacy report
+            // without one keeps its verdict but not that claim.
+            ConvergenceStatus::Converged if rep.peak_stress_growth.is_some() => (
+                "CONVERGED — as recorded at run time: displacement and peak \
+                 stress each met their own tolerance and no unbounded \
+                 peak-stress growth was suspected."
+                    .to_string(),
+                RowTone::Ok,
+            ),
+            ConvergenceStatus::Converged => (
+                "CONVERGED — as recorded at run time: displacement and peak \
+                 stress each met their own tolerance. Peak-stress growth \
+                 was not recorded (legacy report), so no claim about \
+                 unbounded peak-stress growth is made."
+                    .to_string(),
+                RowTone::Ok,
+            ),
+            ConvergenceStatus::NotConverged => (
+                "NOT CONVERGED — as recorded at run time; do not report these \
+                 results as mesh-converged. See the per-quantity verdicts and \
+                 peak-stress growth below."
+                    .to_string(),
+                RowTone::Warning,
+            ),
+        }
     };
     let quantity = |label: &str,
+                    valid: bool,
                     status: ConvergenceStatus,
                     change_percent: f64,
                     report: &ConvergenceReport,
                     order: Option<f64>| {
+        if !valid {
+            return row(
+                label,
+                "UNAVAILABLE — recorded convergence data for this quantity \
+                 is inconsistent (its criterion is non-finite, \
+                 non-positive or differs from the recorded study \
+                 tolerance, its finest-level change is negative or \
+                 not a number or \
+                 differs between the two convergence reports, it has \
+                 fewer than two levels or a blank or mismatched finest \
+                 label or level count, its observed order is non-finite, \
+                 non-positive, present below three levels or differs \
+                 between the reports, its report's coupled status is not \
+                 the AND of its per-quantity statuses, or its \
+                 per-quantity statuses cannot follow from the recorded \
+                 change against the criteria, where converged requires \
+                 the change at or below the criterion and a settled \
+                 sequence); no verdict or figures are shown as fact.",
+                RowTone::Warning,
+            );
+        }
         let (verdict, tone) = match status {
             ConvergenceStatus::Converged => ("CONVERGED", RowTone::Ok),
             ConvergenceStatus::NotConverged => ("NOT CONVERGED", RowTone::Warning),
@@ -2712,25 +2923,38 @@ pub fn mesh_study_convergence_rows(report: Option<&MeshStudyReport>) -> Vec<Disp
         row("Overall", overall, overall_tone),
         quantity(
             "Displacement",
-            rep.displacement_convergence.displacement_status,
-            rep.displacement_convergence.displacement_change_percent,
-            &rep.displacement_convergence,
-            rep.displacement_convergence.observed_order_displacement,
+            displacement_valid,
+            disp.displacement_status,
+            disp.displacement_change_percent,
+            disp,
+            disp.observed_order_displacement,
         ),
         quantity(
             "Peak stress",
-            rep.stress_convergence.stress_status,
-            rep.stress_convergence.stress_change_percent,
-            &rep.stress_convergence,
-            rep.stress_convergence.observed_order_stress,
+            stress_valid,
+            stress.stress_status,
+            stress.stress_change_percent,
+            stress,
+            stress.observed_order_stress,
         ),
     ];
+    // The producer records the same non-blank note in both reports.
+    let notes_consistent = disp.note == stress.note && !disp.note.trim().is_empty();
     for (label, note) in [
-        ("Displacement note", &rep.displacement_convergence.note),
-        ("Peak-stress note", &rep.stress_convergence.note),
+        ("Displacement note", &disp.note),
+        ("Peak-stress note", &stress.note),
     ] {
-        if !note.trim().is_empty() {
+        if notes_consistent {
             rows.push(row(label, note.clone(), RowTone::Neutral));
+        } else {
+            rows.push(row(
+                label,
+                "UNAVAILABLE — recorded convergence note is blank or \
+                 differs between the displacement and peak-stress \
+                 reports; the producer records the same non-blank note \
+                 in both, so no note is invented or shown as fact.",
+                RowTone::Warning,
+            ));
         }
     }
     rows
@@ -8035,7 +8259,14 @@ mod tests {
     fn mesh_study_report(overall_status: ConvergenceStatus) -> MeshStudyReport {
         MeshStudyReport {
             schema_version: "test".into(),
-            config: blackbird_structures::MeshStudyConfig::default(),
+            // The producer copies each criterion from the config
+            // tolerance, so the displacement tolerance here is the
+            // 1% the displacement report below is assessed at (the
+            // stress tolerance keeps the default 5%).
+            config: blackbird_structures::MeshStudyConfig {
+                displacement_tol_percent: 1.0,
+                ..Default::default()
+            },
             geometry_hash: "geom".into(),
             bc_hash: "bc".into(),
             material: "steel".into(),
@@ -8101,18 +8332,433 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mesh_study_convergence_converged_overall_and_nonfinite_change() {
+    fn peak_growth_assessment(
+        classification: PeakStressGrowth,
+        levels: usize,
+    ) -> PeakStressGrowthAssessment {
+        PeakStressGrowthAssessment {
+            classification,
+            levels,
+            relative_changes_percent: vec![1.0; levels.saturating_sub(1)],
+            reason: "recorded growth reason".into(),
+            note: "recorded growth note".into(),
+        }
+    }
+
+    /// A producer-consistent converged study: displacement 0.42%
+    /// against its 1% tolerance, stress 4.00% against its 5%
+    /// tolerance (still over the 1% displacement criterion, so the
+    /// displacement report's coupled status stays NotConverged),
+    /// settling peak-stress growth over the same three levels.
+    fn converged_mesh_study_report() -> MeshStudyReport {
         let mut rep = mesh_study_report(ConvergenceStatus::Converged);
-        rep.stress_convergence.stress_change_percent = f64::NAN;
+        for report in [
+            &mut rep.displacement_convergence,
+            &mut rep.stress_convergence,
+        ] {
+            report.stress_change_percent = 4.0;
+        }
+        // Stress judged at the 5% stress tolerance converges; judged
+        // at the 1% displacement criterion it does not.
+        rep.stress_convergence.stress_status = ConvergenceStatus::Converged;
+        rep.stress_convergence.status = ConvergenceStatus::Converged;
+        rep.peak_stress_growth = Some(peak_growth_assessment(PeakStressGrowth::Settling, 3));
+        rep
+    }
+
+    #[test]
+    fn mesh_study_convergence_valid_converged_renders_as_recorded() {
+        let rep = converged_mesh_study_report();
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert_eq!(
+            rows[0].value,
+            "CONVERGED — as recorded at run time: displacement and peak \
+             stress each met their own tolerance and no unbounded \
+             peak-stress growth was suspected."
+        );
+        assert_eq!(rows[0].tone, RowTone::Ok);
+        assert_eq!(
+            rows[1].value,
+            "CONVERGED — finest-level change 0.42% against its own 1.00% \
+             tolerance (3 level(s), finest 'fine'); observed order 1.87"
+        );
+        assert_eq!(rows[1].tone, RowTone::Ok);
+        assert_eq!(
+            rows[2].value,
+            "CONVERGED — finest-level change 4.00% against its own 5.00% \
+             tolerance (3 level(s), finest 'fine'); observed order \
+             unavailable (fewer than three levels or non-monotonic sequence)"
+        );
+        assert_eq!(rows[2].tone, RowTone::Ok);
+        assert_eq!(rows[3].value, "recorded convergence note");
+        assert_eq!(rows[4].value, "recorded convergence note");
+    }
+
+    #[test]
+    fn mesh_study_convergence_overall_must_follow_quantities_and_growth() {
+        // Overall Converged beside a NotConverged quantity: the
+        // quantity rows still render, the overall claim does not.
+        let rep = mesh_study_report(ConvergenceStatus::Converged);
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Warning);
+        assert!(rows[1].value.starts_with("CONVERGED"), "{rows:?}");
+        assert!(rows[2].value.starts_with("NOT CONVERGED"), "{rows:?}");
+
+        // Overall NotConverged beside two converged quantities and
+        // settling growth cannot come from the producer either.
+        let mut rep = converged_mesh_study_report();
+        rep.overall_status = ConvergenceStatus::NotConverged;
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[1].value.starts_with("CONVERGED"), "{rows:?}");
+        assert!(rows[2].value.starts_with("CONVERGED"), "{rows:?}");
+
+        // Suspected unbounded growth forces NotConverged even when
+        // both quantities converged: that overall verdict renders,
+        // and flipping it to Converged does not.
+        let mut rep = converged_mesh_study_report();
+        rep.peak_stress_growth = Some(peak_growth_assessment(
+            PeakStressGrowth::GrowingWithoutBoundSuspected,
+            3,
+        ));
+        rep.overall_status = ConvergenceStatus::NotConverged;
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[0].value.starts_with("NOT CONVERGED"), "{rows:?}");
+        assert_eq!(rows[0].tone, RowTone::Warning);
+        rep.overall_status = ConvergenceStatus::Converged;
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+
+        // A growth assessment over a different level count, or a
+        // settling label below three levels, cannot come from this
+        // study: overall UNAVAILABLE, quantities unaffected.
+        for growth in [
+            peak_growth_assessment(PeakStressGrowth::Settling, 4),
+            peak_growth_assessment(PeakStressGrowth::Settling, 2),
+        ] {
+            let mut rep = converged_mesh_study_report();
+            rep.peak_stress_growth = Some(growth);
+            let rows = mesh_study_convergence_rows(Some(&rep));
+            assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+            assert!(rows[1].value.starts_with("CONVERGED"), "{rows:?}");
+            assert!(rows[2].value.starts_with("CONVERGED"), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn mesh_study_convergence_legacy_report_makes_no_growth_claim() {
+        // No growth assessment recorded (legacy report): the
+        // converged verdict stands on the two quantities, but the
+        // no-unbounded-growth claim is not derivable and not made.
+        let mut rep = converged_mesh_study_report();
+        rep.peak_stress_growth = None;
         let rows = mesh_study_convergence_rows(Some(&rep));
         assert!(rows[0].value.starts_with("CONVERGED"), "{rows:?}");
         assert_eq!(rows[0].tone, RowTone::Ok);
         assert!(
-            rows[2].value.contains("unavailable (non-finite"),
-            "NaN must never render as a percent: {rows:?}"
+            rows[0].value.contains("was not recorded (legacy report)"),
+            "{rows:?}"
         );
-        assert!(!rows[2].value.contains("NaN%"), "{rows:?}");
+        assert!(
+            !rows[0]
+                .value
+                .contains("no unbounded peak-stress growth was suspected"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn mesh_study_convergence_status_must_follow_change_and_criterion() {
+        // Converged with the change over the criterion.
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        for report in [
+            &mut rep.displacement_convergence,
+            &mut rep.stress_convergence,
+        ] {
+            report.displacement_change_percent = 2.5;
+        }
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert_eq!(rows[1].tone, RowTone::Warning);
+        assert!(!rows[1].value.contains("2.50%"), "{rows:?}");
+        assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[2].value.starts_with("NOT CONVERGED"), "{rows:?}");
+
+        // NotConverged with the change inside the criterion needs an
+        // unsettled sequence, impossible below three levels.
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        for report in [
+            &mut rep.displacement_convergence,
+            &mut rep.stress_convergence,
+        ] {
+            report.levels = 2;
+            report.observed_order_displacement = None;
+            report.displacement_status = ConvergenceStatus::NotConverged;
+            report.status = ConvergenceStatus::NotConverged;
+        }
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+
+        // A present observed order proves the sequence settled, so
+        // NotConverged inside the criterion is impossible beside it.
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        rep.displacement_convergence.displacement_status = ConvergenceStatus::NotConverged;
+        rep.displacement_convergence.status = ConvergenceStatus::NotConverged;
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+
+        // The same verdict with no observed order at three levels is
+        // the unsettled-sequence case and renders as recorded.
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        for report in [
+            &mut rep.displacement_convergence,
+            &mut rep.stress_convergence,
+        ] {
+            report.observed_order_displacement = None;
+            report.displacement_status = ConvergenceStatus::NotConverged;
+            report.status = ConvergenceStatus::NotConverged;
+        }
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[1].value.starts_with("NOT CONVERGED"), "{rows:?}");
+        assert!(rows[1].value.contains("0.42%"), "{rows:?}");
+        assert!(rows[0].value.starts_with("NOT CONVERGED"), "{rows:?}");
+
+        // Equality converges: change exactly at the criterion.
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        for report in [
+            &mut rep.displacement_convergence,
+            &mut rep.stress_convergence,
+        ] {
+            report.displacement_change_percent = 1.0;
+        }
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[1].value.starts_with("CONVERGED"), "{rows:?}");
+        assert!(rows[1].value.contains("1.00%"), "{rows:?}");
+    }
+
+    #[test]
+    fn mesh_study_convergence_inconsistent_figures_are_unavailable() {
+        // Negative, NaN and negative-infinite changes cannot come
+        // from finite positive peaks; no figure renders as fact and
+        // NaN/inf never appears.
+        for change in [-0.42, f64::NAN, f64::NEG_INFINITY] {
+            let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+            for report in [
+                &mut rep.displacement_convergence,
+                &mut rep.stress_convergence,
+            ] {
+                report.displacement_change_percent = change;
+                report.displacement_status = ConvergenceStatus::NotConverged;
+                report.status = ConvergenceStatus::NotConverged;
+            }
+            let rows = mesh_study_convergence_rows(Some(&rep));
+            assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+            assert_eq!(rows[1].tone, RowTone::Warning);
+            assert!(
+                !rows[1].value.contains("NaN") && !rows[1].value.contains("inf%"),
+                "{rows:?}"
+            );
+            assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+            assert!(rows[2].value.starts_with("NOT CONVERGED"), "{rows:?}");
+        }
+
+        // Positive infinity is the producer's own overflow on an
+        // extreme peak ratio: the NotConverged verdict stands, the
+        // figure itself renders unavailable, never as inf%.
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        for report in [
+            &mut rep.displacement_convergence,
+            &mut rep.stress_convergence,
+        ] {
+            report.displacement_change_percent = f64::INFINITY;
+            report.observed_order_displacement = None;
+            report.displacement_status = ConvergenceStatus::NotConverged;
+            report.status = ConvergenceStatus::NotConverged;
+        }
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[1].value.starts_with("NOT CONVERGED"), "{rows:?}");
+        assert!(
+            rows[1].value.contains("unavailable (non-finite"),
+            "{rows:?}"
+        );
+        assert!(!rows[1].value.contains("inf%"), "{rows:?}");
+        assert!(rows[0].value.starts_with("NOT CONVERGED"), "{rows:?}");
+
+        // A NaN stress change in both reports guards the stress row
+        // and the overall claim, not the displacement row.
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        for report in [
+            &mut rep.displacement_convergence,
+            &mut rep.stress_convergence,
+        ] {
+            report.stress_change_percent = f64::NAN;
+        }
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[2].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(!rows[2].value.contains("NaN"), "{rows:?}");
+        assert!(rows[1].value.starts_with("CONVERGED"), "{rows:?}");
+        assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+
+        // Non-finite or non-positive criteria, and a criterion that
+        // differs from the recorded study tolerance.
+        for criterion in [0.0, -1.0, f64::NAN, f64::INFINITY, 1.5] {
+            let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+            rep.displacement_convergence.criterion_percent = criterion;
+            if criterion.is_finite() && criterion > 0.0 && criterion != 1.5 {
+                rep.config.displacement_tol_percent = criterion;
+            }
+            let rows = mesh_study_convergence_rows(Some(&rep));
+            assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+            assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+            assert!(rows[2].value.starts_with("NOT CONVERGED"), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn mesh_study_convergence_levels_label_and_order_are_guarded() {
+        // Below the two-level producer minimum, both quantities and
+        // the overall claim are unavailable.
+        for levels in [0, 1] {
+            let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+            for report in [
+                &mut rep.displacement_convergence,
+                &mut rep.stress_convergence,
+            ] {
+                report.levels = levels;
+                report.observed_order_displacement = None;
+            }
+            let rows = mesh_study_convergence_rows(Some(&rep));
+            assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+            assert!(rows[2].value.starts_with("UNAVAILABLE"), "{rows:?}");
+            assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        }
+
+        // Level count or finest label differing between the two
+        // reports, or a blank finest label in both.
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        rep.stress_convergence.levels = 4;
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[2].value.starts_with("UNAVAILABLE"), "{rows:?}");
+
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        rep.stress_convergence.finest_label = "finest".into();
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[2].value.starts_with("UNAVAILABLE"), "{rows:?}");
+
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        for report in [
+            &mut rep.displacement_convergence,
+            &mut rep.stress_convergence,
+        ] {
+            report.finest_label = "  ".into();
+        }
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[2].value.starts_with("UNAVAILABLE"), "{rows:?}");
+
+        // Observed order: present only at three or more levels, and
+        // then finite and positive; differing between reports is
+        // likewise inconsistent. The stress row is unaffected.
+        for order in [Some(f64::NAN), Some(f64::INFINITY), Some(0.0), Some(-1.0)] {
+            let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+            for report in [
+                &mut rep.displacement_convergence,
+                &mut rep.stress_convergence,
+            ] {
+                report.observed_order_displacement = order;
+            }
+            let rows = mesh_study_convergence_rows(Some(&rep));
+            assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+            assert!(
+                !rows[1].value.contains("NaN") && !rows[1].value.contains("inf"),
+                "{rows:?}"
+            );
+            assert!(rows[2].value.starts_with("NOT CONVERGED"), "{rows:?}");
+            assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        }
+
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        for report in [
+            &mut rep.displacement_convergence,
+            &mut rep.stress_convergence,
+        ] {
+            report.levels = 2;
+        }
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        rep.stress_convergence.observed_order_displacement = Some(1.5);
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[2].value.starts_with("NOT CONVERGED"), "{rows:?}");
+    }
+
+    #[test]
+    fn mesh_study_convergence_reports_must_agree_with_each_other() {
+        // The displacement change recorded in the stress report
+        // differs: the displacement figure is ambiguous.
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        rep.stress_convergence.displacement_change_percent = 0.5;
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[2].value.starts_with("NOT CONVERGED"), "{rows:?}");
+        assert!(rows[0].value.starts_with("UNAVAILABLE"), "{rows:?}");
+
+        // A coupled status that is not the AND of its report's
+        // per-quantity statuses.
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        rep.displacement_convergence.status = ConvergenceStatus::Converged;
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[2].value.starts_with("NOT CONVERGED"), "{rows:?}");
+
+        // Displacement judged NotConverged at the looser stress
+        // criterion while Converged at its own tighter one cannot
+        // follow from any settled/unsettled sequence.
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        rep.stress_convergence.displacement_status = ConvergenceStatus::NotConverged;
+        rep.stress_convergence.status = ConvergenceStatus::NotConverged;
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[1].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[2].value.starts_with("NOT CONVERGED"), "{rows:?}");
+    }
+
+    #[test]
+    fn mesh_study_convergence_blank_or_differing_notes_are_unavailable() {
+        // Blank in both reports: note rows unavailable, verdicts
+        // still render.
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        for report in [
+            &mut rep.displacement_convergence,
+            &mut rep.stress_convergence,
+        ] {
+            report.note = " ".into();
+        }
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert!(rows[3].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert_eq!(rows[3].tone, RowTone::Warning);
+        assert!(rows[4].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[0].value.starts_with("NOT CONVERGED"), "{rows:?}");
+        assert!(rows[1].value.starts_with("CONVERGED"), "{rows:?}");
+
+        // Differing notes: neither is shown as fact.
+        let mut rep = mesh_study_report(ConvergenceStatus::NotConverged);
+        rep.stress_convergence.note = "a different recorded note".into();
+        let rows = mesh_study_convergence_rows(Some(&rep));
+        assert!(rows[3].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(rows[4].value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(
+            !rows.iter().any(|r| r.value.contains("different recorded")),
+            "{rows:?}"
+        );
+        assert!(rows[1].value.starts_with("CONVERGED"), "{rows:?}");
     }
 
     fn failure_element(
