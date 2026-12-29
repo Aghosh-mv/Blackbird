@@ -1147,21 +1147,109 @@ fn validate_topology(topology: &KernelTopology) -> Result<(), KernelError> {
             "topology bounding box has a non-finite coordinate".into(),
         ));
     }
+    // Topology identity integrity (PLAN_55_60 §4.1): kernel ids are the
+    // only face/edge identity downstream (picking provenance, persistent
+    // names, structural face binding all key on them), so they must be
+    // positive and unique within this topology, and every cross-reference
+    // must name an entity of this same topology. A duplicate id would let
+    // two distinct faces share one identity (first-match anchoring would
+    // silently pick one); a dangling reference would inflate the adjacency
+    // counts persistent-name matching signatures rely on. Refuse here, at
+    // the protocol boundary, rather than repairing or guessing downstream.
+    let mut face_ids: Vec<usize> = Vec::with_capacity(topology.faces.len());
     for face in &topology.faces {
-        if !finite(&face.centroid_m) || !finite(&face.normal) || !face.area_m2.is_finite() {
+        if face.kernel_id == 0 {
+            return Err(KernelError::InvalidOutput(
+                "topology face kernel_id 0 is invalid; bb-geom/1 kernel ids are positive".into(),
+            ));
+        }
+        if face_ids.contains(&face.kernel_id) {
             return Err(KernelError::InvalidOutput(format!(
-                "topology face {} has a non-finite area, centroid or normal",
+                "topology reports duplicate face kernel_id {}; face identity is ambiguous",
+                face.kernel_id
+            )));
+        }
+        face_ids.push(face.kernel_id);
+        if !finite(&face.centroid_m)
+            || !finite(&face.normal)
+            || !(face.area_m2.is_finite() && face.area_m2 >= 0.0)
+        {
+            return Err(KernelError::InvalidOutput(format!(
+                "topology face {} has a non-finite or negative area, or a non-finite centroid or normal",
                 face.kernel_id
             )));
         }
     }
+    let mut edge_ids: Vec<usize> = Vec::with_capacity(topology.edges.len());
     for edge in &topology.edges {
-        if !finite(&edge.midpoint_m) || !finite(&edge.tangent) || !edge.length_m.is_finite() {
+        if edge.kernel_id == 0 {
+            return Err(KernelError::InvalidOutput(
+                "topology edge kernel_id 0 is invalid; bb-geom/1 kernel ids are positive".into(),
+            ));
+        }
+        if edge_ids.contains(&edge.kernel_id) {
             return Err(KernelError::InvalidOutput(format!(
-                "topology edge {} has a non-finite length, midpoint or tangent",
+                "topology reports duplicate edge kernel_id {}; edge identity is ambiguous",
                 edge.kernel_id
             )));
         }
+        edge_ids.push(edge.kernel_id);
+        if !finite(&edge.midpoint_m)
+            || !finite(&edge.tangent)
+            || !(edge.length_m.is_finite() && edge.length_m >= 0.0)
+        {
+            return Err(KernelError::InvalidOutput(format!(
+                "topology edge {} has a non-finite or negative length, or a non-finite midpoint or tangent",
+                edge.kernel_id
+            )));
+        }
+    }
+    // Cross-references must stay inside this topology, without repeats;
+    // a face is never its own neighbour.
+    let check_refs = |owner: &str, field: &str, refs: &[usize], known: &[usize]| {
+        let mut seen: Vec<usize> = Vec::with_capacity(refs.len());
+        for id in refs {
+            if seen.contains(id) {
+                return Err(KernelError::InvalidOutput(format!(
+                    "{owner} repeats {field} id {id}; topology cross-references must not repeat"
+                )));
+            }
+            seen.push(*id);
+            if !known.contains(id) {
+                return Err(KernelError::InvalidOutput(format!(
+                    "{owner} names {field} id {id}, which is not in the reported topology"
+                )));
+            }
+        }
+        Ok(())
+    };
+    for face in &topology.faces {
+        check_refs(
+            &format!("topology face {}", face.kernel_id),
+            "edge",
+            &face.edge_ids,
+            &edge_ids,
+        )?;
+        if face.adjacent_face_ids.contains(&face.kernel_id) {
+            return Err(KernelError::InvalidOutput(format!(
+                "topology face {} lists itself as an adjacent face",
+                face.kernel_id
+            )));
+        }
+        check_refs(
+            &format!("topology face {}", face.kernel_id),
+            "adjacent face",
+            &face.adjacent_face_ids,
+            &face_ids,
+        )?;
+    }
+    for edge in &topology.edges {
+        check_refs(
+            &format!("topology edge {}", edge.kernel_id),
+            "face",
+            &edge.face_ids,
+            &face_ids,
+        )?;
     }
     Ok(())
 }
@@ -1822,5 +1910,138 @@ mod tests {
             response.validate_for(&request).unwrap_err(),
             KernelError::InvalidOutput(_)
         ));
+    }
+
+    #[test]
+    fn topology_identity_must_be_positive_unique_and_self_contained() {
+        // PLAN_55_60 §4.1: duplicate/zero kernel ids make face identity
+        // ambiguous, and cross-references outside the reported topology
+        // (or repeated, or self-adjacency) corrupt the adjacency counts
+        // persistent-name matching relies on. Each is refused by name at
+        // the protocol boundary; none is repaired by first-match.
+        let mut request = GeometryRequest::new(
+            "req-topo",
+            GeometryOperation::MakeBox {
+                width_m: 0.1,
+                height_m: 0.1,
+                depth_m: 0.1,
+            },
+        );
+        request.output = OutputSpec {
+            step_path: Some("/tmp/a.step".into()),
+            stl_path: None,
+        };
+        let face = |kernel_id: usize| KernelFace {
+            kernel_id,
+            surface_type: "Plane".into(),
+            area_m2: 1.0,
+            centroid_m: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            edge_ids: vec![1],
+            adjacent_face_ids: vec![],
+        };
+        let edge = |kernel_id: usize| KernelEdge {
+            kernel_id,
+            curve_type: "Line".into(),
+            length_m: 1.0,
+            midpoint_m: [0.0; 3],
+            tangent: [1.0, 0.0, 0.0],
+            face_ids: vec![1, 2],
+        };
+        let topology = |faces: Vec<KernelFace>, edges: Vec<KernelEdge>| KernelTopology {
+            valid: true,
+            solid_count: 1,
+            volume_m3: 1.0,
+            area_m2: 6.0,
+            bbox_min_m: [0.0; 3],
+            bbox_max_m: [1.0; 3],
+            faces,
+            edges,
+        };
+        let response = |topology: KernelTopology| GeometryResponse {
+            protocol: PROTOCOL_ID.into(),
+            request_id: "req-topo".into(),
+            backend: "occt-python-external".into(),
+            backend_version: None,
+            ok: true,
+            capabilities: None,
+            output_step: Some("/tmp/a.step".into()),
+            output_tessellation: None,
+            tessellation_triangles: None,
+            measured: None,
+            topology: Some(topology),
+            tessellation_provenance: None,
+            error: None,
+        };
+        let valid_faces = || {
+            let mut a = face(1);
+            a.adjacent_face_ids = vec![2];
+            let mut b = face(2);
+            b.adjacent_face_ids = vec![1];
+            vec![a, b]
+        };
+        // A self-contained topology passes.
+        response(topology(valid_faces(), vec![edge(1)]))
+            .validate_for(&request)
+            .unwrap();
+
+        let refused = |topology: KernelTopology, needle: &str| {
+            let err = response(topology).validate_for(&request).unwrap_err();
+            assert!(
+                matches!(err, KernelError::InvalidOutput(_)) && err.to_string().contains(needle),
+                "expected refusal naming '{needle}', got: {err}"
+            );
+        };
+        // Duplicate and zero face ids: two faces, one identity.
+        refused(
+            topology(vec![face(1), face(1)], vec![edge(1)]),
+            "duplicate face kernel_id 1",
+        );
+        refused(
+            topology(vec![face(0), face(2)], vec![edge(1)]),
+            "face kernel_id 0",
+        );
+        // Duplicate and zero edge ids.
+        refused(
+            topology(valid_faces(), vec![edge(1), edge(1)]),
+            "duplicate edge kernel_id 1",
+        );
+        refused(topology(valid_faces(), vec![edge(0)]), "edge kernel_id 0");
+        // Dangling cross-references in each direction.
+        let mut dangling_edge_ref = valid_faces();
+        dangling_edge_ref[0].edge_ids = vec![99];
+        refused(
+            topology(dangling_edge_ref, vec![edge(1)]),
+            "names edge id 99",
+        );
+        let mut dangling_adjacent = valid_faces();
+        dangling_adjacent[0].adjacent_face_ids = vec![99];
+        refused(
+            topology(dangling_adjacent, vec![edge(1)]),
+            "names adjacent face id 99",
+        );
+        let mut dangling_face_ref = edge(1);
+        dangling_face_ref.face_ids = vec![1, 99];
+        refused(
+            topology(valid_faces(), vec![dangling_face_ref]),
+            "names face id 99",
+        );
+        // Repeated reference and self-adjacency.
+        let mut repeated = valid_faces();
+        repeated[0].adjacent_face_ids = vec![2, 2];
+        refused(topology(repeated, vec![edge(1)]), "repeats");
+        let mut selfish = valid_faces();
+        selfish[0].adjacent_face_ids = vec![1];
+        refused(topology(selfish, vec![edge(1)]), "itself");
+        // Negative signature magnitudes are not physical measurements.
+        let mut negative_area = valid_faces();
+        negative_area[0].area_m2 = -1.0;
+        refused(topology(negative_area, vec![edge(1)]), "negative area");
+        let mut negative_length = edge(1);
+        negative_length.length_m = -1.0;
+        refused(
+            topology(valid_faces(), vec![negative_length]),
+            "negative length",
+        );
     }
 }

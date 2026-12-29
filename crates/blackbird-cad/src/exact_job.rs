@@ -366,7 +366,10 @@ endfacet
                         centroid_m: [0.5, 0.5, 1.0],
                         normal: [0.0, 0.0, 1.0],
                         edge_ids: vec![],
-                        adjacent_face_ids: vec![2, 3, 4, 5],
+                        // Only this one face is reported, so it can name no
+                        // adjacent faces: cross-references must stay inside
+                        // the reported topology (protocol validation).
+                        adjacent_face_ids: vec![],
                     }],
                     edges: vec![],
                 });
