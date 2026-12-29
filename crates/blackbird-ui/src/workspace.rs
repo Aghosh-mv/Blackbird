@@ -75,7 +75,7 @@ impl Workspace {
 
     /// Whether the docked bottom (console) panel shows.
     pub fn show_console(&self) -> bool {
-        matches!(self, Workspace::Solve | Workspace::Agent)
+        matches!(self, Workspace::Solve | Workspace::Results | Workspace::Agent)
     }
 
     /// Whether the bottom panel shows residuals (Solve) vs plots (Results).
@@ -430,6 +430,32 @@ mod tests {
         assert!(!Workspace::Model.show_console());
         assert!(Workspace::Solve.bottom_is_residuals());
         assert!(!Workspace::Results.bottom_is_residuals());
+        // Results reveals the bottom dock (Cp plot), unlike Model.
+        assert!(Workspace::Results.show_console());
+    }
+
+    #[test]
+    fn workspace_layout_tuples_are_distinct_where_intended() {
+        // (outliner, inspector, console, bottom_is_residuals) per workspace.
+        let layout = |w: Workspace| {
+            (
+                w.show_outliner(),
+                w.show_inspector(),
+                w.show_console(),
+                w.bottom_is_residuals(),
+            )
+        };
+        // Model/Mesh/Setup share a layout by design; Solve, Results and
+        // Agent must each differ from Model and from each other, so
+        // switching to them visibly changes the shell.
+        assert_eq!(layout(Workspace::Model), layout(Workspace::Mesh));
+        assert_eq!(layout(Workspace::Model), layout(Workspace::Setup));
+        for w in [Workspace::Solve, Workspace::Results, Workspace::Agent] {
+            assert_ne!(layout(w), layout(Workspace::Model), "{w:?} vs Model");
+        }
+        assert_ne!(layout(Workspace::Solve), layout(Workspace::Results));
+        assert_ne!(layout(Workspace::Solve), layout(Workspace::Agent));
+        assert_ne!(layout(Workspace::Results), layout(Workspace::Agent));
     }
 
     #[test]

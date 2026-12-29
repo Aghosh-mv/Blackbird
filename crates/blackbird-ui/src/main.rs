@@ -6258,10 +6258,13 @@ impl eframe::App for BlackbirdApp {
                                     }
                                 }
                                 ui.add_space(2.0);
-                                ui.label(
-                                    egui::RichText::new(&self.tier_banner_text)
-                                        .small()
-                                        .color(t.text_secondary),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&self.tier_banner_text)
+                                            .small()
+                                            .color(t.text_secondary),
+                                    )
+                                    .wrap(),
                                 );
                                 if self.extensions.modded() {
                                     ui.add_space(2.0);
@@ -6484,7 +6487,7 @@ impl eframe::App for BlackbirdApp {
                                     }
                                 });
                                 ui.add_space(4.0);
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if ui.add_enabled(!self.solve_state.is_active(), egui::Button::new(if self.solve_running { "Solving…" } else if self.solve_state == blackbird_ui::solve_panel::ShellSolveState::Queued { "Solve Queued" } else { "Solve Current Scene" }).fill(t.bg_raised)).clicked() {
                                         self.dispatch_action(ActionId::SolveCurrentScene);
                                         ctx.request_repaint();
