@@ -50,14 +50,29 @@ pub fn run_sphere_drop_test(
     dt_s: f64,
     duration_s: f64,
 ) -> Result<DropTestResult, ExplicitError> {
-    if r_m <= 0.0 || mass_kg <= 0.0 || dt_s <= 0.0 || drop_height_m <= 0.0 || duration_s <= 0.0 {
-        return Err(ExplicitError::InvalidParam(
-            "radius, mass, dt, drop_height and duration must be positive".into(),
-        ));
+    // Every input is named and must be finite and positive: a bare
+    // `x <= 0.0` check lets NaN through (all NaN comparisons are false),
+    // infinity integrates to a zero-step or infinite-force result, and
+    // `e_pa` was not checked at all — a zero/negative modulus returned
+    // `Ok` with a zero peak force while the sphere fell through the
+    // plate (PLAN_55_60 §4.2).
+    for (name, value) in [
+        ("r_m", r_m),
+        ("mass_kg", mass_kg),
+        ("e_pa", e_pa),
+        ("drop_height_m", drop_height_m),
+        ("dt_s", dt_s),
+        ("duration_s", duration_s),
+    ] {
+        if !(value.is_finite() && value > 0.0) {
+            return Err(ExplicitError::InvalidParam(format!(
+                "{name} = {value} must be finite and positive"
+            )));
+        }
     }
     if !nu.is_finite() || nu.abs() >= 0.5 {
         return Err(ExplicitError::InvalidParam(format!(
-            "Poisson ratio {nu} must satisfy |nu| < 0.5"
+            "nu (Poisson ratio) = {nu} must be finite and satisfy |nu| < 0.5"
         )));
     }
     let e_star = e_pa / (1.0 - nu * nu);
@@ -145,12 +160,22 @@ pub fn run_taylor_impact_1d(
     mass_scale_factor: f64,
     duration_s: f64,
 ) -> Result<TaylorImpactResult, ExplicitError> {
-    if n_el == 0 || length_m <= 0.0 || mass_scale_factor < 1.0 {
+    if n_el == 0 {
         return Err(ExplicitError::InvalidParam(
-            "n_el > 0, length > 0, mass_scale_factor >= 1.0 required".into(),
+            "n_el must be at least 1".into(),
         ));
     }
+    // `length_m` and `mass_scale_factor` get the same finite check as
+    // every other input: `length_m <= 0.0` / `mass_scale_factor < 1.0`
+    // alone let NaN and infinity through to a zero-step `Ok` result at
+    // the initial length (PLAN_55_60 §4.2).
+    if !(mass_scale_factor.is_finite() && mass_scale_factor >= 1.0) {
+        return Err(ExplicitError::InvalidParam(format!(
+            "mass_scale_factor = {mass_scale_factor} must be finite and >= 1.0"
+        )));
+    }
     for (name, value) in [
+        ("length_m", length_m),
         ("radius_m", radius_m),
         ("rho_kg_m3", rho_kg_m3),
         ("e_pa", e_pa),
@@ -339,6 +364,70 @@ mod tests {
             0.03, 0.003, 8930.0, 117e9, 400e6, -1.0, 2.0, 200.0, 20, 1.0, 1e-4
         )
         .is_err());
+    }
+
+    /// PLAN_55_60 §4.2: invalid elastic modulus and non-finite geometry /
+    /// mass / time inputs must be refused by name, never integrated into a
+    /// plausible-looking result. `x <= 0.0` alone lets NaN through (every
+    /// NaN comparison is false) and says nothing about `e_pa` at all, so a
+    /// negative modulus used to return `Ok` with a zero peak force while
+    /// the sphere fell through the plate.
+    #[test]
+    fn explicit_inputs_refuse_invalid_modulus_and_non_finite_values_by_name() {
+        let drop = |r: f64, m: f64, e: f64, nu: f64, h: f64, dt: f64, dur: f64| {
+            run_sphere_drop_test(r, m, e, nu, h, dt, dur)
+                .expect_err("invalid drop input must be refused")
+                .to_string()
+        };
+        for (e, label) in [
+            (0.0, "zero"),
+            (-200.0e9, "negative"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "infinite"),
+        ] {
+            let msg = drop(0.05, 1.0, e, 0.3, 0.5, 1e-8, 1e-3);
+            assert!(msg.contains("e_pa"), "{label} e_pa must be named: {msg}");
+        }
+        for (msg, field) in [
+            (drop(f64::NAN, 1.0, 200.0e9, 0.3, 0.5, 1e-8, 1e-3), "r_m"),
+            (
+                drop(0.05, f64::INFINITY, 200.0e9, 0.3, 0.5, 1e-8, 1e-3),
+                "mass_kg",
+            ),
+            (
+                drop(0.05, 1.0, 200.0e9, f64::NAN, 0.5, 1e-8, 1e-3),
+                "nu",
+            ),
+            (
+                drop(0.05, 1.0, 200.0e9, 0.3, f64::INFINITY, 1e-8, 1e-3),
+                "drop_height_m",
+            ),
+            (drop(0.05, 1.0, 200.0e9, 0.3, 0.5, f64::NAN, 1e-3), "dt_s"),
+            (
+                drop(0.05, 1.0, 200.0e9, 0.3, 0.5, 1e-8, f64::NAN),
+                "duration_s",
+            ),
+        ] {
+            assert!(msg.contains(field), "{field} must be named: {msg}");
+        }
+
+        // Same fail-open shape in the Taylor entry point: `length_m` was
+        // only checked with `<= 0.0` and `mass_scale_factor` with `< 1.0`,
+        // so NaN/inf produced a zero-step `Ok` at the initial length.
+        for (length_m, mass_scale, field) in [
+            (f64::NAN, 1.0, "length_m"),
+            (f64::INFINITY, 1.0, "length_m"),
+            (0.03, f64::NAN, "mass_scale_factor"),
+            (0.03, f64::INFINITY, "mass_scale_factor"),
+            (0.03, 0.5, "mass_scale_factor"),
+        ] {
+            let msg = run_taylor_impact_1d(
+                length_m, 0.003, 8930.0, 117e9, 400e6, 0.0, 2.0, 200.0, 20, mass_scale, 1e-4,
+            )
+            .expect_err("invalid Taylor input must be refused")
+            .to_string();
+            assert!(msg.contains(field), "{field} must be named: {msg}");
+        }
     }
 
     /// Taylor (1948) 1D rigid-plastic limit: `Lf/L0 = exp(-rho v0^2 / (2 Y))`.
