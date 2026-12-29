@@ -5,6 +5,8 @@
 
 //! Structures preflight checker: stops invalid meshes, unknown materials,
 //! missing sections, unsupported elements, contradictory boundary conditions,
+//! required support/load surfaces missing from the structure (empty presets,
+//! BC or point-load nodes no element references),
 //! unconstrained rigid-body modes, and loading that cannot act (cancelling
 //! at every node, or applied entirely to constrained DOFs) before any solve
 //! runs. This is the gate every direct scene entry point funnels through
@@ -252,8 +254,40 @@ fn preflight_inner(
         });
     }
 
+    // PLAN_55_60 §4.3: a required fixed/loaded surface that is missing
+    // from the structure is a preflight blocker, not a mesh-quality
+    // warning. A node no element references carries no stiffness, so a
+    // BC or point load on it constrains/loads nothing — yet three
+    // non-collinear isolated fixed nodes span every rigid-body mode on
+    // paper and pass the rank check below while the real structure is
+    // free. Referenced means named by some element's node list (the
+    // quality report's definition); malformed/unsupported elements are
+    // already blockers above, so their references need no second code.
+    // Merely having unreferenced nodes in the mesh stays warning-only.
+    let mut referenced_nodes = vec![false; scene.mesh.nodes.len()];
+    for el in &scene.mesh.elements {
+        for &nid in &el.nodes {
+            if let Some(referenced) = referenced_nodes.get_mut(nid) {
+                *referenced = true;
+            }
+        }
+    }
+    let node_not_in_structure =
+        |node: usize| node < scene.mesh.nodes.len() && !referenced_nodes[node];
+
     // Boundary-condition indices and preset axes must make sense before assembly.
     for (idx, bc) in scene.dirichlet_bcs.iter().enumerate() {
+        if node_not_in_structure(bc.node) {
+            blockers.push(PreflightIssue {
+                code: "bc_node_not_in_structure".to_string(),
+                message: format!(
+                    "dirichlet_bcs[{idx}] constrains node {}, which no element references; \
+                     the required support surface is missing from the structure — fix the \
+                     node index or regenerate the mesh so the support face is meshed",
+                    bc.node
+                ),
+            });
+        }
         if bc.node >= scene.mesh.nodes.len() {
             blockers.push(PreflightIssue {
                 code: "bc_node_out_of_range".to_string(),
@@ -281,6 +315,35 @@ fn preflight_inner(
         }
     }
     for (idx, preset) in scene.constraint_presets.iter().enumerate() {
+        // An empty preset is a required support surface that resolved
+        // to zero nodes; dropping it silently would solve a different
+        // setup than the one specified, even if other constraints
+        // restrain every rigid-body mode.
+        let (preset_kind, preset_nodes) = match preset {
+            ConstraintPreset::Fixed { nodes } => ("fixed", nodes),
+            ConstraintPreset::Pinned { nodes } => ("pinned", nodes),
+            ConstraintPreset::Symmetry { nodes, .. } => ("symmetry", nodes),
+        };
+        if preset_nodes.is_empty() {
+            blockers.push(PreflightIssue {
+                code: "empty_constraint_preset".to_string(),
+                message: format!(
+                    "constraint_presets[{idx}] ({preset_kind}) names no nodes; the required \
+                     support surface is missing — resolve it to meshed surface nodes or \
+                     remove the preset"
+                ),
+            });
+        } else if let Some(&bad) = preset_nodes.iter().find(|&&n| node_not_in_structure(n)) {
+            blockers.push(PreflightIssue {
+                code: "bc_node_not_in_structure".to_string(),
+                message: format!(
+                    "constraint_presets[{idx}] ({preset_kind}) constrains node {bad}, which \
+                     no element references; the required support surface is missing from \
+                     the structure — fix the node index or regenerate the mesh so the \
+                     support face is meshed"
+                ),
+            });
+        }
         if let ConstraintPreset::Symmetry { nodes, axis } = preset {
             if *axis > 2 {
                 blockers.push(PreflightIssue {
@@ -387,6 +450,17 @@ fn preflight_inner(
     // `struct validate` and `struct run` agree: every check below mirrors a
     // refusal (or a former silent drop) in assemble_static_system.
     for (idx, load) in scene.point_loads.iter().enumerate() {
+        if node_not_in_structure(load.node) {
+            blockers.push(PreflightIssue {
+                code: "load_node_not_in_structure".to_string(),
+                message: format!(
+                    "point_loads[{idx}] loads node {}, which no element references; the \
+                     required loaded surface is missing from the structure — fix the node \
+                     index or regenerate the mesh so the loaded face is meshed",
+                    load.node
+                ),
+            });
+        }
         if load.node >= scene.mesh.nodes.len() {
             blockers.push(PreflightIssue {
                 code: "load_node_out_of_range".to_string(),
@@ -1792,5 +1866,150 @@ mod tests {
         );
         assert!(!codes(&report).contains(&"missing_material"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PLAN_55_60 §4.3: a required fixed/loaded surface that is missing
+    /// from the structure must be refused by preflight, not pass as a
+    /// mesh-quality warning. Nodes 4..=6 exist in the node list but no
+    /// element references them, so constraining or loading them holds
+    /// and loads nothing.
+    fn tet_with_isolated_nodes() -> (Vec<[f64; 3]>, Vec<ElementRecord>) {
+        let nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [2.0, 0.0, 1.0],
+        ];
+        let elements = vec![ElementRecord {
+            id: 0,
+            kind: ElementKind::Tet4,
+            nodes: vec![0, 1, 2, 3],
+            physical_tag: None,
+        }];
+        (nodes, elements)
+    }
+
+    #[test]
+    fn bc_and_load_nodes_outside_the_structure_are_blocked() {
+        let (nodes, elements) = tet_with_isolated_nodes();
+
+        // Fixing three non-collinear isolated nodes spans all six
+        // rigid-body modes on paper, so the rank check alone passes
+        // while the tet itself is completely unconstrained.
+        let mut scene = scene_with(
+            nodes.clone(),
+            elements.clone(),
+            Vec::new(),
+            vec![ConstraintPreset::Fixed {
+                nodes: vec![4, 5, 6],
+            }],
+            SectionConfig::default(),
+        );
+        scene.point_loads[0].node = 3;
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"bc_node_not_in_structure"),
+            "fixed surface on isolated nodes passed: {:?}",
+            codes(&report)
+        );
+        assert!(!report.ok);
+
+        // A single Dirichlet BC on an isolated node is likewise a
+        // constraint on nothing, even beside a valid fixed face.
+        let mut scene = scene_with(
+            nodes.clone(),
+            elements.clone(),
+            vec![DirichletBc {
+                node: 4,
+                dof: 0,
+                value: 0.0,
+            }],
+            vec![ConstraintPreset::Fixed {
+                nodes: vec![0, 1, 2],
+            }],
+            SectionConfig::default(),
+        );
+        scene.point_loads[0].node = 3;
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"bc_node_not_in_structure"),
+            "{:?}",
+            codes(&report)
+        );
+
+        // A point load on an isolated node acts on no element.
+        let mut scene = scene_with(
+            nodes.clone(),
+            elements.clone(),
+            Vec::new(),
+            vec![ConstraintPreset::Fixed {
+                nodes: vec![0, 1, 2],
+            }],
+            SectionConfig::default(),
+        );
+        scene.point_loads[0].node = 4;
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(
+            codes(&report).contains(&"load_node_not_in_structure"),
+            "load on isolated node passed: {:?}",
+            codes(&report)
+        );
+        assert!(!report.ok);
+
+        // Neighbour: the same mesh with the fixed face and load on
+        // real tet nodes passes; merely having unused isolated nodes
+        // in the mesh is not itself a blocker.
+        let mut scene = scene_with(
+            nodes,
+            elements,
+            Vec::new(),
+            vec![ConstraintPreset::Fixed {
+                nodes: vec![0, 1, 2],
+            }],
+            SectionConfig::default(),
+        );
+        scene.point_loads[0].node = 3;
+        let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+        assert!(report.ok, "valid tet scene blocked: {:?}", codes(&report));
+    }
+
+    #[test]
+    fn empty_constraint_preset_is_blocked_not_silently_dropped() {
+        // A required fixed/pinned/symmetry surface that resolved to
+        // zero nodes must fail closed even when other constraints
+        // restrain every rigid-body mode.
+        let (nodes, elements) = tet_with_isolated_nodes();
+        for empty in [
+            ConstraintPreset::Fixed { nodes: Vec::new() },
+            ConstraintPreset::Pinned { nodes: Vec::new() },
+            ConstraintPreset::Symmetry {
+                nodes: Vec::new(),
+                axis: 0,
+            },
+        ] {
+            let mut scene = scene_with(
+                nodes.clone(),
+                elements.clone(),
+                Vec::new(),
+                vec![
+                    ConstraintPreset::Fixed {
+                        nodes: vec![0, 1, 2],
+                    },
+                    empty,
+                ],
+                SectionConfig::default(),
+            );
+            scene.point_loads[0].node = 3;
+            let report = preflight_struct_scene(&scene, Some(&materials_dir()));
+            assert!(
+                codes(&report).contains(&"empty_constraint_preset"),
+                "empty preset passed: {:?}",
+                codes(&report)
+            );
+            assert!(!report.ok);
+        }
     }
 }
