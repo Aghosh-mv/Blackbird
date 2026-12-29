@@ -1480,13 +1480,68 @@ pub fn tri3_shell_mass(
     Ok(me)
 }
 
+/// Refuses a Quad4 whose signed Jacobian is non-positive at any of the
+/// 4 corners or the 2x2 Gauss points. The signed Jacobian at a natural
+/// point is `dot(cross(dx/dxi, dx/deta), n)` with `n` the unit
+/// diagonal-cross reference normal `cross(p2 - p0, p3 - p1)` — the same
+/// reference `mesh.rs`'s Quad4 scaled Jacobian uses — so a globally
+/// clockwise ordering stays valid (the reference flips with it) while a
+/// bowtie (self-intersecting perimeter) or a concave corner, where the
+/// bilinear map folds and the Jacobian changes sign, is refused. The
+/// diagonal-cross area alone cannot catch those: an asymmetric bowtie
+/// has area 1.0, and a concave quad's Gauss-point Jacobians can all
+/// stay positive while its reflex corner's is negative, so the corners
+/// must be sampled too (as with the Hex8 check above). The test is on
+/// the sign only, with no quality threshold: a skewed or warped quad
+/// whose sampled Jacobians stay positive is poor quality, not invalid,
+/// and still masses. This is a *sampled* guarantee only: positivity at
+/// these 8 points is not claimed as a proof for every interior point
+/// of a warped element. `reference` is the (non-zero, finite)
+/// diagonal cross product the caller already computed for the area.
+fn quad4_validate_sampled_jacobian(
+    pts: &[[f64; 3]; 4],
+    reference: [f64; 3],
+) -> Result<(), ElementError> {
+    const SIGNS: [[f64; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let reference_len = norm3(reference);
+    let unit_reference = [
+        reference[0] / reference_len,
+        reference[1] / reference_len,
+        reference[2] / reference_len,
+    ];
+    let gp = 1.0 / 3.0_f64.sqrt();
+    for scale in [1.0, gp] {
+        for [sx, sy] in SIGNS {
+            let (xi, eta) = (scale * sx, scale * sy);
+            let mut dx_dxi = [0.0_f64; 3];
+            let mut dx_deta = [0.0_f64; 3];
+            for (a, [px, py]) in SIGNS.iter().enumerate() {
+                for c in 0..3 {
+                    dx_dxi[c] += 0.25 * px * (1.0 + py * eta) * pts[a][c];
+                    dx_deta[c] += 0.25 * py * (1.0 + px * xi) * pts[a][c];
+                }
+            }
+            let signed = dot3(cross3(dx_dxi, dx_deta), unit_reference);
+            if !signed.is_finite() || signed <= 0.0 {
+                return Err(ElementError::DegenerateGeometry(format!(
+                    "Quad4 Jacobian determinant must be positive at natural \
+                     coordinates ({xi:.3}, {eta:.3}), got {signed:.3e} \
+                     (bowtie/self-intersecting or locally inverted Quad4)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Consistent 24x24 mass matrix for a `Quad4` shell element (6 DOF per node).
 ///
 /// Translational block is the bilinear-quad consistent mass
 /// `rho * A * t / 36 * [[4,2,1,2],[2,4,2,1],[1,2,4,2],[2,1,2,4]]` per global
 /// direction; the rotational block carries the exact thin-plate rotatory
 /// inertia `rho * A * t^3 / 12`, split evenly over its twelve nodal
-/// rotational DOFs.
+/// rotational DOFs. A bowtie or locally inverted (concave-corner) quad
+/// is refused by [`quad4_validate_sampled_jacobian`], not massed.
 pub fn quad4_shell_mass(
     pts: [[f64; 3]; 4],
     rho_kg_m3: f64,
@@ -1514,6 +1569,7 @@ pub fn quad4_shell_mass(
             "degenerate Quad4 shell element".into(),
         ));
     }
+    quad4_validate_sampled_jacobian(&pts, cr)?;
     let total_m = rho_kg_m3 * area * thickness_m;
     let pattern = [
         [4.0_f64, 2.0, 1.0, 2.0],
@@ -1665,5 +1721,80 @@ mod tests {
         );
         assert!(hex8_mass_3d(pts, 7850.0).is_ok());
         assert!(hex8_recover_center_stress(pts, [0.0; 24], 200.0e9, 0.3).is_ok());
+    }
+
+    #[test]
+    fn quad4_bowtie_and_concave_are_refused_but_poor_valid_assembles() {
+        // Asymmetric bowtie (self-intersecting perimeter: edge 0-1 crosses
+        // edge 2-3). The symmetric bowtie is already caught because its
+        // diagonal-cross area vanishes, but this one's diagonal-cross area
+        // is 1.0, so an area-only guard masses it. Its signed Jacobian
+        // (projected on the diagonal-cross normal) is negative at two
+        // corners and at the 2x2 Gauss points: the bilinear map folds.
+        let bowtie = [
+            [0.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let err = quad4_shell_mass(bowtie, 7850.0, 0.002).unwrap_err();
+        assert!(
+            matches!(err, ElementError::DegenerateGeometry(_)),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("Quad4 Jacobian determinant must be positive"),
+            "{err}"
+        );
+
+        // Concave quad: every 2x2 Gauss signed Jacobian is positive
+        // (minimum ~+0.014), yet the reflex corner's is -0.25 — the
+        // bilinear map folds at that corner, so a Gauss-only check would
+        // mass an element whose Jacobian changes sign. A concave Quad4 is
+        // not a valid bilinear element for exactly this reason; the
+        // refusal is the sign flip, not concavity as a quality judgement.
+        let concave = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [1.0, 0.5, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        let err = quad4_shell_mass(concave, 7850.0, 0.002).unwrap_err();
+        assert!(
+            matches!(err, ElementError::DegenerateGeometry(_)),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("Quad4 Jacobian determinant must be positive"),
+            "{err}"
+        );
+
+        // Poor but valid: strongly skewed and warped, yet every sampled
+        // signed Jacobian stays positive (corner minimum ~+0.065), so it
+        // must still mass with finite entries — the refusal is for a
+        // sign flip, not for poor quality. A globally clockwise ordering
+        // is likewise valid: the diagonal-cross reference normal flips
+        // with it, so its signed Jacobians stay positive.
+        let poor = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.8, 0.25, 0.15],
+            [0.1, 1.0, 0.0],
+        ];
+        let me = quad4_shell_mass(poor, 7850.0, 0.002)
+            .expect("a skewed, warped but positively-oriented Quad4 is valid");
+        assert!(
+            me.iter().flatten().all(|v| v.is_finite()),
+            "mass must be finite"
+        );
+        let clockwise = [
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ];
+        assert!(quad4_shell_mass(clockwise, 7850.0, 0.002).is_ok());
     }
 }
