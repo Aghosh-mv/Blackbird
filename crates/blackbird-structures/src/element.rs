@@ -977,10 +977,32 @@ fn hex8_jacobian_det(
     let det = det3(jac);
     if !det.is_finite() || det <= 1e-15 {
         return Err(ElementError::DegenerateGeometry(format!(
-            "Hex8 Jacobian determinant must be positive, got {det:.3e}"
+            "Hex8 Jacobian determinant must be positive at natural coordinates \
+             ({xi:.3}, {eta:.3}, {zeta:.3}), got {det:.3e}"
         )));
     }
     Ok((d_nat, jac, det))
+}
+
+/// Refuses a Hex8 whose Jacobian determinant is non-positive at any of
+/// the 8 corners or the 2x2x2 Gauss points — the same 16 sample points
+/// `StructMesh::validate` refuses on. The stiffness/mass integration only
+/// evaluates the Gauss points, and a corner can be locally inverted while
+/// every Gauss determinant stays positive (unit cube with node 6 pulled
+/// to its centre: Gauss minimum ~+8.4e-3, corner determinant -0.0625), so
+/// without this check the formulation assembled an element `validate`
+/// calls inverted on every path that never calls `validate` (modal,
+/// buckling and recovery assemble directly). This is a *sampled*
+/// guarantee only: positivity at these 16 points does not prove
+/// positivity at every interior point of the trilinear map.
+fn hex8_validate_sampled_jacobian(pts: &[[f64; 3]; 8]) -> Result<(), ElementError> {
+    let gp = 1.0 / 3.0_f64.sqrt();
+    for scale in [1.0, gp] {
+        for [sx, sy, sz] in HEX_SIGNS {
+            hex8_jacobian_det(pts, scale * sx, scale * sy, scale * sz)?;
+        }
+    }
+    Ok(())
 }
 
 /// Hex8 volume exactly as `hex8_stiffness_3d` accumulates it: the sum of
@@ -988,6 +1010,7 @@ fn hex8_jacobian_det(
 /// Shared so body-force mass can never use a different volume (a 5-tet
 /// decomposition differs for distorted Hex8).
 pub(crate) fn hex8_volume(pts: [[f64; 3]; 8]) -> Result<f64, ElementError> {
+    hex8_validate_sampled_jacobian(&pts)?;
     let gp = 1.0 / 3.0_f64.sqrt();
     let mut vol = 0.0;
     for xi in [-gp, gp] {
@@ -1040,6 +1063,7 @@ pub fn hex8_stiffness_3d(
     e_pa: f64,
     nu: f64,
 ) -> Result<([[f64; 24]; 24], f64), ElementError> {
+    hex8_validate_sampled_jacobian(&pts)?;
     let gp = 1.0 / 3.0_f64.sqrt();
     let d = isotropic_d_matrix_3d(e_pa, nu);
     let mut ke = [[0.0_f64; 24]; 24];
@@ -1073,6 +1097,7 @@ pub fn hex8_recover_center_stress(
     e_pa: f64,
     nu: f64,
 ) -> Result<[f64; 6], ElementError> {
+    hex8_validate_sampled_jacobian(&pts)?;
     let (b, _det) = hex8_b_matrix(&pts, 0.0, 0.0, 0.0)?;
     let d = isotropic_d_matrix_3d(e_pa, nu);
     let mut strain = [0.0_f64; 6];
@@ -1380,6 +1405,7 @@ pub fn hex8_mass_3d(
     pts: [[f64; 3]; 8],
     rho_kg_m3: f64,
 ) -> Result<([[f64; 24]; 24], f64), ElementError> {
+    hex8_validate_sampled_jacobian(&pts)?;
     let gp = 1.0 / 3.0_f64.sqrt();
     let mut w = [[0.0_f64; 8]; 8];
     let mut vol = 0.0_f64;
@@ -1583,5 +1609,61 @@ mod tests {
             Ok(_) => panic!("a flat triangle must be refused"),
         };
         assert!(err.to_string().contains("flat"), "{err}");
+    }
+
+    #[test]
+    fn hex8_corner_inverted_but_gauss_positive_is_refused() {
+        // Unit cube with node 6 pulled to the cube centre. The Jacobian
+        // determinant at every 2x2x2 Gauss point stays positive (minimum
+        // ~+8.4e-3), so a Gauss-only check assembles, masses and recovers
+        // this element, yet at the (+1,+1,+1) corner the determinant is
+        // -0.0625: the element is locally inverted there, exactly what
+        // `StructMesh::validate` refuses on. Assembly paths that never call
+        // `validate` (modal/buckling/recovery call `assemble_static_system`
+        // directly) must refuse it in the formulation itself.
+        let mut pts = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        pts[6] = [0.5, 0.5, 0.5];
+
+        let err = hex8_stiffness_3d(pts, 200.0e9, 0.3).unwrap_err();
+        assert!(
+            matches!(err, ElementError::DegenerateGeometry(_)),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("Hex8 Jacobian determinant must be positive"),
+            "{err}"
+        );
+        assert!(hex8_volume(pts).is_err(), "volume must refuse it too");
+        assert!(hex8_mass_3d(pts, 7850.0).is_err(), "mass must refuse it");
+        assert!(
+            hex8_recover_center_stress(pts, [0.0; 24], 200.0e9, 0.3).is_err(),
+            "stress recovery must refuse it"
+        );
+
+        // Poor but valid: node 6 pulled only to 0.7 on the diagonal keeps
+        // every corner determinant positive (minimum +0.0125 at that
+        // corner, a badly distorted element), so it must still assemble
+        // with finite stiffness and positive volume — the refusal is for
+        // inversion, not for poor quality.
+        pts[6] = [0.7, 0.7, 0.7];
+        let (ke, vol) = hex8_stiffness_3d(pts, 200.0e9, 0.3)
+            .expect("a distorted but positively-oriented Hex8 is valid");
+        assert!(vol > 0.0 && vol.is_finite(), "volume {vol}");
+        assert!(
+            ke.iter().flatten().all(|v| v.is_finite()),
+            "stiffness must be finite"
+        );
+        assert!(hex8_mass_3d(pts, 7850.0).is_ok());
+        assert!(hex8_recover_center_stress(pts, [0.0; 24], 200.0e9, 0.3).is_ok());
     }
 }
