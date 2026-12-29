@@ -770,7 +770,13 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
         RowTone::Neutral,
     )];
     rows.push(match q.characteristic_size_m {
-        Some(h) => row(
+        // The producer sets h only from a positive total volume over
+        // a positive volume-element count, so a recorded h that is
+        // non-finite, non-positive, or has no volume elements behind
+        // it is inconsistent and is never rendered as a size. `None`
+        // stays neutral: it also covers volume elements whose signed
+        // volumes are all non-positive.
+        Some(h) if h.is_finite() && h > 0.0 && q.volume_element_count > 0 => row(
             "Characteristic size h",
             format!(
                 "{:.4} mm ({h:.3e} m) — global isotropic approximation: positive \
@@ -780,6 +786,13 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
                 q.volume_element_count
             ),
             RowTone::Neutral,
+        ),
+        Some(_) => row(
+            "Characteristic size h",
+            "UNAVAILABLE — a characteristic size is recorded but it is \
+             non-finite or non-positive, or no volume elements were \
+             measured behind it; inconsistent report, not assumed good.",
+            RowTone::Warning,
         ),
         None => row(
             "Characteristic size h",
@@ -791,26 +804,64 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
     rows.push(surface_area_row(q));
     rows.push(aspect_ratio_row(q));
     rows.push(match q.tet_quality_min {
-        Some(min_q) => row(
+        // Mean-ratio q for a positive-volume tet lies in (0, 1], the
+        // mean in [min, 1], and poor elements are a subset of the
+        // measured ones; a recorded minimum/counts outside that
+        // cannot describe the measured tets and are never rendered.
+        // A mean outside [min, 1] (or non-finite) is filtered to
+        // "unavailable", as in the neighbouring quality rows.
+        Some(min_q)
+            if min_q.is_finite()
+                && min_q > 0.0
+                && min_q <= 1.0
+                && q.tet_quality_measured_count > 0
+                && q.poor_tet_quality_count <= q.tet_quality_measured_count =>
+        {
+            row(
+                "Tet4 mean-ratio q",
+                format!(
+                    "min {min_q:.4}{}, mean {} ({} positive-volume tets measured, \
+                     {} below the warn threshold; q = 1 is equilateral)",
+                    q.worst_tet_id
+                        .map(|id| format!(" on element {id}"))
+                        .unwrap_or_else(|| ", element id unavailable".to_string()),
+                    q.tet_quality_mean
+                        .filter(|mean| { mean.is_finite() && *mean >= min_q && *mean <= 1.0 })
+                        .map(|mean| format!("{mean:.4}"))
+                        .unwrap_or_else(|| "unavailable".to_string()),
+                    q.tet_quality_measured_count,
+                    q.poor_tet_quality_count
+                ),
+                if q.poor_tet_quality_count > 0 {
+                    RowTone::Warning
+                } else {
+                    RowTone::Neutral
+                },
+            )
+        }
+        Some(_) => row(
             "Tet4 mean-ratio q",
-            format!(
-                "min {min_q:.4}{}, mean {} ({} positive-volume tets measured, \
-                 {} below the warn threshold; q = 1 is equilateral)",
-                q.worst_tet_id
-                    .map(|id| format!(" on element {id}"))
-                    .unwrap_or_else(|| ", element id unavailable".to_string()),
-                q.tet_quality_mean
-                    .map(|mean| format!("{mean:.4}"))
-                    .unwrap_or_else(|| "unavailable".to_string()),
-                q.tet_quality_measured_count,
-                q.poor_tet_quality_count
-            ),
-            if q.poor_tet_quality_count > 0 {
-                RowTone::Warning
-            } else {
-                RowTone::Neutral
-            },
+            "UNAVAILABLE — recorded Tet4 mean-ratio q statistics are \
+             non-finite or inconsistent (minimum outside (0, 1], no \
+             measured tets behind it, or more poor elements than \
+             measured); not assumed good.",
+            RowTone::Warning,
         ),
+        // No minimum but measured/poor counts or a mean recorded:
+        // the producer records a minimum whenever it measures a tet,
+        // so this is inconsistent, not the nothing-measured case.
+        None if q.tet_quality_measured_count > 0
+            || q.poor_tet_quality_count > 0
+            || q.tet_quality_mean.is_some() =>
+        {
+            row(
+                "Tet4 mean-ratio q",
+                "UNAVAILABLE — Tet4 mean-ratio q counts or a mean are \
+                 recorded but no minimum is; inconsistent report, not \
+                 assumed good.",
+                RowTone::Warning,
+            )
+        }
         None => row(
             "Tet4 mean-ratio q",
             "unavailable — no positive-volume Tet4 elements measured.",
@@ -1046,12 +1097,16 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
         ),
     });
     rows.push(
-        // All-zero boundary fields are UNAVAILABLE, exactly like a
-        // legacy report written before coverage was recorded (or a
-        // mesh with no volume elements): coverage is never assumed
-        // complete. Inconsistent counts (covered + uncovered not
-        // equalling the boundary total) are likewise never rendered
-        // as a coverage figure. Counts are integers, so no NaN/Inf
+        // All-zero boundary fields are UNAVAILABLE with a neutral
+        // tone, exactly like a legacy report written before coverage
+        // was recorded (or a mesh with no volume elements): coverage
+        // is never assumed complete. Recorded counts that are
+        // inconsistent (covered above the boundary total, or
+        // covered + uncovered not equalling it) are likewise never
+        // rendered as a coverage figure, but warn, since something
+        // was recorded and it does not reconcile. Non-manifold faces
+        // alone (no boundary faces, none covered or uncovered) are
+        // consistent and render. Counts are integers, so no NaN/Inf
         // can appear here.
         if (q.boundary_face_count > 0 || q.non_manifold_face_count > 0)
             && q.covered_boundary_face_count <= q.boundary_face_count
@@ -1075,13 +1130,26 @@ pub fn mesh_quality_rows(report: Option<&MeshQualityReport>) -> Vec<DisplayRow> 
                     RowTone::Neutral
                 },
             )
-        } else {
+        } else if q.boundary_face_count == 0
+            && q.covered_boundary_face_count == 0
+            && q.uncovered_boundary_face_count == 0
+            && q.non_manifold_face_count == 0
+        {
             row(
                 "Boundary-face coverage",
                 "UNAVAILABLE — no boundary-face coverage recorded (no volume \
-                 elements, inconsistent counts, or a legacy report written \
-                 before it was recorded); not assumed covered.",
+                 elements, or a legacy report written before it was \
+                 recorded); not assumed covered.",
                 RowTone::Neutral,
+            )
+        } else {
+            row(
+                "Boundary-face coverage",
+                "UNAVAILABLE — recorded boundary-face counts are \
+                 inconsistent (covered faces above the boundary total, \
+                 or covered plus uncovered not equalling it); not \
+                 assumed covered.",
+                RowTone::Warning,
             )
         },
     );
@@ -3436,7 +3504,7 @@ mod tests {
             "Tri3 skewness=UNAVAILABLE — no Tri3 elements measured for skewness (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Quad4 skewness=UNAVAILABLE — no Quad4 elements measured for skewness (none present, all excluded as degenerate/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Line elements (Bar2/Beam2)=UNAVAILABLE — no Bar2/Beam2 line elements measured for length (none present, all excluded as malformed/non-finite, or a legacy report written before it was recorded); not assumed good.",
-            "Boundary-face coverage=UNAVAILABLE — no boundary-face coverage recorded (no volume elements, inconsistent counts, or a legacy report written before it was recorded); not assumed covered.",
+            "Boundary-face coverage=UNAVAILABLE — no boundary-face coverage recorded (no volume elements, or a legacy report written before it was recorded); not assumed covered.",
             "Tet4 Jacobian determinant=UNAVAILABLE — no Tet4 elements measured for Jacobian determinant (none present, all excluded as malformed/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Hex8 Jacobian determinant (sampled)=UNAVAILABLE — no Hex8 elements measured for Jacobian determinant (none present, all excluded as malformed/non-finite, or a legacy report written before it was recorded); not assumed good.",
             "Element health=0 degenerate, 0 inverted, 0 nonfinite, 0 malformed",
@@ -3799,16 +3867,46 @@ mod tests {
         assert!(row.value.contains("0 uncovered, 2 non-manifold"), "{row:?}");
         assert_eq!(row.tone, RowTone::Warning);
 
-        // Inconsistent counts are UNAVAILABLE, never rendered as a
-        // coverage figure (and integer counts cannot render NaN/Inf).
-        let mut inconsistent = full_quality_report();
-        inconsistent.covered_boundary_face_count = 68;
-        let row = coverage_row(&inconsistent);
-        assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+        // Inconsistent recorded counts are UNAVAILABLE with a
+        // warning tone naming the inconsistency, never rendered as
+        // a coverage figure (and integer counts cannot render
+        // NaN/Inf): covered above the boundary total, and covered
+        // plus uncovered not equalling it.
+        for mutate in [
+            (|q: &mut MeshQualityReport| q.covered_boundary_face_count = 68)
+                as fn(&mut MeshQualityReport),
+            |q: &mut MeshQualityReport| q.uncovered_boundary_face_count = 1,
+            |q: &mut MeshQualityReport| {
+                q.covered_boundary_face_count = 60;
+                q.uncovered_boundary_face_count = 6;
+            },
+        ] {
+            let mut inconsistent = full_quality_report();
+            mutate(&mut inconsistent);
+            let row = coverage_row(&inconsistent);
+            assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+            assert!(row.value.contains("inconsistent"), "{row:?}");
+            assert!(
+                !row.value.contains("NaN") && !row.value.contains("inf"),
+                "{row:?}"
+            );
+            assert_eq!(row.tone, RowTone::Warning, "{row:?}");
+        }
+
+        // Non-manifold faces alone (no boundary faces, none covered
+        // or uncovered) are consistent and still render, warning
+        // for the non-manifold count.
+        let non_manifold_only = MeshQualityReport {
+            non_manifold_face_count: 3,
+            ..MeshQualityReport::default()
+        };
+        let row = coverage_row(&non_manifold_only);
         assert!(
-            !row.value.contains("NaN") && !row.value.contains("inf"),
+            row.value.starts_with("0/0 boundary faces covered"),
             "{row:?}"
         );
+        assert!(row.value.contains("0 uncovered, 3 non-manifold"), "{row:?}");
+        assert_eq!(row.tone, RowTone::Warning);
     }
 
     #[test]
@@ -4161,6 +4259,144 @@ mod tests {
             assert!(
                 !joined.contains("NaN") && !joined.contains("inf"),
                 "{joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_quality_characteristic_size_states() {
+        fn find_row(report: &MeshQualityReport) -> DisplayRow {
+            mesh_quality_rows(Some(report))
+                .into_iter()
+                .find(|r| r.label == "Characteristic size h")
+                .unwrap_or_else(|| panic!("Characteristic size h row present"))
+        }
+
+        // A valid recorded size renders neutrally; no size recorded
+        // is the existing neutral unavailable text.
+        let row = find_row(&full_quality_report());
+        assert!(row.value.starts_with("2.5000 mm"), "{row:?}");
+        assert_eq!(row.tone, RowTone::Neutral);
+        let mut none = full_quality_report();
+        none.characteristic_size_m = None;
+        let row = find_row(&none);
+        assert_eq!(
+            row.value,
+            "unavailable — no positive-volume elements measured."
+        );
+        assert_eq!(row.tone, RowTone::Neutral);
+
+        // A recorded size that is non-finite, non-positive, or has
+        // no volume elements behind it is never rendered as a size:
+        // UNAVAILABLE with a warning tone, and no NaN/inf text
+        // anywhere in the rows.
+        for mutate in [
+            (|q: &mut MeshQualityReport| q.characteristic_size_m = Some(f64::NAN))
+                as fn(&mut MeshQualityReport),
+            |q: &mut MeshQualityReport| q.characteristic_size_m = Some(f64::INFINITY),
+            |q: &mut MeshQualityReport| q.characteristic_size_m = Some(f64::NEG_INFINITY),
+            |q: &mut MeshQualityReport| q.characteristic_size_m = Some(-0.0025),
+            |q: &mut MeshQualityReport| q.characteristic_size_m = Some(0.0),
+            |q: &mut MeshQualityReport| q.volume_element_count = 0,
+        ] {
+            let mut bad = full_quality_report();
+            mutate(&mut bad);
+            let row = find_row(&bad);
+            assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+            assert_eq!(row.tone, RowTone::Warning, "{row:?}");
+            let joined = mesh_quality_rows(Some(&bad))
+                .iter()
+                .map(|r| format!("{}={}", r.label, r.value))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !joined.contains("NaN") && !joined.contains("inf"),
+                "{joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_quality_tet4_mean_ratio_q_states() {
+        fn find_row(report: &MeshQualityReport) -> DisplayRow {
+            mesh_quality_rows(Some(report))
+                .into_iter()
+                .find(|r| r.label == "Tet4 mean-ratio q")
+                .unwrap_or_else(|| panic!("Tet4 mean-ratio q row present"))
+        }
+
+        // The boundary q = 1 (equilateral) renders; nothing
+        // measured is the existing neutral unavailable text.
+        let mut unit = full_quality_report();
+        unit.tet_quality_min = Some(1.0);
+        unit.tet_quality_mean = Some(1.0);
+        unit.poor_tet_quality_count = 0;
+        let row = find_row(&unit);
+        assert!(row.value.contains("min 1.0000"), "{row:?}");
+        assert_eq!(row.tone, RowTone::Neutral);
+        let mut none = full_quality_report();
+        none.tet_quality_min = None;
+        none.tet_quality_mean = None;
+        none.tet_quality_measured_count = 0;
+        none.poor_tet_quality_count = 0;
+        let row = find_row(&none);
+        assert_eq!(
+            row.value,
+            "unavailable — no positive-volume Tet4 elements measured."
+        );
+        assert_eq!(row.tone, RowTone::Neutral);
+
+        // A minimum recorded with no measured tets, a minimum
+        // outside (0, 1], more poor elements than measured, or
+        // counts/a mean recorded with no minimum are never
+        // rendered: UNAVAILABLE with a warning tone, and no NaN/inf
+        // text anywhere in the rows.
+        for mutate in [
+            (|q: &mut MeshQualityReport| q.tet_quality_min = Some(f64::NAN))
+                as fn(&mut MeshQualityReport),
+            |q: &mut MeshQualityReport| q.tet_quality_min = Some(f64::INFINITY),
+            |q: &mut MeshQualityReport| q.tet_quality_min = Some(1.5),
+            |q: &mut MeshQualityReport| q.tet_quality_min = Some(0.0),
+            |q: &mut MeshQualityReport| q.tet_quality_min = Some(-0.5),
+            |q: &mut MeshQualityReport| q.tet_quality_measured_count = 0,
+            |q: &mut MeshQualityReport| {
+                q.poor_tet_quality_count = q.tet_quality_measured_count + 1;
+            },
+            // Measured tets recorded but no minimum.
+            |q: &mut MeshQualityReport| q.tet_quality_min = None,
+        ] {
+            let mut bad = full_quality_report();
+            mutate(&mut bad);
+            let row = find_row(&bad);
+            assert!(row.value.contains("UNAVAILABLE"), "{row:?}");
+            assert_eq!(row.tone, RowTone::Warning, "{row:?}");
+            let joined = mesh_quality_rows(Some(&bad))
+                .iter()
+                .map(|r| format!("{}={}", r.label, r.value))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !joined.contains("NaN") && !joined.contains("inf"),
+                "{joined}"
+            );
+        }
+
+        // A mean that is non-finite or outside [min, 1] is filtered
+        // to "unavailable"; the measured minimum still shows.
+        for mean in [f64::NAN, f64::INFINITY, 0.05, 1.5] {
+            let mut bad_mean = full_quality_report();
+            bad_mean.tet_quality_mean = Some(mean);
+            bad_mean.poor_tet_quality_count = 0;
+            let row = find_row(&bad_mean);
+            assert!(
+                row.value
+                    .contains("min 0.0876 on element 7, mean unavailable"),
+                "{row:?}"
+            );
+            assert_eq!(row.tone, RowTone::Neutral, "{row:?}");
+            assert!(
+                !row.value.contains("NaN") && !row.value.contains("inf"),
+                "{row:?}"
             );
         }
     }
