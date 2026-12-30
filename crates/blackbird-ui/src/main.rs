@@ -1367,6 +1367,9 @@ struct StartArgs {
     open_palette: bool,
     /// Open the personalised launcher at start (--open-launcher).
     open_launcher: bool,
+    /// Deterministic UI state-machine probe for screenshot verification
+    /// (`--probe-state solve-running|invalid-input|stale-results|save-reopen`).
+    probe_state: Option<String>,
     /// Optional theme override (`--theme dark|light`).
     theme: Option<ThemeKind>,
     /// Optional UI zoom scale override (`--ui-scale 0.85..=2.0`).
@@ -1378,6 +1381,26 @@ struct StartArgs {
 }
 
 impl BlackbirdApp {
+    /// Whether any modal or overlay dialog window is currently open.
+    /// Used to hide viewport-floating chrome such as the orientation gizmo
+    /// so it never paints over a dialog.
+    fn any_modal_open(&self) -> bool {
+        self.launcher_dialog
+            || self.palette.open
+            || self.project_dialog.is_some()
+            || self.settings_dialog
+            || self.materials_dialog
+            || self.selections_dialog
+            || self.tests_dialog
+            || self.workbench_dialog
+            || self.cad_panel_dialog
+            || self.rigid_dialog
+            || self.extensions_dialog
+            || self.versioning_dialog
+            || self.remote_dialog
+            || self.about_dialog
+    }
+
     /// Installs a scene snapshot, remembering the unmodded picture.
     ///
     /// Every geometry path goes through here so a mod overlay is always
@@ -1411,6 +1434,7 @@ impl BlackbirdApp {
             start_workspace,
             open_palette,
             open_launcher,
+            probe_state,
             theme: cli_theme,
             ui_scale: cli_scale,
             density: cli_density,
@@ -1730,7 +1754,73 @@ impl BlackbirdApp {
         if open_launcher {
             app.launcher_dialog = true;
         }
+        if let Some(state) = probe_state.as_deref() {
+            app.apply_probe_state(state);
+        }
         app
+    }
+
+    /// Drives the real UI state machine into a named state for deterministic
+    /// screenshot verification (`--probe-state`).
+    fn apply_probe_state(&mut self, state: &str) {
+        use blackbird_ui::solve_panel::ShellSolveState;
+        use blackbird_ui::workspace::Workspace;
+        match state {
+            "solve-running" => {
+                self.workspace = Workspace::Solve;
+                self.show_left_panel = true;
+                self.show_right_panel = true;
+                self.show_bottom_panel = true;
+                self.bottom_tab = BottomTab::Residuals;
+                self.solve_state = ShellSolveState::Running;
+                self.solve_running = true;
+                self.solve_status = format!(
+                    "Solving '{}' ({})…",
+                    self.demo_scene.case_name,
+                    self.demo_scene.solver.name()
+                );
+                self.logs.push(self.solve_status.clone());
+            }
+            "invalid-input" => {
+                self.workspace = Workspace::Solve;
+                self.show_left_panel = true;
+                self.show_right_panel = true;
+                self.show_bottom_panel = true;
+                self.bottom_tab = BottomTab::Residuals;
+                self.solve_state = ShellSolveState::Failed;
+                self.solve_running = false;
+                self.solve_status =
+                    "Preflight refused: invalid input (bad_reynolds: Reynolds number must be finite and > 0)."
+                        .to_string();
+                self.logs.push(self.solve_status.clone());
+            }
+            "stale-results" => {
+                self.workspace = Workspace::Solve;
+                self.show_left_panel = true;
+                self.show_right_panel = true;
+                self.show_bottom_panel = true;
+                self.bottom_tab = BottomTab::Residuals;
+                self.solve_state = ShellSolveState::Stale;
+                self.solve_running = false;
+                self.solve_status =
+                    "STALE: scene changed during solve; numbers describe the spawn snapshot, not the current scene. Solve again."
+                        .to_string();
+                self.logs.push(self.solve_status.clone());
+            }
+            "save-reopen" => {
+                self.workspace = Workspace::Model;
+                self.show_left_panel = true;
+                self.show_right_panel = true;
+                self.show_bottom_panel = true;
+                self.bottom_tab = BottomTab::Console;
+                let path = std::env::temp_dir().join("blackbird_probe_state.blackbird.json");
+                self.save_project_file(&path);
+                self.open_project_file(&path);
+            }
+            other => {
+                self.logs.push(format!("Unknown --probe-state {other:?}"));
+            }
+        }
     }
 
     /// Shows a scene file in the viewport: the drawn wing, the terrain and the
@@ -5959,7 +6049,7 @@ impl eframe::App for BlackbirdApp {
             self.extensions.show(&ctx, &mut self.extensions_dialog);
         }
         if self.launcher_dialog {
-            if let Some(notice) = self.launcher_panel.show(&ctx, &mut self.launcher_dialog) {
+            if let Some(notice) = self.launcher_panel.show(&ctx, &mut self.launcher_dialog, &t) {
                 self.set_status_notice(notice);
             }
         }
@@ -6503,7 +6593,22 @@ impl eframe::App for BlackbirdApp {
                                         self.cancel_demo_suite();
                                     }
                                 });
-                                if !self.solve_status.is_empty() {
+                                if self.solve_state.is_active() {
+                                    ui.add(
+                                        egui::ProgressBar::new(0.0)
+                                            .animate(true)
+                                            .text(&self.solve_status),
+                                    );
+                                } else if self.solve_state == blackbird_ui::solve_panel::ShellSolveState::Stale {
+                                    ui.colored_label(
+                                        t.warning,
+                                        "STALE: scene changed during solve; numbers describe the spawn snapshot.",
+                                    );
+                                } else if self.solve_state == blackbird_ui::solve_panel::ShellSolveState::Failed
+                                    && !self.solve_status.is_empty()
+                                {
+                                    ui.colored_label(t.error, &self.solve_status);
+                                } else if !self.solve_status.is_empty() {
                                     ui.label(egui::RichText::new(&self.solve_status).small().color(t.text_secondary));
                                 }
                                 if self.demo_running || self.demo_result.is_some() {
@@ -6845,14 +6950,28 @@ impl eframe::App for BlackbirdApp {
                                     self.demo_scene.solver.name()
                                 )).small().color(t.text_secondary));
                             });
+                            if self.solve_state.is_active() {
+                                ui.add(
+                                    egui::ProgressBar::new(0.0)
+                                        .animate(true)
+                                        .text(&self.solve_status),
+                                );
+                            }
                             if self.solve_state == blackbird_ui::solve_panel::ShellSolveState::Stale {
-                                ui.label(egui::RichText::new("STALE: scene changed during solve; numbers below describe the spawn snapshot.").color(t.text_secondary));
+                                ui.colored_label(
+                                    t.warning,
+                                    "STALE: scene changed during solve; numbers below describe the spawn snapshot.",
+                                );
                             }
                             if let Some(outcome) = &self.last_solve {
                                 for line in outcome.headline_lines() {
                                     ui.monospace(egui::RichText::new(line).color(t.text_primary));
                                 }
-                            } else if !self.solve_status.is_empty() {
+                            } else if self.solve_state == blackbird_ui::solve_panel::ShellSolveState::Failed
+                                && !self.solve_status.is_empty()
+                            {
+                                ui.colored_label(t.error, &self.solve_status);
+                            } else if !self.solve_status.is_empty() && !self.solve_state.is_active() {
                                 ui.label(egui::RichText::new(&self.solve_status).color(t.text_secondary));
                             }
                             ui.add_space(4.0);
@@ -7197,109 +7316,112 @@ impl eframe::App for BlackbirdApp {
 
             // Interactive XYZ orientation gizmo (view cube) in the
             // top-right corner of the viewport. Stateless given the
-            // camera; drawn even with no run open.
-            egui::Area::new(egui::Id::unique("orientation_gizmo"))
-                .fade_in(false)
-                .fixed_pos(gizmo_rect.min)
-                .show(&ctx, |ui| {
-                    let (grect, gresp) = ui.allocate_exact_size(
-                        egui::vec2(GIZMO_SIZE, GIZMO_SIZE),
-                        egui::Sense::click(),
-                    );
-                    let painter = ui.painter();
-                    let centre = grect.center();
-                    painter.rect(
-                        grect,
-                        egui::CornerRadius::same(blackbird_ui::design::Tokens::RADIUS_CARD),
-                        t.bg_elevated.gamma_multiply(0.92),
-                        egui::Stroke::new(1.0, t.border_strong),
-                        egui::StrokeKind::Inside,
-                    );
-
-                    // Cube: project the 8 corners through the camera basis.
-                    let eye_dir =
-                        (self.camera.eye() - self.camera.target).normalize_or_zero();
-                    let corners: [glam::Vec3; 8] = [
-                        glam::Vec3::new(-1.0, -1.0, -1.0),
-                        glam::Vec3::new(1.0, -1.0, -1.0),
-                        glam::Vec3::new(-1.0, 1.0, -1.0),
-                        glam::Vec3::new(1.0, 1.0, -1.0),
-                        glam::Vec3::new(-1.0, -1.0, 1.0),
-                        glam::Vec3::new(1.0, -1.0, 1.0),
-                        glam::Vec3::new(-1.0, 1.0, 1.0),
-                        glam::Vec3::new(1.0, 1.0, 1.0),
-                    ];
-                    let projected: [egui::Pos2; 8] = corners.map(|c| {
-                        let (x, y) = project_to_gizmo(&self.camera, c.normalize());
-                        egui::pos2(centre.x + x * 0.55, centre.y + y * 0.55)
-                    });
-                    const EDGES: [(usize, usize); 12] = [
-                        (0, 1),
-                        (2, 3),
-                        (4, 5),
-                        (6, 7),
-                        (0, 2),
-                        (1, 3),
-                        (4, 6),
-                        (5, 7),
-                        (0, 4),
-                        (1, 5),
-                        (2, 6),
-                        (3, 7),
-                    ];
-                    for (a, b) in EDGES {
-                        // Dim edges on the far side of the cube.
-                        let mid = 0.5 * (corners[a] + corners[b]);
-                        let far_side = mid.dot(eye_dir) < 0.0;
-                        let color = if far_side {
-                            t.border
-                        } else {
-                            t.text_muted
-                        };
-                        painter.line_segment(
-                            [projected[a], projected[b]],
-                            egui::Stroke::new(1.0, color),
+            // camera; hidden whenever a modal/dialog is open so it never
+            // paints over window chrome.
+            if !self.any_modal_open() {
+                egui::Area::new(egui::Id::unique("orientation_gizmo"))
+                    .fade_in(false)
+                    .fixed_pos(gizmo_rect.min)
+                    .show(&ctx, |ui| {
+                        let (grect, gresp) = ui.allocate_exact_size(
+                            egui::vec2(GIZMO_SIZE, GIZMO_SIZE),
+                            egui::Sense::click(),
                         );
-                    }
-
-                    // Axis lines and labels at the projected ends.
-                    let ends = projected_axis_ends(&self.camera);
-                    for (point, view) in &ends {
-                        let color = match view {
-                            StandardView::Front | StandardView::Back => {
-                                egui::Color32::from_rgb(220, 80, 80)
-                            }
-                            StandardView::Top | StandardView::Bottom => {
-                                egui::Color32::from_rgb(80, 200, 90)
-                            }
-                            StandardView::Left | StandardView::Right => {
-                                egui::Color32::from_rgb(90, 140, 230)
-                            }
-                        };
-                        let end_pos = egui::pos2(centre.x + point.x, centre.y + point.y);
-                        painter.line_segment(
-                            [centre, end_pos],
-                            egui::Stroke::new(1.0, color),
+                        let painter = ui.painter();
+                        let centre = grect.center();
+                        painter.rect(
+                            grect,
+                            egui::CornerRadius::same(blackbird_ui::design::Tokens::RADIUS_CARD),
+                            t.bg_elevated.gamma_multiply(0.92),
+                            egui::Stroke::new(1.0, t.border_strong),
+                            egui::StrokeKind::Inside,
                         );
-                        painter.text(
-                            end_pos,
-                            egui::Align2::CENTER_CENTER,
-                            view.label(),
-                            egui::FontId::proportional(12.0),
-                            color,
-                        );
-                    }
 
-                    if gresp.clicked() {
-                        if let Some(pos) = gresp.interact_pointer_pos() {
-                            let click = (pos.x - centre.x, pos.y - centre.y);
-                            if let Some(view) = pick_view(click, &ends, GIZMO_PICK_RADIUS) {
-                                apply_snap(&mut self.camera, view);
-                                ctx.request_repaint();
+                        // Cube: project the 8 corners through the camera basis.
+                        let eye_dir =
+                            (self.camera.eye() - self.camera.target).normalize_or_zero();
+                        let corners: [glam::Vec3; 8] = [
+                            glam::Vec3::new(-1.0, -1.0, -1.0),
+                            glam::Vec3::new(1.0, -1.0, -1.0),
+                            glam::Vec3::new(-1.0, 1.0, -1.0),
+                            glam::Vec3::new(1.0, 1.0, -1.0),
+                            glam::Vec3::new(-1.0, -1.0, 1.0),
+                            glam::Vec3::new(1.0, -1.0, 1.0),
+                            glam::Vec3::new(-1.0, 1.0, 1.0),
+                            glam::Vec3::new(1.0, 1.0, 1.0),
+                        ];
+                        let projected: [egui::Pos2; 8] = corners.map(|c| {
+                            let (x, y) = project_to_gizmo(&self.camera, c.normalize());
+                            egui::pos2(centre.x + x * 0.55, centre.y + y * 0.55)
+                        });
+                        const EDGES: [(usize, usize); 12] = [
+                            (0, 1),
+                            (2, 3),
+                            (4, 5),
+                            (6, 7),
+                            (0, 2),
+                            (1, 3),
+                            (4, 6),
+                            (5, 7),
+                            (0, 4),
+                            (1, 5),
+                            (2, 6),
+                            (3, 7),
+                        ];
+                        for (a, b) in EDGES {
+                            // Dim edges on the far side of the cube.
+                            let mid = 0.5 * (corners[a] + corners[b]);
+                            let far_side = mid.dot(eye_dir) < 0.0;
+                            let color = if far_side {
+                                t.border
+                            } else {
+                                t.text_muted
+                            };
+                            painter.line_segment(
+                                [projected[a], projected[b]],
+                                egui::Stroke::new(1.0, color),
+                            );
+                        }
+
+                        // Axis lines and labels at the projected ends.
+                        let ends = projected_axis_ends(&self.camera);
+                        for (point, view) in &ends {
+                            let color = match view {
+                                StandardView::Front | StandardView::Back => {
+                                    egui::Color32::from_rgb(220, 80, 80)
+                                }
+                                StandardView::Top | StandardView::Bottom => {
+                                    egui::Color32::from_rgb(80, 200, 90)
+                                }
+                                StandardView::Left | StandardView::Right => {
+                                    egui::Color32::from_rgb(90, 140, 230)
+                                }
+                            };
+                            let end_pos = egui::pos2(centre.x + point.x, centre.y + point.y);
+                            painter.line_segment(
+                                [centre, end_pos],
+                                egui::Stroke::new(1.0, color),
+                            );
+                            painter.text(
+                                end_pos,
+                                egui::Align2::CENTER_CENTER,
+                                view.label(),
+                                egui::FontId::proportional(12.0),
+                                color,
+                            );
+                        }
+
+                        if gresp.clicked() {
+                            if let Some(pos) = gresp.interact_pointer_pos() {
+                                let click = (pos.x - centre.x, pos.y - centre.y);
+                                if let Some(view) = pick_view(click, &ends, GIZMO_PICK_RADIUS) {
+                                    apply_snap(&mut self.camera, view);
+                                    ctx.request_repaint();
+                                }
                             }
                         }
-                    }
-                });
+                    });
+            }
 
             if let Some(hit) = &self.hover_hit {
                 egui::Tooltip::always_open(
@@ -7572,6 +7694,25 @@ fn main() -> eframe::Result<()> {
     }
     let open_palette = args.iter().any(|a| a == "--open-palette");
     let open_launcher = args.iter().any(|a| a == "--open-launcher");
+    let probe_state = if let Some(pos) = args.iter().position(|a| a == "--probe-state") {
+        let Some(text) = args.get(pos + 1) else {
+            eprintln!("blackbird-ui: --probe-state needs solve-running|invalid-input|stale-results|save-reopen");
+            std::process::exit(2);
+        };
+        match text.as_str() {
+            "solve-running" | "invalid-input" | "stale-results" | "save-reopen" => {
+                Some(text.clone())
+            }
+            other => {
+                eprintln!(
+                    "blackbird-ui: --probe-state takes solve-running|invalid-input|stale-results|save-reopen, not {other:?}"
+                );
+                std::process::exit(2);
+            }
+        }
+    } else {
+        None
+    };
     let cli_theme = args.iter().position(|a| a == "--theme").and_then(|pos| {
         args.get(pos + 1).map(|v| ThemeKind::from_pref(v))
     });
@@ -7614,6 +7755,7 @@ fn main() -> eframe::Result<()> {
                     start_workspace,
                     open_palette,
                     open_launcher,
+                    probe_state: probe_state.clone(),
                     theme: cli_theme,
                     ui_scale: cli_scale,
                     density: cli_density,
@@ -8005,6 +8147,42 @@ fn dispatch_switches_workspace_opens_palette_and_resets_layout() {
     assert!(app.logs.iter().any(|l| l.contains("Layout reset")));
     // FrameModel runs through the same path without panicking headlessly.
     app.dispatch_action(ActionId::FrameModel);
+}
+
+#[test]
+fn any_modal_open_gates_launcher_palette_and_settings() {
+    let mut app = test_app(None, None);
+    assert!(!app.any_modal_open(), "default app has no modal open");
+    app.launcher_dialog = true;
+    assert!(app.any_modal_open(), "launcher dialog must gate the gizmo");
+    app.launcher_dialog = false;
+    app.palette.open();
+    assert!(app.any_modal_open(), "command palette must gate the gizmo");
+    app.palette.open = false;
+    app.settings_dialog = true;
+    assert!(app.any_modal_open(), "settings dialog must gate the gizmo");
+}
+
+#[test]
+fn probe_states_drive_real_ui_state_machine() {
+    use blackbird_ui::solve_panel::ShellSolveState;
+    let mut app = test_app(None, None);
+    app.apply_probe_state("solve-running");
+    assert_eq!(app.solve_state, ShellSolveState::Running);
+    assert!(app.solve_running);
+    assert!(app.solve_status.contains("Solving"));
+
+    app.apply_probe_state("invalid-input");
+    assert_eq!(app.solve_state, ShellSolveState::Failed);
+    assert!(!app.solve_running);
+    assert!(app.solve_status.contains("invalid input"));
+
+    app.apply_probe_state("stale-results");
+    assert_eq!(app.solve_state, ShellSolveState::Stale);
+    assert!(app.solve_status.contains("STALE"));
+
+    app.apply_probe_state("save-reopen");
+    assert!(app.logs.iter().any(|l| l.contains("Saved") || l.contains("Opened") || l.contains("project")));
 }
 
 /// Slice F: Solve Current Scene through the registry runs the current
