@@ -90,6 +90,16 @@ pub enum ProjectError {
     PreflightBlocked { code: String, message: String },
     #[error("run path '{0}' escapes the project folder")]
     RunPathEscapes(String),
+    #[error("run ref #{index} (run_id '{run_id}') has a blank {field} field")]
+    BlankRunRefField {
+        index: usize,
+        run_id: String,
+        field: &'static str,
+    },
+    #[error("duplicate run_id '{0}' in project runs")]
+    DuplicateRunId(String),
+    #[error("duplicate run path '{path}' in project runs (run_id '{run_id}')")]
+    DuplicateRunPath { path: String, run_id: String },
     #[error("unsupported scene schema_version '{0}' (supported '0.1.0')")]
     UnknownSceneVersion(String),
     #[error("scene error: {0}")]
@@ -172,6 +182,49 @@ fn backup_path(path: &Path) -> PathBuf {
     sibling_with_suffix(path, "bak")
 }
 
+/// Shared run-ref validation for `save` and `load`: every ref must carry a
+/// non-blank `run_id`, `scene_hash` and `path`, run ids and paths must be
+/// unique, and the path must stay inside the project folder. The
+/// `scene_hash` format is deliberately not pinned: legacy values such as
+/// "abc123" remain accepted.
+fn validate_run_refs(runs: &[ProjectRunRef]) -> Result<(), ProjectError> {
+    let mut seen_run_ids = std::collections::HashSet::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    for (index, run) in runs.iter().enumerate() {
+        for (field, value) in [
+            ("run_id", &run.run_id),
+            ("scene_hash", &run.scene_hash),
+            ("path", &run.path),
+        ] {
+            if value.trim().is_empty() {
+                return Err(ProjectError::BlankRunRefField {
+                    index,
+                    run_id: run.run_id.clone(),
+                    field,
+                });
+            }
+        }
+        if !seen_run_ids.insert(run.run_id.as_str()) {
+            return Err(ProjectError::DuplicateRunId(run.run_id.clone()));
+        }
+        if !seen_paths.insert(run.path.as_str()) {
+            return Err(ProjectError::DuplicateRunPath {
+                path: run.path.clone(),
+                run_id: run.run_id.clone(),
+            });
+        }
+        let run_path = Path::new(run.path.as_str());
+        if run_path.is_absolute()
+            || run_path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(ProjectError::RunPathEscapes(run.path.clone()));
+        }
+    }
+    Ok(())
+}
+
 impl Project {
     pub fn new(project_name: &str, scene: CaseScene) -> Self {
         Self {
@@ -192,6 +245,7 @@ impl Project {
         if self.project_name.trim().is_empty() {
             return Err(ProjectError::EmptyProjectName);
         }
+        validate_run_refs(&self.runs)?;
         let parent_dir = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
@@ -275,18 +329,17 @@ impl Project {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
         };
+        validate_run_refs(&project.runs)?;
         let mut missing_runs = Vec::new();
         for run in &project.runs {
-            let run_path = Path::new(run.path.as_str());
-            if run_path.is_absolute()
-                || run_path
-                    .components()
-                    .any(|component| matches!(component, Component::ParentDir))
-            {
-                return Err(ProjectError::RunPathEscapes(run.path.clone()));
-            }
-            let resolved_path = base_dir.join(run_path);
-            if !resolved_path.exists() {
+            let resolved_path = base_dir.join(Path::new(run.path.as_str()));
+            // Present means a non-empty regular file: a missing path, a
+            // directory, or a 0-byte (truncated) artefact all warn via
+            // `missing_runs` rather than refusing the load.
+            let present = std::fs::metadata(&resolved_path)
+                .map(|metadata| metadata.is_file() && metadata.len() > 0)
+                .unwrap_or(false);
+            if !present {
                 missing_runs.push(run.path.clone());
             }
         }
@@ -562,7 +615,21 @@ mod tests {
             path: "../x.json".to_string(),
         }];
         let escape_path = dir.join("escape.blackbird.json");
-        project.save(&escape_path).expect("save escape project");
+        // save() must refuse an escaping run path before writing anything,
+        // so write the JSON directly to keep load-side refusal covered.
+        let save_err = project
+            .save(&escape_path)
+            .expect_err("save must refuse an escaping run path");
+        assert!(
+            matches!(save_err, ProjectError::RunPathEscapes(_)),
+            "unexpected error: {save_err}"
+        );
+        assert!(
+            !escape_path.exists(),
+            "a refused save must not write the project file"
+        );
+        let contents = serde_json::to_string_pretty(&project).expect("serialize escape project");
+        std::fs::write(&escape_path, contents).expect("write escape project");
         let err = Project::load(&escape_path).expect_err("run path escape must be rejected");
         assert!(
             matches!(err, ProjectError::RunPathEscapes(_)),
@@ -783,6 +850,153 @@ mod tests {
             .filter(|n| n.contains(".tmp-") || n.contains(".bak-tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    fn run_ref(run_id: &str, scene_hash: &str, path: &str) -> ProjectRunRef {
+        ProjectRunRef {
+            run_id: run_id.to_string(),
+            scene_hash: scene_hash.to_string(),
+            path: path.to_string(),
+        }
+    }
+
+    fn project_with_runs(runs: Vec<ProjectRunRef>) -> Project {
+        let scene = CaseScene::first_flight_naca0012_scene().expect("first-flight scene");
+        let mut project = Project::new("first-flight", scene);
+        project.runs = runs;
+        project
+    }
+
+    fn run_ref_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "blackbird_project_test_{}_{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_project_json(dir: &Path, file_name: &str, project: &Project) -> PathBuf {
+        let path = dir.join(file_name);
+        let contents = serde_json::to_string_pretty(project).expect("serialize project");
+        std::fs::write(&path, contents).expect("write project JSON");
+        path
+    }
+
+    #[test]
+    fn blank_run_ref_fields_rejected_on_load() {
+        let dir = run_ref_test_dir("blank_run_ref_fields_rejected_on_load");
+        // Legacy scene_hash values like "abc123" stay accepted (covered by
+        // the present/missing-run test); only blank fields are refused.
+        let cases = [
+            (run_ref("", "abc123", "runs/a.json"), "run_id"),
+            (run_ref("   ", "abc123", "runs/a.json"), "run_id"),
+            (run_ref("run-1", "", "runs/a.json"), "scene_hash"),
+            (run_ref("run-1", "   ", "runs/a.json"), "scene_hash"),
+            (run_ref("run-1", "abc123", ""), "path"),
+            (run_ref("run-1", "abc123", "   "), "path"),
+        ];
+        for (index, (run, field)) in cases.into_iter().enumerate() {
+            let project = project_with_runs(vec![run]);
+            let path = write_project_json(&dir, &format!("blank_{index}.blackbird.json"), &project);
+            let err =
+                Project::load(&path).expect_err("a blank run ref field must be rejected on load");
+            assert!(
+                matches!(&err, ProjectError::BlankRunRefField { field: f, .. } if *f == field),
+                "error must name the blank field '{field}': {err}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn duplicate_run_id_and_path_rejected_on_load() {
+        let dir = run_ref_test_dir("duplicate_run_id_and_path_rejected_on_load");
+
+        let project = project_with_runs(vec![
+            run_ref("run-1", "abc123", "runs/a.json"),
+            run_ref("run-1", "def456", "runs/b.json"),
+        ]);
+        let path = write_project_json(&dir, "dup_id.blackbird.json", &project);
+        let err = Project::load(&path).expect_err("duplicate run_id must be rejected on load");
+        assert!(
+            matches!(&err, ProjectError::DuplicateRunId(id) if id == "run-1"),
+            "error must name the duplicate run_id: {err}"
+        );
+
+        let project = project_with_runs(vec![
+            run_ref("run-1", "abc123", "runs/a.json"),
+            run_ref("run-2", "def456", "runs/a.json"),
+        ]);
+        let path = write_project_json(&dir, "dup_path.blackbird.json", &project);
+        let err = Project::load(&path).expect_err("duplicate run path must be rejected on load");
+        assert!(
+            matches!(&err, ProjectError::DuplicateRunPath { path, run_id } if path == "runs/a.json" && run_id == "run-2"),
+            "error must name the duplicate path: {err}"
+        );
+
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn save_refuses_blank_and_duplicate_run_refs_and_writes_nothing() {
+        let dir = run_ref_test_dir("save_refuses_blank_and_duplicate_run_refs");
+        let cases: Vec<Vec<ProjectRunRef>> = vec![
+            vec![run_ref("", "abc123", "runs/a.json")],
+            vec![run_ref("run-1", "  ", "runs/a.json")],
+            vec![run_ref("run-1", "abc123", "")],
+            vec![
+                run_ref("run-1", "abc123", "runs/a.json"),
+                run_ref("run-1", "def456", "runs/b.json"),
+            ],
+            vec![
+                run_ref("run-1", "abc123", "runs/a.json"),
+                run_ref("run-2", "def456", "runs/a.json"),
+            ],
+        ];
+        for (index, runs) in cases.into_iter().enumerate() {
+            let case_dir = dir.join(format!("case_{index}"));
+            let project = project_with_runs(runs);
+            let path = case_dir.join("project.blackbird.json");
+            project
+                .save(&path)
+                .expect_err("save must refuse blank/duplicate run refs");
+            assert!(
+                !path.exists(),
+                "a refused save must not write the project file"
+            );
+            assert!(
+                !case_dir.exists(),
+                "a refused save must write nothing at all (no dirs either)"
+            );
+        }
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn directory_and_empty_run_file_warn_as_missing() {
+        let dir = run_ref_test_dir("directory_and_empty_run_file_warn_as_missing");
+        let project = project_with_runs(vec![
+            run_ref("run-dir", "abc123", "runs/dir.json"),
+            run_ref("run-empty", "abc123", "runs/empty.json"),
+            run_ref("run-present", "abc123", "runs/present.json"),
+        ]);
+        let path = write_project_json(&dir, "project.blackbird.json", &project);
+        std::fs::create_dir_all(dir.join("runs").join("dir.json"))
+            .expect("create directory at run path");
+        std::fs::write(dir.join("runs").join("empty.json"), "").expect("create empty run file");
+        std::fs::write(dir.join("runs").join("present.json"), "{}")
+            .expect("create present run file");
+
+        let report = Project::load(&path).expect("directory/empty run files should only warn");
+        assert_eq!(
+            report.missing_runs,
+            vec!["runs/dir.json".to_string(), "runs/empty.json".to_string()],
+            "a directory and a 0-byte file must count as missing, a real file as present"
+        );
         std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }
 }
