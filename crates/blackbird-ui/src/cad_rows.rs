@@ -3974,7 +3974,9 @@ fn resultant_text(v: [f64; 3], unit: &str) -> (String, RowTone) {
 /// field-derived maximum UNAVAILABLE (the stored value is then
 /// unverified, never back-filled), field sizes that disagree with
 /// the mesh warn, non-finite field entries are counted and never
-/// rendered, and an absent yield safety factor stays UNAVAILABLE.
+/// rendered, an absent yield safety factor stays UNAVAILABLE, and
+/// the load-path summary renders verbatim only when it still
+/// matches the summary producers derive from the stored stresses.
 pub fn result_field_rows(
     results: Option<&StructResults>,
     mesh: Option<&StructMesh>,
@@ -4259,17 +4261,55 @@ pub fn result_field_rows(
             RowTone::Warning,
         ));
     }
+    // The peak producers fold from the element stresses (from 0.0,
+    // as the workflow validator recomputes it), not the recorded
+    // maximum: a summary claiming a peak no stored element carries
+    // is refused even if it agrees with an edited
+    // `max_von_mises_pa`.
+    let derived_peak = r
+        .element_stresses
+        .iter()
+        .fold(0.0_f64, |acc, e| acc.max(e.von_mises_pa));
+    let summary_matches = derived_peak.is_finite()
+        && (r.load_path.summary
+            == format!(
+                "peak von Mises {:.3} MPa; primary load path carried by elements {:?}",
+                derived_peak * 1e-6,
+                expected_top
+            )
+            || r.load_path.summary
+                == format!(
+                    "thermal stress peak {:.3} MPa; highest-stressed elements {:?}",
+                    derived_peak * 1e-6,
+                    expected_top
+                ));
     if r.load_path.summary.trim().is_empty() {
         rows.push(row(
             "Load path summary",
             "UNAVAILABLE — recorded summary is empty; not reconstructed",
             RowTone::Warning,
         ));
-    } else {
+    } else if summary_matches {
+        // Both producers (structural recover, thermal) derive the
+        // summary from the peak and the top-five ranking exactly, so
+        // only a summary that still derives that way from the stored
+        // stresses renders verbatim. Deliberately unguarded: the
+        // summary carries the peak at 0.001 MPa precision, so a
+        // summary written for a peak that rounds to the same text is
+        // indistinguishable — and truthful at the precision shown.
         rows.push(row(
             "Load path summary",
             r.load_path.summary.clone(),
             RowTone::Neutral,
+        ));
+    } else {
+        rows.push(row(
+            "Load path summary",
+            "UNAVAILABLE — recorded summary does not match the summary \
+             producers derive from the stored element stresses, so it was \
+             edited or grafted from another run; its figures are not shown \
+             as fact.",
+            RowTone::Warning,
         ));
     }
     rows
@@ -10757,5 +10797,94 @@ mod tests {
         assert!(load_path.value.contains("[3, 7]"), "{rows:?}");
         assert!(load_path.value.contains("[7, 3]"), "{rows:?}");
         assert_eq!(load_path.tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn result_field_load_path_summary_must_match_producer_derivation() {
+        // Both producer spellings (structural recover, thermal) render
+        // verbatim when they agree with the stored stresses: peak
+        // 25 MPa, top elements [7, 3].
+        let valid = result_field_rows(Some(&field_results()), Some(&field_mesh(2, 2)));
+        let summary = receipt_row(&valid, "Load path summary");
+        assert_eq!(
+            summary.value,
+            "peak von Mises 25.000 MPa; primary load path carried by elements [7, 3]"
+        );
+        assert_eq!(summary.tone, RowTone::Neutral);
+
+        let mut thermal = field_results();
+        thermal.load_path.summary =
+            "thermal stress peak 25.000 MPa; highest-stressed elements [7, 3]".into();
+        let rows = result_field_rows(Some(&thermal), Some(&field_mesh(2, 2)));
+        let summary = receipt_row(&rows, "Load path summary");
+        assert_eq!(
+            summary.value,
+            "thermal stress peak 25.000 MPa; highest-stressed elements [7, 3]"
+        );
+        assert_eq!(summary.tone, RowTone::Neutral);
+
+        // An edited summary claiming a peak/element the stored stresses
+        // do not contain must not render as fact, even though every
+        // other recorded field still agrees.
+        let mut edited = field_results();
+        edited.load_path.summary =
+            "peak von Mises 999.000 MPa; primary load path carried by elements [99]".into();
+        let rows = result_field_rows(Some(&edited), Some(&field_mesh(2, 2)));
+        let summary = receipt_row(&rows, "Load path summary");
+        assert_eq!(
+            summary.value,
+            "UNAVAILABLE — recorded summary does not match the summary \
+             producers derive from the stored element stresses, so it was \
+             edited or grafted from another run; its figures are not shown \
+             as fact."
+        );
+        assert_eq!(summary.tone, RowTone::Warning);
+        // Sibling rows are untouched by the summary guard.
+        assert_eq!(
+            receipt_row(&rows, "Load path").value,
+            receipt_row(&valid, "Load path").value
+        );
+        assert_eq!(
+            receipt_row(&rows, "Max von Mises (field)").value,
+            receipt_row(&valid, "Max von Mises (field)").value
+        );
+
+        // A summary that agrees with an edited load-path peak/top list
+        // but not with the stored stresses is still refused: the check
+        // derives from the stresses, not from the recorded load path.
+        let mut grafted = field_results();
+        grafted.load_path.top_element_ids = vec![99];
+        grafted.load_path.peak_von_mises_pa = 999.0e6;
+        grafted.load_path.summary =
+            "peak von Mises 999.000 MPa; primary load path carried by elements [99]".into();
+        let rows = result_field_rows(Some(&grafted), Some(&field_mesh(2, 2)));
+        let summary = receipt_row(&rows, "Load path summary");
+        assert!(summary.value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert_eq!(summary.tone, RowTone::Warning);
+
+        // A summary claiming a peak with no stored elements behind
+        // it is refused even though it agrees with the recorded
+        // maximum: producers fold the peak from the stresses.
+        let mut orphaned = field_results();
+        orphaned.element_stresses.clear();
+        orphaned.load_path.top_element_ids.clear();
+        orphaned.load_path.summary =
+            "peak von Mises 25.000 MPa; primary load path carried by elements []".into();
+        let rows = result_field_rows(Some(&orphaned), Some(&field_mesh(2, 0)));
+        let summary = receipt_row(&rows, "Load path summary");
+        assert!(summary.value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert_eq!(summary.tone, RowTone::Warning);
+
+        // A producer-format summary of a negative peak (a magnitude
+        // cannot be negative) must not render verbatim either.
+        let mut negative = field_results();
+        negative.max_von_mises_pa = -5.0e6;
+        negative.load_path.summary =
+            "peak von Mises -5.000 MPa; primary load path carried by elements [7, 3]".into();
+        let rows = result_field_rows(Some(&negative), Some(&field_mesh(2, 2)));
+        let summary = receipt_row(&rows, "Load path summary");
+        assert!(summary.value.starts_with("UNAVAILABLE"), "{rows:?}");
+        assert!(!summary.value.contains("-5.000"), "{rows:?}");
+        assert_eq!(summary.tone, RowTone::Warning);
     }
 }
