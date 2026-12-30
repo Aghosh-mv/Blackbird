@@ -147,11 +147,24 @@ impl LauncherPanel {
 
     /// Render the launcher window. Returns `Some(notice)` when the user
     /// clicks Launch (selection saved + window closes), for the status bar.
-    pub fn show(&mut self, ctx: &egui::Context, open: &mut bool) -> Option<String> {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        open: &mut bool,
+        tokens: &crate::design::Tokens,
+    ) -> Option<String> {
         let mut launched = None;
         egui::Window::new("Launcher — choose your modules")
             .open(open)
             .default_size([980.0, 640.0])
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .frame(
+                egui::Frame::window(&ctx.global_style())
+                    .fill(tokens.bg_elevated)
+                    .stroke(egui::Stroke::new(1.0, tokens.border_strong))
+                    .shadow(tokens.window_shadow()),
+            )
             .show(ctx, |ui| {
                 // Agent proposal: human approves, never silent. The
                 // decision goes through approve_proposal/reject_proposal,
