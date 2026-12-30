@@ -205,6 +205,10 @@ impl Project {
         let n = PROJECT_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let tmp = sibling_with_suffix(path, &format!("tmp-{}-{n}", std::process::id()));
         let backup = backup_path(path);
+        // The backup gets its own temp sibling: copying straight over
+        // `<name>.bak` would truncate the previous backup in place, so a
+        // crash mid-copy could destroy the last recoverable project.
+        let backup_tmp = sibling_with_suffix(path, &format!("bak-tmp-{}-{n}", std::process::id()));
         let write_result = (|| -> Result<(), ProjectError> {
             {
                 use std::io::Write;
@@ -213,13 +217,16 @@ impl Project {
                 file.sync_all()?;
             }
             if path.exists() {
-                std::fs::copy(path, &backup)?;
+                std::fs::copy(path, &backup_tmp)?;
+                std::fs::File::open(&backup_tmp)?.sync_all()?;
+                std::fs::rename(&backup_tmp, &backup)?;
             }
             std::fs::rename(&tmp, path)?;
             Ok(())
         })();
         if write_result.is_err() {
             let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(&backup_tmp);
         }
         write_result
     }
@@ -739,6 +746,43 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn save_rolls_backup_atomically_and_leaves_no_backup_temp() {
+        let dir = std::env::temp_dir().join(format!(
+            "blackbird_project_test_{}_{}",
+            std::process::id(),
+            "save_rolls_backup_atomically"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let scene = CaseScene::first_flight_naca0012_scene().expect("first-flight scene");
+        let mut project = Project::new("v1", scene);
+        let path = dir.join("project.blackbird.json");
+        project.save(&path).expect("save v1");
+        project.project_name = "v2".to_string();
+        project.save(&path).expect("save v2");
+        project.project_name = "v3".to_string();
+        project.save(&path).expect("save v3");
+
+        // Backup holds the immediately previous save, loadable as a project.
+        assert_eq!(Project::load(&path).unwrap().project.project_name, "v3");
+        assert_eq!(
+            Project::load(&Project::backup_path(&path))
+                .unwrap()
+                .project
+                .project_name,
+            "v2"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp-") || n.contains(".bak-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
         std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }
 }
