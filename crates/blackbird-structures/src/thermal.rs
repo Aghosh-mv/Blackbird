@@ -314,6 +314,12 @@ pub fn run_modal_analysis(
                     }
                 }
             }
+            ElementKind::Tet10 => {
+                return Err(ThermalError::InvalidConfig(
+                    "Tet10 consistent mass matrix is not implemented for modal analysis yet"
+                        .to_string(),
+                ));
+            }
             ElementKind::Hex8 => {
                 if dof_per_node != 3 {
                     return Err(ThermalError::InvalidConfig(format!(
