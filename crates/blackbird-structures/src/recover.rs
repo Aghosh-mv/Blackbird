@@ -20,7 +20,7 @@ use crate::assemble::{
 };
 use crate::element::{
     bar2_recover_axial, beam2_recover_max_stress, hex8_recover_center_stress, stress_invariants,
-    tet4_recover_stress, tri3_shell_recover_stress, ElementError,
+    tet10_recover_center_stress, tet4_recover_stress, tri3_shell_recover_stress, ElementError,
 };
 use crate::material::{load_material, MaterialError, MaterialRecord};
 use crate::mesh::{ElementKind, ElementRecord, MeshError, StructMesh};
@@ -592,6 +592,29 @@ pub fn run_struct_scene_with_material(
                     voigt_stress_pa: voigt,
                 });
             }
+            ElementKind::Tet10 => {
+                let mut pts = [[0.0_f64; 3]; 10];
+                let mut u30 = [0.0_f64; 30];
+                for (a, &nid) in elem.nodes.iter().enumerate() {
+                    pts[a] = scene.mesh.nodes[nid];
+                    for d in 0..3 {
+                        u30[a * 3 + d] = sol.displacements[nid * dof_per_node + d];
+                    }
+                }
+                let voigt = tet10_recover_center_stress(pts, u30, el.e_pa, el.nu)?;
+                let (vm, prin, tresca) = stress_invariants(voigt);
+                max_abs_axial_stress_pa = max_abs_axial_stress_pa.max(voigt[0].abs());
+                max_von_mises_pa = max_von_mises_pa.max(vm);
+                element_stresses.push(ElementStressResult {
+                    element_id: elem.id,
+                    axial_strain: voigt[0] / el.e_pa,
+                    axial_stress_pa: voigt[0],
+                    von_mises_pa: vm,
+                    principal_stresses_pa: prin,
+                    tresca_pa: tresca,
+                    voigt_stress_pa: voigt,
+                });
+            }
             ElementKind::Hex8 => {
                 let mut pts = [[0.0_f64; 3]; 8];
                 let mut u24 = [0.0_f64; 24];
@@ -812,6 +835,7 @@ pub fn export_struct_vtk_legacy(mesh: &StructMesh, results: &StructResults, titl
             ElementKind::Tri3 => 5,
             ElementKind::Quad4 => 9,
             ElementKind::Tet4 => 10,
+            ElementKind::Tet10 => 24,
             ElementKind::Hex8 => 12,
         };
         let _ = writeln!(out, "{vtk_type}");
