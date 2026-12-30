@@ -1498,7 +1498,7 @@ pub fn tri3_shell_mass(
 /// these 8 points is not claimed as a proof for every interior point
 /// of a warped element. `reference` is the (non-zero, finite)
 /// diagonal cross product the caller already computed for the area.
-fn quad4_validate_sampled_jacobian(
+pub(crate) fn quad4_validate_sampled_jacobian(
     pts: &[[f64; 3]; 4],
     reference: [f64; 3],
 ) -> Result<(), ElementError> {
