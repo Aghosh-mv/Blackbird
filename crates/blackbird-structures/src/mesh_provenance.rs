@@ -233,6 +233,7 @@ fn element_kind_key(kind: ElementKind) -> &'static str {
         ElementKind::Tri3 => "tri3",
         ElementKind::Quad4 => "quad4",
         ElementKind::Tet4 => "tet4",
+        ElementKind::Tet10 => "tet10",
         ElementKind::Hex8 => "hex8",
     }
 }
