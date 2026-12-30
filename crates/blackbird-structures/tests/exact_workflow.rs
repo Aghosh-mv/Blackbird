@@ -699,13 +699,14 @@ fn exact_plate_four_level_mesh_study() {
     );
     for level in &report.levels {
         eprintln!(
-            "mesh study {}: h={:.6e} m elements={} nodes={} maxU={:.6e} m maxVM={:.6e} Pa force_residual={:.6e} N moment_residual={:.6e} N m",
+            "mesh study {}: h={:.6e} m elements={} nodes={} maxU={:.6e} m maxVM={:.6e} Pa p95VM={:?} Pa force_residual={:.6e} N moment_residual={:.6e} N m",
             level.label,
             level.mesh_size_m,
             level.element_count,
             level.node_count,
             level.max_displacement_m,
             level.max_von_mises_pa,
+            level.p95_von_mises_pa,
             level.force_residual_n,
             level.moment_residual_nm,
         );
@@ -753,10 +754,12 @@ fn exact_plate_four_level_mesh_study() {
             | blackbird_structures::ConvergenceStatus::NotConverged
     ));
     eprintln!(
-        "mesh study overall_status={:?} displacement_status={:?} stress_status={:?}",
+        "mesh study overall_status={:?} displacement_status={:?} stress_status={:?} p95_stress_change={:?}% p95_stress_status={:?}",
         report.overall_status,
         report.displacement_convergence.displacement_status,
         report.stress_convergence.stress_status,
+        report.p95_stress_change_percent,
+        report.p95_stress_status,
     );
     eprintln!(
         "mesh study finest-pair change: displacement={:.4}% (tol {:.1}%) stress={:.4}% (tol {:.1}%)",
