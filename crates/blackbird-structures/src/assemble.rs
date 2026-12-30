@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::element::{
-    bar2_stiffness_3d, beam2_stiffness_3d, hex8_stiffness_3d, hex8_volume, tet4_stiffness_and_b,
-    tet4_volume, tri3_local_frame, tri3_shell_stiffness, BeamSection, ElementError,
+    bar2_stiffness_3d, beam2_stiffness_3d, hex8_stiffness_3d, hex8_volume, tet10_stiffness_3d,
+    tet10_volume, tet4_stiffness_and_b, tet4_volume, tri3_local_frame, tri3_shell_stiffness,
+    BeamSection, ElementError,
 };
 use crate::material::{MaterialError, MaterialRecord};
 use crate::mesh::{ElementKind, StructMesh};
@@ -305,6 +306,13 @@ fn element_volume(
             Ok(tri3_local_frame(pts[0], pts[1], pts[2])?.area * thickness)
         }
         ElementKind::Tet4 => Ok(tet4_volume([pts[0], pts[1], pts[2], pts[3]])?),
+        ElementKind::Tet10 => {
+            let mut p10 = [[0.0_f64; 3]; 10];
+            for (a, &p) in pts.iter().enumerate() {
+                p10[a] = p;
+            }
+            Ok(tet10_volume(p10)?)
+        }
         ElementKind::Hex8 => Ok(hex8_volume([
             pts[0], pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7],
         ])?),
@@ -490,6 +498,26 @@ pub fn assemble_static_system(
                         }
                     })?;
                 let mut map = [0_usize; 12];
+                for (a, &nid) in elem.nodes.iter().enumerate() {
+                    for d in 0..3 {
+                        map[a * 3 + d] = nid * dof_per_node + d;
+                    }
+                }
+                scatter_ke(&mut k_global, n_dof, &map, &ke);
+            }
+            ElementKind::Tet10 => {
+                let mut pts = [[0.0_f64; 3]; 10];
+                for (a, &nid) in elem.nodes.iter().enumerate() {
+                    pts[a] = mesh.nodes[nid];
+                }
+                let (ke, _vol) = tet10_stiffness_3d(pts, el.e_pa, el.nu).map_err(|source| {
+                    AssembleError::ElementGeometry {
+                        element_id: elem.id,
+                        kind: elem.kind,
+                        source,
+                    }
+                })?;
+                let mut map = [0_usize; 30];
                 for (a, &nid) in elem.nodes.iter().enumerate() {
                     for d in 0..3 {
                         map[a * 3 + d] = nid * dof_per_node + d;
