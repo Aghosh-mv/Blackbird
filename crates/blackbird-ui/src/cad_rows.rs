@@ -8187,6 +8187,7 @@ mod tests {
             mesh_provenance: None,
             peak_stress_element_id: peak_element_id,
             peak_stress_centroid_m: peak_centroid_m,
+            p95_von_mises_pa: None,
         }
     }
 
@@ -8632,6 +8633,8 @@ mod tests {
             richardson_displacement: None,
             richardson_stress: None,
             peak_stress_growth: None,
+            p95_stress_change_percent: None,
+            p95_stress_status: None,
             overall_status,
             warnings: Vec::new(),
         }
