@@ -404,10 +404,12 @@ fn render_deck_counted(
     // Elements grouped by kind, scene order preserved within each group;
     // deck element id is scene index + 1 so .dat rows map back directly.
     let mut tet4: Vec<usize> = Vec::new();
+    let mut tet10: Vec<usize> = Vec::new();
     let mut hex8: Vec<usize> = Vec::new();
     for (index, element) in scene.mesh.elements.iter().enumerate() {
         let group = match element.kind {
             ElementKind::Tet4 => &mut tet4,
+            ElementKind::Tet10 => &mut tet10,
             ElementKind::Hex8 => &mut hex8,
             other => {
                 return Err(CalculixError::UnsupportedElementKind {
@@ -451,7 +453,11 @@ fn render_deck_counted(
         );
     }
     let mut elsets: Vec<&str> = Vec::new();
-    for (indices, ccx_type, elset) in [(&tet4, "C3D4", "TETS"), (&hex8, "C3D8", "HEXES")] {
+    for (indices, ccx_type, elset) in [
+        (&tet4, "C3D4", "TETS"),
+        (&tet10, "C3D10", "TET10S"),
+        (&hex8, "C3D8", "HEXES"),
+    ] {
         if indices.is_empty() {
             continue;
         }
@@ -459,7 +465,15 @@ fn render_deck_counted(
         let _ = writeln!(deck, "*ELEMENT, TYPE={ccx_type}, ELSET={elset}");
         for &index in indices {
             let element = &scene.mesh.elements[index];
-            let nodes: Vec<String> = element.nodes.iter().map(|n| (n + 1).to_string()).collect();
+            let ordered: Vec<usize> = if element.kind == ElementKind::Tet10 {
+                // Gmsh etype=11 has mid-edges 8=(2,3) and 9=(1,3);
+                // Abaqus/CalculiX C3D10 expects 8=(1,3) and 9=(2,3).
+                let n = &element.nodes;
+                vec![n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[9], n[8]]
+            } else {
+                element.nodes.clone()
+            };
+            let nodes: Vec<String> = ordered.iter().map(|n| (n + 1).to_string()).collect();
             let _ = writeln!(deck, "{}, {}", index + 1, nodes.join(", "));
         }
     }
