@@ -839,6 +839,9 @@ pub(crate) fn tet4_volume(pts: [[f64; 3]; 4]) -> Result<f64, ElementError> {
     Ok(vol)
 }
 
+/// 30x30 stiffness matrix and volume for a 10-node quadratic tetrahedron (`Tet10`).
+pub type Tet10Stiffness = ([[f64; 30]; 30], f64);
+
 /// 4-node linear tetrahedron (`Tet4`, 3 DOF/node). Returns `(ke, b_mat, volume)`.
 pub fn tet4_stiffness_and_b(
     pts: [[f64; 3]; 4],
@@ -932,6 +935,206 @@ pub fn tet4_recover_stress(
         }
     }
     Ok(stress)
+}
+
+/// 4-point symmetric Gauss quadrature on the reference tetrahedron `(r, s, t, w)`.
+/// `sum(w) = 1/6` (reference tet volume); exact for degree-2 polynomials.
+pub fn tet10_gauss_points() -> [([f64; 3], f64); 4] {
+    let sqrt5 = 5.0_f64.sqrt();
+    let alpha = (5.0 + 3.0 * sqrt5) / 20.0;
+    let beta = (5.0 - sqrt5) / 20.0;
+    let w = 1.0 / 24.0;
+    [
+        ([beta, beta, beta], w),
+        ([alpha, beta, beta], w),
+        ([beta, alpha, beta], w),
+        ([beta, beta, alpha], w),
+    ]
+}
+
+/// Quadratic `Tet10` shape-function derivatives `dN_a/d(r, s, t)` in Gmsh `.msh` v2
+/// (`etype=11`) node ordering:
+/// - corners `0..4`: `(L0=1, L1=1, L2=1, L3=1)`
+/// - mid-edges: `4=(0,1)`, `5=(1,2)`, `6=(2,0)`, `7=(0,3)`, `8=(2,3)`, `9=(1,3)`
+///
+/// To export to Abaqus/CalculiX `C3D10`, swap local indices `8` and `9`.
+pub fn tet10_dshape_ref(r: f64, s: f64, t: f64) -> [[f64; 3]; 10] {
+    let l1 = r;
+    let l2 = s;
+    let l3 = t;
+    let l0 = 1.0 - r - s - t;
+    let g0 = 4.0 * l0 - 1.0;
+    [
+        [-g0, -g0, -g0],                               // 0: corner 0
+        [4.0 * l1 - 1.0, 0.0, 0.0],                    // 1: corner 1
+        [0.0, 4.0 * l2 - 1.0, 0.0],                    // 2: corner 2
+        [0.0, 0.0, 4.0 * l3 - 1.0],                    // 3: corner 3
+        [4.0 * (l0 - l1), -4.0 * l1, -4.0 * l1],       // 4: edge (0,1)
+        [4.0 * l2, 4.0 * l1, 0.0],                     // 5: edge (1,2)
+        [-4.0 * l2, 4.0 * (l0 - l2), -4.0 * l2],       // 6: edge (2,0)
+        [-4.0 * l3, -4.0 * l3, 4.0 * (l0 - l3)],       // 7: edge (0,3)
+        [0.0, 4.0 * l3, 4.0 * l2],                     // 8: edge (2,3) [Gmsh]
+        [4.0 * l3, 0.0, 4.0 * l1],                     // 9: edge (1,3) [Gmsh]
+    ]
+}
+
+fn tet10_jacobian_and_b(
+    pts: [[f64; 3]; 10],
+    r: f64,
+    s: f64,
+    t: f64,
+) -> Result<(f64, [[f64; 30]; 6]), ElementError> {
+    let d_xi = tet10_dshape_ref(r, s, t);
+    let mut j = [[0.0_f64; 3]; 3];
+    for a in 0..10 {
+        for coord in 0..3 {
+            j[coord][0] += pts[a][coord] * d_xi[a][0];
+            j[coord][1] += pts[a][coord] * d_xi[a][1];
+            j[coord][2] += pts[a][coord] * d_xi[a][2];
+        }
+    }
+    let det = det3(j);
+    if !det.is_finite() || det <= 1e-15 {
+        return Err(ElementError::DegenerateGeometry(format!(
+            "Tet10 Jacobian determinant must be positive, got {det:.3e}"
+        )));
+    }
+    let inv_j = inv3(j, det);
+    let mut b = [[0.0_f64; 30]; 6];
+    for (a, dx) in d_xi.iter().enumerate() {
+        let dnx = dx[0] * inv_j[0][0] + dx[1] * inv_j[1][0] + dx[2] * inv_j[2][0];
+        let dny = dx[0] * inv_j[0][1] + dx[1] * inv_j[1][1] + dx[2] * inv_j[2][1];
+        let dnz = dx[0] * inv_j[0][2] + dx[1] * inv_j[1][2] + dx[2] * inv_j[2][2];
+        let c = a * 3;
+        b[0][c] = dnx;
+        b[1][c + 1] = dny;
+        b[2][c + 2] = dnz;
+        b[3][c] = dny;
+        b[3][c + 1] = dnx;
+        b[4][c + 1] = dnz;
+        b[4][c + 2] = dny;
+        b[5][c] = dnz;
+        b[5][c + 2] = dnx;
+    }
+    Ok((det, b))
+}
+
+/// Integrated volume of a `Tet10` element via the 4-point symmetric Gauss rule.
+pub(crate) fn tet10_volume(pts: [[f64; 3]; 10]) -> Result<f64, ElementError> {
+    let mut vol = 0.0;
+    for ([r, s, t], w) in tet10_gauss_points() {
+        let (det, _b) = tet10_jacobian_and_b(pts, r, s, t)?;
+        vol += det * w;
+    }
+    if !vol.is_finite() || vol <= 1e-15 {
+        return Err(ElementError::DegenerateGeometry(format!(
+            "Tet10 volume must be positive, got {vol:.3e}"
+        )));
+    }
+    Ok(vol)
+}
+
+/// 10-node quadratic tetrahedron (`Tet10`, 3 DOF/node, Gmsh `etype=11` ordering)
+/// integrated with the 4-point symmetric Gauss rule. Returns `(ke, volume)`.
+pub fn tet10_stiffness_3d(
+    pts: [[f64; 3]; 10],
+    e_pa: f64,
+    nu: f64,
+) -> Result<Tet10Stiffness, ElementError> {
+    let d = isotropic_d_matrix_3d(e_pa, nu);
+    let mut ke = [[0.0_f64; 30]; 30];
+    let mut vol = 0.0;
+    for ([r, s, t], w) in tet10_gauss_points() {
+        let (det, b) = tet10_jacobian_and_b(pts, r, s, t)?;
+        let dv = det * w;
+        vol += dv;
+        // Compute db = D * B (6x30) once per Gauss point.
+        let mut db = [[0.0_f64; 30]; 6];
+        for row in 0..6 {
+            for col in 0..30 {
+                let mut s_val = 0.0;
+                for k in 0..6 {
+                    s_val += d[row][k] * b[k][col];
+                }
+                db[row][col] = s_val;
+            }
+        }
+        for i in 0..30 {
+            for j in i..30 {
+                let mut sum = 0.0;
+                for row in 0..6 {
+                    sum += b[row][i] * db[row][j];
+                }
+                let contrib = sum * dv;
+                ke[i][j] += contrib;
+                if j != i {
+                    ke[j][i] += contrib;
+                }
+            }
+        }
+    }
+    Ok((ke, vol))
+}
+
+/// Recover Voigt stress `[sxx, syy, szz, txy, tyz, tzx]` at the centroid
+/// `(1/4, 1/4, 1/4)` of a `Tet10` element.
+pub fn tet10_recover_center_stress(
+    pts: [[f64; 3]; 10],
+    u30: [f64; 30],
+    e_pa: f64,
+    nu: f64,
+) -> Result<[f64; 6], ElementError> {
+    let (_det, b) = tet10_jacobian_and_b(pts, 0.25, 0.25, 0.25)?;
+    let d = isotropic_d_matrix_3d(e_pa, nu);
+    let mut strain = [0.0_f64; 6];
+    for r in 0..6 {
+        for c in 0..30 {
+            strain[r] += b[r][c] * u30[c];
+        }
+    }
+    let mut stress = [0.0_f64; 6];
+    for r in 0..6 {
+        for c in 0..6 {
+            stress[r] += d[r][c] * strain[c];
+        }
+    }
+    Ok(stress)
+}
+
+/// Recover Voigt stress at each of the 4 symmetric Gauss points of a `Tet10`.
+/// Matches CalculiX `C3D10` integration-point evaluation.
+pub fn tet10_recover_gauss_stresses(
+    pts: [[f64; 3]; 10],
+    u30: [f64; 30],
+    e_pa: f64,
+    nu: f64,
+) -> Result<[[f64; 6]; 4], ElementError> {
+    let d = isotropic_d_matrix_3d(e_pa, nu);
+    let gps = tet10_gauss_points();
+    let mut out = [[0.0_f64; 6]; 4];
+    for (g, ([r, s, t], _w)) in gps.iter().enumerate() {
+        let (_det, b) = tet10_jacobian_and_b(pts, *r, *s, *t)?;
+        let mut strain = [0.0_f64; 6];
+        for row in 0..6 {
+            for col in 0..30 {
+                strain[row] += b[row][col] * u30[col];
+            }
+        }
+        for row in 0..6 {
+            for col in 0..6 {
+                out[g][row] += d[row][col] * strain[col];
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Consistent nodal load weights for uniform traction on a flat quadratic `Tri6`
+/// surface element of area `area_m2` (`0..3` corners, `3..6` mid-edges).
+/// Corners carry `0`, mid-edges carry `area_m2 / 3`.
+pub fn tri6_consistent_nodal_weights(area_m2: f64) -> [f64; 6] {
+    let mid = area_m2 / 3.0;
+    [0.0, 0.0, 0.0, mid, mid, mid]
 }
 
 const HEX_SIGNS: [[f64; 3]; 8] = [
