@@ -5830,6 +5830,7 @@ fn cmd_mesh_quality(
             ElementKind::Tri3 => MeshElementType::Tri3,
             ElementKind::Quad4 => MeshElementType::Quad4,
             ElementKind::Tet4 => MeshElementType::Tet4,
+            ElementKind::Tet10 => MeshElementType::Tet4,
             ElementKind::Hex8 => MeshElementType::Hex8,
         };
         let mut points = Vec::with_capacity(el.nodes.len());
