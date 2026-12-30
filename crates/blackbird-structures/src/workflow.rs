@@ -1408,10 +1408,12 @@ impl WorkflowResults {
     /// and Windows (`MoveFileEx` with `MOVEFILE_REPLACE_EXISTING`), and
     /// copying rather than moving the previous file to `.bak` means the
     /// primary is never absent mid-save; even if the rename were to
-    /// fail, the previous primary and its `.bak` copy stay intact. A
-    /// failure at any step removes the temp and returns
-    /// `WorkflowError::Io` naming the file that failed; a crash mid-copy
-    /// can tear the `.bak`, never the primary.
+    /// fail, the previous primary and its `.bak` copy stay intact. The
+    /// backup itself is staged through its own synced temp sibling
+    /// (`<name>.bak-tmp-<pid>-<n>`) and renamed over `.bak`, so a crash
+    /// mid-copy can tear only that temp, never the previous `.bak` or
+    /// the primary. A failure at any step removes both temps and
+    /// returns `WorkflowError::Io` naming the file that failed.
     ///
     /// The parent directory is not created (unchanged semantics: the
     /// workflow creates `out_dir` before saving), so saving into a
@@ -1457,6 +1459,7 @@ fn write_results_atomic(path: &Path, bytes: &[u8]) -> Result<(), WorkflowError> 
     let n = RESULTS_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let tmp = results_sibling(path, &format!("tmp-{}-{n}", std::process::id()));
     let bak = results_sibling(path, "bak");
+    let bak_tmp = results_sibling(path, &format!("bak-tmp-{}-{n}", std::process::id()));
     let write_result = (|| -> Result<(), WorkflowError> {
         {
             let mut file = std::fs::File::create(&tmp).map_err(|e| io(&tmp, e))?;
@@ -1464,13 +1467,18 @@ fn write_results_atomic(path: &Path, bytes: &[u8]) -> Result<(), WorkflowError> 
             file.sync_all().map_err(|e| io(&tmp, e))?;
         }
         if path.exists() {
-            std::fs::copy(path, &bak).map_err(|e| io(&bak, e))?;
+            std::fs::copy(path, &bak_tmp).map_err(|e| io(&bak, e))?;
+            std::fs::File::open(&bak_tmp)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| io(&bak, e))?;
+            std::fs::rename(&bak_tmp, &bak).map_err(|e| io(&bak, e))?;
         }
         std::fs::rename(&tmp, path).map_err(|e| io(path, e))?;
         Ok(())
     })();
     if write_result.is_err() {
         let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&bak_tmp);
     }
     write_result
 }
