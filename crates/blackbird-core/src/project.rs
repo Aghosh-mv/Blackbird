@@ -162,6 +162,11 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     out
 }
 
+/// Counter making each save's temp name unique within the process; with
+/// the pid it is unique across concurrent savers too.
+static PROJECT_TEMP_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Rolling backup path beside the project file (`project.json.bak`).
 fn backup_path(path: &Path) -> PathBuf {
     sibling_with_suffix(path, "bak")
@@ -197,7 +202,8 @@ impl Project {
         // Atomic save: write a sibling temp file, sync it, keep the previous
         // file as `<name>.bak`, then rename over the target. A crash or I/O
         // error leaves the previous valid project (and its backup) intact.
-        let tmp = sibling_with_suffix(path, &format!("tmp-{}", std::process::id()));
+        let n = PROJECT_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tmp = sibling_with_suffix(path, &format!("tmp-{}-{n}", std::process::id()));
         let backup = backup_path(path);
         let write_result = (|| -> Result<(), ProjectError> {
             {
@@ -700,6 +706,39 @@ mod tests {
         let recovered = Project::load_with_recovery(&path).expect("backup recovers");
         assert!(recovered.recovered_from_backup);
         assert_eq!(recovered.project.project_name, "first-flight");
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn failed_save_leaves_previous_project_and_backup_intact_and_cleans_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "blackbird_project_test_{}_{}",
+            std::process::id(),
+            "atomic_preserve_on_error"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let scene = CaseScene::first_flight_naca0012_scene().expect("first-flight scene");
+        let mut project = Project::new("v1-valid", scene);
+        let path = dir.join("project.blackbird.json");
+        project.save(&path).expect("save v1");
+        project.project_name = "v2-valid".to_string();
+        project.save(&path).expect("save v2");
+
+        // Attempt invalid save; previous primary and backup must remain intact.
+        project.project_name = "   ".to_string();
+        assert!(matches!(project.save(&path), Err(ProjectError::EmptyProjectName)));
+        assert_eq!(Project::load(&path).unwrap().project.project_name, "v2-valid");
+        assert_eq!(
+            Project::load(&Project::backup_path(&path)).unwrap().project.project_name,
+            "v1-valid"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
         std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }
 }
