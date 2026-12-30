@@ -1498,10 +1498,34 @@ pub fn tri3_shell_mass(
 /// these 8 points is not claimed as a proof for every interior point
 /// of a warped element. `reference` is the (non-zero, finite)
 /// diagonal cross product the caller already computed for the area.
-pub(crate) fn quad4_validate_sampled_jacobian(
+fn quad4_validate_sampled_jacobian(
     pts: &[[f64; 3]; 4],
     reference: [f64; 3],
 ) -> Result<(), ElementError> {
+    let (signed, xi, eta) = quad4_min_sampled_signed_jacobian(pts, reference);
+    if !signed.is_finite() || signed <= 0.0 {
+        return Err(ElementError::DegenerateGeometry(format!(
+            "Quad4 Jacobian determinant must be positive at natural \
+             coordinates ({xi:.3}, {eta:.3}), got {signed:.3e} \
+             (bowtie/self-intersecting or locally inverted Quad4)"
+        )));
+    }
+    Ok(())
+}
+
+/// Minimum signed Quad4 Jacobian over the 4 corners and the 2x2 Gauss
+/// points, with the natural coordinates where it occurs — the sample
+/// set [`quad4_validate_sampled_jacobian`] refuses on, shared with
+/// `mesh.rs` so mesh validation and quality counting apply exactly the
+/// same sign test as the formulation instead of a second copy that
+/// could drift. `reference` must be non-zero and finite (callers gate
+/// on the diagonal-cross area first); a non-finite sample propagates
+/// as the minimum so callers refuse/count it rather than recording a
+/// finite-looking value.
+pub(crate) fn quad4_min_sampled_signed_jacobian(
+    pts: &[[f64; 3]; 4],
+    reference: [f64; 3],
+) -> (f64, f64, f64) {
     const SIGNS: [[f64; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
     let reference_len = norm3(reference);
     let unit_reference = [
@@ -1510,6 +1534,7 @@ pub(crate) fn quad4_validate_sampled_jacobian(
         reference[2] / reference_len,
     ];
     let gp = 1.0 / 3.0_f64.sqrt();
+    let mut min = (f64::INFINITY, 0.0, 0.0);
     for scale in [1.0, gp] {
         for [sx, sy] in SIGNS {
             let (xi, eta) = (scale * sx, scale * sy);
@@ -1522,16 +1547,15 @@ pub(crate) fn quad4_validate_sampled_jacobian(
                 }
             }
             let signed = dot3(cross3(dx_dxi, dx_deta), unit_reference);
-            if !signed.is_finite() || signed <= 0.0 {
-                return Err(ElementError::DegenerateGeometry(format!(
-                    "Quad4 Jacobian determinant must be positive at natural \
-                     coordinates ({xi:.3}, {eta:.3}), got {signed:.3e} \
-                     (bowtie/self-intersecting or locally inverted Quad4)"
-                )));
+            if !signed.is_finite() {
+                return (signed, xi, eta);
+            }
+            if signed < min.0 {
+                min = (signed, xi, eta);
             }
         }
     }
-    Ok(())
+    min
 }
 
 /// Consistent 24x24 mass matrix for a `Quad4` shell element (6 DOF per node).

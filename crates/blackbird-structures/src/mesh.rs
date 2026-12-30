@@ -230,7 +230,12 @@ pub const MESH_QUALITY_SKEWNESS_WARN: f64 = 0.85;
 ///   plus Hex8 elements that are only locally inverted or degenerate:
 ///   minimum Jacobian determinant over the 8 corners and the 2x2x2 Gauss
 ///   points `<= MESH_QUALITY_DEGENERATE_MEASURE_EPS` even when the
-///   approximate signed volume is still positive (counted once).
+///   approximate signed volume is still positive (counted once), plus
+///   Quad4 elements whose minimum sampled signed Jacobian (4 corners +
+///   2x2 Gauss points, projected on the diagonal-cross normal — the
+///   exact sign test `quad4_shell_mass` refuses on) is `<= 0` while
+///   the diagonal-cross area stays positive: a bowtie or concave
+///   corner the area alone cannot catch.
 ///   `nonfinite_count` counts elements referencing a non-finite node
 ///   coordinate or producing a non-finite measure/edge.
 ///   `malformed_count` counts elements with the wrong node count for
@@ -782,33 +787,23 @@ impl StructMesh {
                     el.id, el.kind
                 ));
             } else if el.kind == ElementKind::Quad4 {
-                // Diagonal cross product stays positive for a bowtie or
-                // concave-corner locally inverted Quad4, so apply the same
-                // sampled Jacobian sign check used by `quad4_shell_mass`.
-                let p = &el.nodes;
-                let pts = [
-                    self.nodes[p[0]],
-                    self.nodes[p[1]],
-                    self.nodes[p[2]],
-                    self.nodes[p[3]],
-                ];
-                let d1 = [
-                    pts[2][0] - pts[0][0],
-                    pts[2][1] - pts[0][1],
-                    pts[2][2] - pts[0][2],
-                ];
-                let d2 = [
-                    pts[3][0] - pts[1][0],
-                    pts[3][1] - pts[1][1],
-                    pts[3][2] - pts[1][2],
-                ];
-                let cr = [
-                    d1[1] * d2[2] - d1[2] * d2[1],
-                    d1[2] * d2[0] - d1[0] * d2[2],
-                    d1[0] * d2[1] - d1[1] * d2[0],
-                ];
-                if let Err(err) = crate::element::quad4_validate_sampled_jacobian(&pts, cr) {
-                    errors.push(format!("element {} (Quad4) is invalid: {err}", el.id));
+                // The diagonal-cross area can stay positive for a
+                // bowtie (self-intersecting perimeter) or a concave
+                // corner, where the bilinear map folds and the signed
+                // Jacobian changes sign — exactly what quad4_shell_mass
+                // refuses. Sample the same corners + Gauss points with
+                // the same sign-only test, so a mesh cannot validate
+                // clean and then fail (or silently mass) downstream.
+                // Only reached when the area passed, so an element
+                // never earns both errors.
+                let pts: Vec<[f64; 3]> = el.nodes.iter().map(|&i| self.nodes[i]).collect();
+                let min_signed = quad4_min_signed_jacobian(&pts);
+                if !min_signed.is_finite() || min_signed <= 0.0 {
+                    errors.push(format!(
+                        "element {} is a bowtie or locally inverted Quad4 \
+                         (min sampled signed Jacobian={min_signed:.3e})",
+                        el.id
+                    ));
                 }
             } else if el.kind == ElementKind::Hex8 {
                 // The 5-tet approximate volume can stay positive for a
@@ -943,8 +938,18 @@ impl StructMesh {
                 (el.kind == ElementKind::Hex8).then(|| hex8_min_sampled_jacobian_det(&pts));
             let locally_inverted_hex8 =
                 hex8_min_det.is_some_and(|min_det| min_det <= MESH_QUALITY_DEGENERATE_MEASURE_EPS);
+            // A Quad4 bowtie/concave corner keeps a positive
+            // diagonal-cross area while its sampled signed Jacobian
+            // flips sign; count it inverted once, matching validate.
+            // Gated on the area passing so a degenerate (zero-area,
+            // e.g. symmetric bowtie) quad stays degenerate-only and
+            // the diagonal-cross reference is non-zero.
+            let locally_inverted_quad4 = el.kind == ElementKind::Quad4
+                && measure > MESH_QUALITY_DEGENERATE_MEASURE_EPS
+                && quad4_min_signed_jacobian(&pts) <= 0.0;
             let inverted = (is_volume && measure < -MESH_QUALITY_DEGENERATE_MEASURE_EPS)
-                || locally_inverted_hex8;
+                || locally_inverted_hex8
+                || locally_inverted_quad4;
             if inverted {
                 report.inverted_count += 1;
             }
@@ -1211,8 +1216,9 @@ impl StructMesh {
 
         if report.inverted_count > 0 {
             report.warnings.push(format!(
-                "{} inverted volume element(s) (signed volume < -{:.0e} or \
-                 locally inverted/degenerate Hex8 Jacobian determinant <= {:.0e})",
+                "{} inverted element(s) (signed volume < -{:.0e}, \
+                 locally inverted/degenerate Hex8 Jacobian determinant <= {:.0e}, \
+                 or bowtie/locally inverted Quad4 sampled signed Jacobian <= 0)",
                 report.inverted_count,
                 MESH_QUALITY_DEGENERATE_MEASURE_EPS,
                 MESH_QUALITY_DEGENERATE_MEASURE_EPS
@@ -1690,6 +1696,25 @@ fn hex8_scaled_jacobian(pts: &[[f64; 3]]) -> Option<f64> {
         }
     }
     Some(min_scaled.clamp(-1.0, 1.0))
+}
+
+/// Minimum sampled signed Quad4 Jacobian (4 corners + 2x2 Gauss
+/// points, projected on the diagonal-cross reference normal) — the
+/// exact quantity `element::quad4_shell_mass` refuses on when it is
+/// `<= 0`, shared rather than re-derived so validate/quality and the
+/// formulation can never disagree on a bowtie or concave corner.
+/// Sign-only, no quality threshold: a skewed/warped quad whose
+/// samples stay positive is poor quality, not inverted, and a
+/// globally clockwise ordering stays positive because the reference
+/// flips with it. Sampled guarantee only, not a proof for every
+/// interior point of a warped element. `pts` must hold exactly 4
+/// points in perimeter order with a non-zero diagonal cross product
+/// (callers gate on the area first).
+fn quad4_min_signed_jacobian(pts: &[[f64; 3]]) -> f64 {
+    debug_assert_eq!(pts.len(), 4);
+    let reference = cross(sub(pts[2], pts[0]), sub(pts[3], pts[1]));
+    let quad: [[f64; 3]; 4] = [pts[0], pts[1], pts[2], pts[3]];
+    crate::element::quad4_min_sampled_signed_jacobian(&quad, reference).0
 }
 
 /// Quad4 scaled Jacobian: the minimum over the 4 corners of
@@ -2730,18 +2755,9 @@ $EndElements
             &assignments,
         )
         .unwrap();
-        // Gmsh 4.12.1 produces slightly different unstructured Delaunay counts
-        // across Linux (341 nodes) and Windows (339 nodes) for the same box spec.
-        assert!(
-            matches!(receipt.node_count, 339..=341),
-            "unexpected Gmsh box node count: {}",
-            receipt.node_count
-        );
-        assert!(
-            receipt.element_count >= 1100 && receipt.element_count <= 1200,
-            "unexpected Gmsh box element count: {}",
-            receipt.element_count
-        );
+        // The measured box receipt must not change: same counts.
+        assert_eq!(receipt.node_count, 341);
+        assert_eq!(receipt.element_count, 1140);
         assert_eq!(
             receipt.material_assignments,
             vec![("solid_sel".to_string(), "Ti-6Al-4V".to_string())]
@@ -3048,6 +3064,70 @@ $EndElements
         let rep = mesh.validate();
         assert!(rep.valid, "errors: {:?}", rep.errors);
         assert_eq!(mesh.quality_report().inverted_count, 0);
+    }
+
+    #[test]
+    fn bowtie_and_concave_quad4_are_caught_by_validate_and_quality() {
+        // Same fixtures as element::quad4_bowtie_and_concave_are_refused:
+        // the asymmetric bowtie's diagonal-cross area is 1.0 and the
+        // concave quad's is 1.5, so the old area-only validate passed
+        // both even though quad4_shell_mass refuses them. The signed
+        // Jacobian (projected on the diagonal-cross normal) is negative
+        // at sampled corners, so validate must refuse by element id and
+        // quality must count each once as inverted, not degenerate.
+        for nodes in [
+            vec![
+                [0.0, 0.0, 0.0],
+                [2.0, 2.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            vec![
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [1.0, 0.5, 0.0],
+                [0.0, 2.0, 0.0],
+            ],
+        ] {
+            let mesh = quad_mesh(nodes);
+            let rep = mesh.validate();
+            assert!(!rep.valid, "bowtie/concave Quad4 must not validate");
+            assert_eq!(rep.errors.len(), 1, "{:?}", rep.errors);
+            assert!(
+                rep.errors[0].contains("element 42")
+                    && rep.errors[0].contains("bowtie or locally inverted Quad4"),
+                "{:?}",
+                rep.errors
+            );
+            let quality = mesh.quality_report();
+            assert_eq!(quality.inverted_count, 1);
+            assert_eq!(quality.degenerate_count, 0);
+            assert!(quality.warnings.iter().any(|w| w.contains("inverted")));
+        }
+
+        // Poor but valid (skewed/warped, sampled signed Jacobians all
+        // positive) and globally clockwise orderings still validate
+        // clean and are not counted inverted: the refusal is for a
+        // sign flip, not poor quality or orientation.
+        for nodes in [
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.8, 0.25, 0.15],
+                [0.1, 1.0, 0.0],
+            ],
+            vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ],
+        ] {
+            let mesh = quad_mesh(nodes);
+            let rep = mesh.validate();
+            assert!(rep.valid, "errors: {:?}", rep.errors);
+            assert_eq!(mesh.quality_report().inverted_count, 0);
+        }
     }
 
     #[test]
@@ -4441,52 +4521,5 @@ $EndElements
         assert!(empty.characteristic_size_m.is_none());
         assert_eq!(empty.degenerate_count, 0);
         assert!(empty.warnings.is_empty());
-    }
-
-    #[test]
-    fn validate_refuses_bowtie_and_concave_quad4_matching_shell_mass() {
-        let bowtie = StructMesh {
-            nodes: vec![
-                [0.0, 0.0, 0.0],
-                [1.0, 1.0, 0.0],
-                [1.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-            ],
-            elements: vec![ElementRecord {
-                id: 1,
-                kind: ElementKind::Quad4,
-                nodes: vec![0, 1, 2, 3],
-                physical_tag: None,
-            }],
-            node_sets: Default::default(),
-            element_sets: Default::default(),
-        };
-        let b_rep = bowtie.validate();
-        assert!(
-            !b_rep.valid && b_rep.errors.iter().any(|e| e.contains("bowtie") || e.contains("degenerate")),
-            "expected bowtie Quad4 refusal, got {b_rep:?}"
-        );
-
-        let concave = StructMesh {
-            nodes: vec![
-                [0.0, 0.0, 0.0],
-                [2.0, 0.0, 0.0],
-                [0.5, 0.5, 0.0],
-                [0.0, 2.0, 0.0],
-            ],
-            elements: vec![ElementRecord {
-                id: 2,
-                kind: ElementKind::Quad4,
-                nodes: vec![0, 1, 2, 3],
-                physical_tag: None,
-            }],
-            node_sets: Default::default(),
-            element_sets: Default::default(),
-        };
-        let c_rep = concave.validate();
-        assert!(
-            !c_rep.valid && c_rep.errors.iter().any(|e| e.contains("bowtie") || e.contains("inverted")),
-            "expected concave Quad4 refusal, got {c_rep:?}"
-        );
     }
 }
