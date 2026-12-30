@@ -107,6 +107,12 @@ def parse_controls(req):
         raise ValueError(
             "curvature_refinement must be a boolean, got %r" % (curvature,))
 
+    element_order = req.get("element_order", 1)
+    if not isinstance(element_order, int) or isinstance(element_order, bool) \
+            or element_order not in (1, 2):
+        raise ValueError(
+            "element_order must be 1 or 2, got %r" % (element_order,))
+
     local = req.get("local_refinements") or []
     if not isinstance(local, list):
         raise ValueError("local_refinements must be a list, got %r" % (local,))
@@ -144,6 +150,7 @@ def parse_controls(req):
         "max_size_m": max_size,
         "growth_rate": growth_rate,
         "curvature_refinement": curvature,
+        "element_order": element_order,
         "local_refinements": refinements,
     }
 
@@ -281,6 +288,7 @@ def main():
             gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0.0)
             gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0.0)
 
+        gmsh.option.setNumber("Mesh.ElementOrder", float(controls["element_order"]))
         gmsh.model.mesh.generate(3)
         gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)
         gmsh.option.setNumber("Mesh.Binary", 0)
