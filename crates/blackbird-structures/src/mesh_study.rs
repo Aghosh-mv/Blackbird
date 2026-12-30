@@ -299,6 +299,11 @@ pub struct MeshStudyLevelResult {
     /// `peak_stress_element_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_stress_centroid_m: Option<[f64; 3]>,
+    /// Non-singular 95th-percentile elemental von Mises stress (Pa)
+    /// across finite volume-element stresses on this level's mesh.
+    /// Reported alongside `max_von_mises_pa` — never replaces peak.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_von_mises_pa: Option<f64>,
 }
 
 /// Richardson extrapolation and GCI uncertainty estimate (Roache, factor of
@@ -348,6 +353,15 @@ pub struct MeshStudyReport {
     /// evaluation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_stress_growth: Option<PeakStressGrowthAssessment>,
+    /// Finest-pair relative change (%) of `p95_von_mises_pa` when the
+    /// last two levels both recorded a positive finite p95 value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_stress_change_percent: Option<f64>,
+    /// Convergence verdict for `p95_von_mises_pa` against
+    /// `config.stress_tol_percent`. Reported alongside peak stress;
+    /// never overrides a `NotConverged` peak-stress verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_stress_status: Option<ConvergenceStatus>,
     pub overall_status: ConvergenceStatus,
     pub warnings: Vec<String>,
 }
@@ -692,6 +706,29 @@ pub fn evaluate_mesh_study_samples(
         ConvergenceStatus::NotConverged
     };
 
+    let (p95_stress_change_percent, p95_stress_status) =
+        if levels.len() >= 2 {
+            match (
+                levels[levels.len() - 2].p95_von_mises_pa,
+                levels[levels.len() - 1].p95_von_mises_pa,
+            ) {
+                (Some(prev), Some(curr))
+                    if prev.is_finite() && curr.is_finite() && curr > 0.0 =>
+                {
+                    let pct = ((curr - prev).abs() / curr.abs()) * 100.0;
+                    let status = if pct <= config.stress_tol_percent {
+                        ConvergenceStatus::Converged
+                    } else {
+                        ConvergenceStatus::NotConverged
+                    };
+                    (Some(pct), Some(status))
+                }
+                _ => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
     Ok(MeshStudyReport {
         schema_version: MESH_STUDY_SCHEMA.into(),
         config: config.clone(),
@@ -704,9 +741,33 @@ pub fn evaluate_mesh_study_samples(
         richardson_displacement,
         richardson_stress,
         peak_stress_growth: Some(peak_stress_growth),
+        p95_stress_change_percent,
+        p95_stress_status,
         overall_status,
         warnings,
     })
+}
+
+/// Linearly interpolated percentile (e.g. `q = 0.95` for p95) over finite
+/// elemental von Mises stresses. Returns `None` when no finite stress exists.
+pub fn percentile_von_mises_pa(element_stresses: &[ElementStressResult], q: f64) -> Option<f64> {
+    if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+        return None;
+    }
+    let mut vals: Vec<f64> = element_stresses
+        .iter()
+        .map(|s| s.von_mises_pa)
+        .filter(|v| v.is_finite())
+        .collect();
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let pos = q * (vals.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - lo as f64;
+    Some(vals[lo] + frac * (vals[hi] - vals[lo]))
 }
 
 /// Peak elemental von Mises location on one level's solved mesh:
@@ -865,6 +926,8 @@ pub fn run_mesh_study(
             let characteristic_size_m = quality.characteristic_size_m;
             let (peak_stress_element_id, peak_stress_centroid_m) =
                 peak_stress_location(&rep.mesh.mesh, &rep.run.results.element_stresses);
+            let p95_von_mises_pa =
+                percentile_von_mises_pa(&rep.run.results.element_stresses, 0.95);
             level_results.push(MeshStudyLevelResult {
                 label,
                 mesh_size_m: h,
@@ -882,6 +945,7 @@ pub fn run_mesh_study(
                 mesh_provenance: rep.mesh_provenance.clone(),
                 peak_stress_element_id,
                 peak_stress_centroid_m,
+                p95_von_mises_pa,
             });
         }
         Ok(level_results)
@@ -929,6 +993,7 @@ mod tests {
             mesh_provenance: None,
             peak_stress_element_id: None,
             peak_stress_centroid_m: None,
+            p95_von_mises_pa: None,
         }
     }
 
