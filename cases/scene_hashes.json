@@ -1,6 +1,7 @@
 {
   "aircraft_trainer/scene.json": "e66d5286d9dcdb4eee46d9e7d0cd83e9fab4b21dcbb343a7314beaa4642b82b0",
   "complex_trainer_vlm/scene.json": "6b069e055fdd50c25f848f08d5a4a77890ba771e68ef1acb8b4e5faf9e7a0712",
+  "high_speed_swept_wing/scene.json": "d0153a8f8ab4f74a59e8e1a07d1b69ee344bd41bf3e51f29e1b94e87eb1a1d66",
   "naca0012_rans_re3e6/scene.json": "31945048660ac3012537bb952bebd2b4542893e01650b024fc7432a688dfeff1",
   "naca0012_re1e6/case.blackbird.json": "2bf41bb4a87bcb2cc96e7397b2ba350c93bd6eecdd54e8570ad1a03dd7e19df9",
   "naca2412_re1e6/case.blackbird.json": "10ee933f12771bcc06951d7827df623440151460466648c44beaa5c587f2b5e4",
