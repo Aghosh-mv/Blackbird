@@ -19,5 +19,9 @@
   "unsteady_gust_re1e6/scene.json": "f1d851b4d8cc727a58530f142fd68009730933100e656759eb16fb5904b19f17",
   "wing_gust_wind_re1e6/scene.json": "2eec3676adb9a58dedf4308b00eb76daf088c9aee9e93437841d1284c3d02db3",
   "wing_over_hills/scene.json": "dbc42110bdf78962bee2e1311c159b10ba02cfd0afbd9625490ed208f7081321",
-  "wing_vlm_re1e6/scene.json": "d8021d2ca4f36251b8b3ea1c4081ffd574579bda7095dd44baabcac3e043b391"
+  "wing_vlm_re1e6/scene.json": "d8021d2ca4f36251b8b3ea1c4081ffd574579bda7095dd44baabcac3e043b391",
+  "cfd_channel/scene.json": "807dd4a5c7f678494612926642f615290159d99a2b0585172e1318abfb0f57b3",
+  "rans_airfoil/scene.json": "ac19bb6e15128eb8fd42f7af50f94de0dce40bc973fec668f5c3ec41f5aec71c",
+  "modal_structure/scene.json": "37cc37bc43f9f23cbc468b6bd19e782605d39e2cca3a6ad340e6170cd4b4342c",
+  "live_poiseuille/scene.json": "443562455942e90960eeb007637ed7228e2208b1ecb43c9610c9bf435916e009"
 }

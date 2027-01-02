@@ -1,0 +1,16 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "modal_structure",
+  "description": "Modal analysis of a cantilever beam — structural dynamics verification. Computes natural frequencies and mode shapes, comparing against analytical beam theory.",
+  "seed": 0,
+  "solver": {
+    "kind": "structures",
+    "structures": {
+      "analysis": "modal",
+      "mesh_path": "cases/structures_cantilever/scene.json",
+      "material": "Steel 4340",
+      "num_modes": 10,
+      "frequency_range_hz": [0.0, 1000.0]
+    }
+  }
+}

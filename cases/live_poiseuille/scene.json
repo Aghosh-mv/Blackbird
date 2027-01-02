@@ -1,0 +1,20 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "live_poiseuille",
+  "description": "Live real-time Poiseuille flow visualization — demonstrates the LiveStepper tier with Run/Pause/Step controls and deterministic mid-run boundary condition updates.",
+  "seed": 0,
+  "solver": {
+    "kind": "live",
+    "live": {
+      "stepper": "poiseuille",
+      "domain_length_m": 1.0,
+      "domain_height_m": 0.1,
+      "nx": 64,
+      "ny": 32,
+      "reynolds_number": 100.0,
+      "dt_s": 0.01,
+      "steps": 1000,
+      "live_update": true
+    }
+  }
+}

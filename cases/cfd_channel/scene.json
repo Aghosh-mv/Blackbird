@@ -1,0 +1,21 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "cfd_channel",
+  "description": "2D Poiseuille flow in a periodic channel — laminar RANS verification case. Validates the pressure-driven channel flow solver against the analytic parabolic velocity profile.",
+  "seed": 0,
+  "solver": {
+    "kind": "rans",
+    "rans": {
+      "kind": "channel_2d",
+      "domain_length_m": 1.0,
+      "domain_height_m": 0.1,
+      "nx": 40,
+      "ny": 20,
+      "reynolds_number": 1000.0,
+      "pressure_gradient_pa_m": 1.0,
+      "nu": 1e-3,
+      "cfl": 0.5,
+      "max_iterations": 5000
+    }
+  }
+}
